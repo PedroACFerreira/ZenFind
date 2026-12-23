@@ -1,0 +1,18 @@
+[package]
+name = "zenfind-daemon"
+description = "Background indexing and live filesystem watcher daemon (zenfindd) for ZenFind."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "zenfindd"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+zenfind-core = { path = "../zenfind-core" }

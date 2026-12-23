@@ -1,0 +1,24 @@
+[package]
+name = "zenfind-ui"
+description = "Instant desktop search UI (zenfind-ui) for ZenFind."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "zenfind-ui"
+path = "src/main.rs"
+
+[dependencies]
+crossbeam-channel = "0.5"
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
+egui_extras = { version = "0.38.1", default-features = false }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+libc = "0.2"
+png = "0.18"
+regex = "1"
+zenfind-core = { path = "../zenfind-core" }

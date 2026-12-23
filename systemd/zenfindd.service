@@ -1,0 +1,34 @@
+[Unit]
+Description=ZenFind Whole-Disk Instant File Indexer & Live Watcher
+After=local-fs.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/zenfindd --system
+Restart=on-failure
+RestartSec=3
+
+# Minimal privileges required for fanotify whole-filesystem marks & direct Btrfs B-tree reads
+AmbientCapabilities=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/run/zenfind /var/cache/zenfind
+RuntimeDirectory=zenfind
+RuntimeDirectoryMode=0700
+CacheDirectory=zenfind
+CacheDirectoryMode=0700
+PrivateTmp=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+ProtectControlGroups=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectClock=true
+ProtectHostname=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

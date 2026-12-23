@@ -1,0 +1,110 @@
+name: ci
+on:
+  pull_request:
+    paths-ignore:
+      - "**.md"
+      - "LICENSE*"
+      - "skills/**"
+      - "site/**"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "LICENSE*"
+      - "skills/**"
+      - "site/**"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-matrix:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64-full
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            build_gui: true
+          - name: linux-aarch64-headless
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            build_gui: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install differential parity tools (find, fd, plocate)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y fd-find plocate
+          if [ ! -e /usr/local/bin/fd ] && [ -x /usr/bin/fdfind ]; then
+            sudo ln -s /usr/bin/fdfind /usr/local/bin/fd
+          fi
+      - name: Install Linux GUI system libraries
+        if: matrix.build_gui
+        run: |
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - name: Build & test workspace (full, including windowless UI suite)
+        if: matrix.build_gui
+        run: |
+          cargo build --locked --workspace --target ${{ matrix.target }}
+          cargo test --locked --workspace --target ${{ matrix.target }}
+      - name: Build & test headless crates (core, cli, shim, daemon)
+        if: ${{ !matrix.build_gui }}
+        run: |
+          cargo build --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon --target ${{ matrix.target }}
+          cargo test --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon --target ${{ matrix.target }}
+
+  lint-docs-musl:
+    name: clippy, shellcheck, rustdoc, & static musl build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GUI, shellcheck, & musl toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools shellcheck pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - name: Lint installer script
+        run: shellcheck scripts/install.sh
+      - name: Check rustfmt formatting
+        run: cargo fmt --all -- --check
+      - name: Strict Clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check rustdoc builds cleanly
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps --workspace
+      - name: Verify static Linux x86_64 musl CLI + shim + daemon build
+        env:
+          CC_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
+        run: |
+          cargo build --locked --target x86_64-unknown-linux-musl -p zenfind-cli -p zenfind-daemon
+          for bin in zf zfd zf-shim zenfindd; do
+            test -x "target/x86_64-unknown-linux-musl/debug/${bin}"
+          done

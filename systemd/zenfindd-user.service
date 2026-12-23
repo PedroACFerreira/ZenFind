@@ -1,0 +1,16 @@
+[Unit]
+Description=ZenFind User Live File Search Daemon
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/zenfindd
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+RestrictRealtime=true
+LockPersonality=true
+
+[Install]
+WantedBy=default.target

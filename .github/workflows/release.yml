@@ -1,0 +1,231 @@
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+jobs:
+  release-gate:
+    name: release-readiness-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify Cargo.toml workspace version matches git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "error: tag version ($TAG_VER) != Cargo.toml workspace version ($CARGO_VER)" >&2
+            exit 1
+          fi
+      - name: Install Linux GUI & parity test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y shellcheck fd-find plocate pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+          if [ ! -e /usr/local/bin/fd ] && [ -x /usr/bin/fdfind ]; then
+            sudo ln -s /usr/bin/fdfind /usr/local/bin/fd
+          fi
+      - name: Run shellcheck, full test suite, & strict clippy
+        run: |
+          shellcheck scripts/install.sh
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
+  build-archive:
+    name: release-${{ matrix.target }}
+    needs: release-gate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            musl: false
+            with_gui: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            musl: false
+            with_gui: true
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            musl: true
+            with_gui: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            musl: true
+            with_gui: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            sudo apt-get install -y musl-tools
+          fi
+          if [ "${{ matrix.with_gui }}" = "true" ]; then
+            sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+          fi
+      - name: Build release binaries
+        shell: bash
+        run: |
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            export CC_x86_64_unknown_linux_musl=/usr/bin/musl-gcc
+            export CC_aarch64_unknown_linux_musl=/usr/bin/musl-gcc
+            cargo build --locked --release --target ${{ matrix.target }} -p zenfind-cli -p zenfind-daemon
+          else
+            cargo build --locked --release --target ${{ matrix.target }} --workspace
+          fi
+      - name: Package release archive & SHA-256 sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF_NAME}" != v[0-9]* ]]; then
+            VERSION="0.7.0-dryrun"
+          fi
+          STAGE="zenfind-${VERSION}-${{ matrix.target }}"
+          mkdir -p "$STAGE/complete" "$STAGE/systemd" "$STAGE/share"
+          cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$STAGE/"
+          cp systemd/zenfindd.service systemd/zenfindd-user.service "$STAGE/systemd/"
+          cp scripts/zenfind.desktop scripts/zenfind.svg "$STAGE/share/"
+          cp scripts/install.sh "$STAGE/install.sh"
+          chmod 0755 "$STAGE/install.sh"
+
+          for bin in zf zfd zf-shim zenfindd; do
+            cp "target/${{ matrix.target }}/release/${bin}" "$STAGE/"
+            chmod 0755 "$STAGE/${bin}"
+          done
+          if [ "${{ matrix.with_gui }}" = "true" ]; then
+            cp "target/${{ matrix.target }}/release/zenfind-ui" "$STAGE/"
+            chmod 0755 "$STAGE/zenfind-ui"
+          fi
+
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            for bin in zf zfd zf-shim zenfindd; do
+              if ldd "$STAGE/$bin" 2>&1 | grep -Eq '=> /'; then
+                echo "error: musl $bin is not statically linked" >&2
+                ldd "$STAGE/$bin" >&2 || true
+                exit 1
+              fi
+            done
+          fi
+
+          "$STAGE/zf" --version
+          "$STAGE/zfd" --version
+          "$STAGE/zenfindd" --help >/dev/null
+          if [ "${{ matrix.with_gui }}" = "true" ]; then
+            "$STAGE/zenfind-ui" --version
+          fi
+
+          "$STAGE/zf" --completions bash > "$STAGE/complete/zf.bash"
+          "$STAGE/zf" --completions zsh > "$STAGE/complete/_zf"
+          "$STAGE/zf" --completions fish > "$STAGE/complete/zf.fish"
+          tar czf "${STAGE}.tar.gz" "$STAGE"
+          sha256sum "${STAGE}.tar.gz" | tr -d '\r' | sed 's/ \*/  /' > "${STAGE}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: |
+            zenfind-*.tar.gz
+            zenfind-*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish-github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-gate, build-archive]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS & extract CHANGELOG notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd artifacts
+            shopt -s nullglob
+            files=(zenfind-*.tar.gz)
+            shas=(zenfind-*.sha256)
+            if [ "${#files[@]}" -ne 4 ] || [ "${#shas[@]}" -ne 4 ]; then
+              echo "error: expected 4 release archives and 4 .sha256 sidecars, got ${#files[@]} / ${#shas[@]}" >&2
+              exit 1
+            fi
+            cat "${shas[@]}" | tr -d '\r' | sed 's/ \*/  /' | LC_ALL=C sort -k2 > SHA256SUMS
+            rm -f "${shas[@]}"
+            sha256sum -c SHA256SUMS
+          )
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VERSION" '
+            /^##[[:space:]]+/ {
+              hdr = $0; sub(/^##[[:space:]]+/, "", hdr)
+              if (found) exit
+              if (index(hdr, ver) == 1) { found = 1; next }
+            }
+            found { print }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          test -s RELEASE_NOTES.md
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PRERELEASE_ARGS=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            PRERELEASE_ARGS=(--prerelease)
+          fi
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ZenFind $GITHUB_REF_NAME" \
+              --notes-file RELEASE_NOTES.md
+            gh release upload "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber \
+              artifacts/zenfind-*.tar.gz \
+              artifacts/SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ZenFind $GITHUB_REF_NAME" \
+              --notes-file RELEASE_NOTES.md \
+              --verify-tag \
+              "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}" \
+              artifacts/zenfind-*.tar.gz \
+              artifacts/SHA256SUMS
+          fi

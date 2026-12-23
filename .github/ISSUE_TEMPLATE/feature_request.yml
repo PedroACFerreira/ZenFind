@@ -1,0 +1,19 @@
+name: Feature request
+description: Suggest an improvement or new capability for ZenFind
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow is missing or slow today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How would you expect ZenFind to handle this?
+    validations:
+      required: true

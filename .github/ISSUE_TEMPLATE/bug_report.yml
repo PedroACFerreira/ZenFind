@@ -1,0 +1,28 @@
+name: Bug report
+description: Report a bug, wrong search result, crash, or performance regression
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue in your own words, including expected vs. actual behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Exact command, query, or steps to reproduce.
+      render: bash
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `zf --version`, `zf --status`, Linux distro, kernel (`uname -a`), and filesystem type.
+      render: text
+    validations:
+      required: true

@@ -1,0 +1,35 @@
+[package]
+name = "zenfind-cli"
+description = "Fast CLI frontends (zf, zfd, and zf-shim) for instant whole-disk Linux file search powered by ZenFind."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+name = "zenfind_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "zf"
+path = "src/main.rs"
+
+[[bin]]
+name = "zfd"
+path = "src/zfd.rs"
+
+[[bin]]
+name = "zf-shim"
+path = "src/shim.rs"
+
+[dependencies]
+globset = "0.4"
+ignore = "0.4"
+libc = "0.2"
+memchr = "2.7"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+serde_json = "1"
+zenfind-core = { path = "../zenfind-core" }

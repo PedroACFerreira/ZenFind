@@ -1,0 +1,1268 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZenFind (zf) | Instant whole-disk file search for Linux</title>
+  <meta name="description" content="Sub-millisecond whole-disk Linux file search across 37.95 million files: Everything query syntax, drop-in find/fd/plocate shims, 9.2 MiB live watcher daemon, and a native Wayland desktop app.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="ZenFind (zf) | Instant whole-disk file search for Linux">
+  <meta property="og:description" content="Sub-millisecond whole-disk Linux file search across 37.95M files: Everything syntax, drop-in find/fd/plocate shims, 9.2 MiB live daemon, and native Wayland desktop app.">
+  <meta property="og:image" content="https://pedroacferreira.github.io/ZenFind/assets/brand/social-card.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ZenFind (zf) | Instant whole-disk file search for Linux">
+  <meta name="twitter:description" content="Sub-millisecond whole-disk Linux file search across 37.95M files: Everything syntax, drop-in find/fd/plocate shims, 9.2 MiB live daemon, and native Wayland desktop app.">
+  <meta name="twitter:image" content="https://pedroacferreira.github.io/ZenFind/assets/brand/social-card.png">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23181A1F'/%3E%3Ccircle cx='14.5' cy='14.5' r='7.5' fill='none' stroke='%23E5A03C' stroke-width='2.6'/%3E%3Cpath d='M20 20l5.5 5.5' stroke='%23E5A03C' stroke-width='2.8' stroke-linecap='round'/%3E%3C/svg%3E">
+  <style>
+    :root, [data-theme="light"] {
+      --bg: #F5F4EE;
+      --surface: #ECEAE1;
+      --panel: #FAF9F5;
+      --control: #FFFFFF;
+      --ink: #141615;
+      --muted: #565E66;
+      --rule: #D8D5CA;
+      --cell-off: #E0DDD2;
+      --cell-subtree: #CBC6B6;
+      --accent: #8D570E;
+      --accent-soft: rgba(141, 87, 14, 0.12);
+      --accent-ink: #FFFFFF;
+      --bar-stock: #9AA2AD;
+    }
+    [data-theme="dark"] {
+      --bg: #131417;
+      --surface: #171A1E;
+      --panel: #1B1F25;
+      --control: #222730;
+      --ink: #ECEEF2;
+      --muted: #969DA9;
+      --rule: #2A2E37;
+      --cell-off: #22262E;
+      --cell-subtree: #333946;
+      --accent: #DCA85B;
+      --accent-soft: rgba(220, 168, 91, 0.14);
+      --accent-ink: #131417;
+      --bar-stock: #4B5360;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html { font-size: 16px; -webkit-text-size-adjust: 100%; scroll-behavior: smooth; }
+    section[id] { scroll-margin-top: 84px; }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+    }
+    body {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Adwaita Sans", "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      line-height: 1.5;
+      font-variant-numeric: tabular-nums;
+      overflow-x: clip;
+    }
+    code, pre, .mono {
+      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    h1, h2, h3 { text-wrap: balance; letter-spacing: -0.025em; }
+    a { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
+    a:hover { color: var(--accent); }
+
+    .wrap {
+      max-width: 1220px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    header {
+      border-bottom: 1px solid var(--rule);
+      background: var(--bg);
+      position: sticky;
+      top: 0;
+      z-index: 30;
+    }
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 58px;
+      gap: 14px;
+      flex-wrap: wrap;
+      padding: 6px 0;
+    }
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 1.12rem;
+    }
+    .brand svg { width: 28px; height: 28px; flex-shrink: 0; }
+    .brand-tag {
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: var(--muted);
+      padding: 2px 8px;
+      border: 1px solid var(--rule);
+      border-radius: 5px;
+      background: var(--panel);
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      font-size: 0.9rem;
+      flex-wrap: wrap;
+    }
+    .nav-links a {
+      text-decoration: none;
+      color: var(--muted);
+      font-weight: 500;
+      padding: 6px 2px;
+    }
+    .nav-links a:hover { color: var(--ink); }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 36px;
+      padding: 0 12px;
+      border: 1px solid var(--rule);
+      background: var(--control);
+      color: var(--ink);
+      border-radius: 6px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      gap: 6px;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--ink); }
+    .btn.is-active {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+    }
+
+    section {
+      padding: 38px 0;
+      border-bottom: 1px solid var(--rule);
+      overflow-x: clip;
+    }
+    section.alt-band { background: var(--surface); }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: 1.04fr 0.96fr;
+      gap: 28px;
+      align-items: stretch;
+    }
+    .kicker {
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+    h1 {
+      font-size: clamp(2rem, 3.5vw, 2.75rem);
+      line-height: 1.08;
+      margin-bottom: 14px;
+    }
+    .lead {
+      font-size: 1.03rem;
+      color: var(--muted);
+      margin-bottom: 18px;
+      max-width: 60ch;
+    }
+
+    .install-box {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin-bottom: 16px;
+    }
+    .hero-grid > *, .two-col > *, .ui-showcase > *, .arch-grid > *, .install-grid > *, .stat-strip > * {
+      min-width: 0;
+    }
+    .install-box code {
+      display: block;
+      max-width: 100%;
+      font-size: 0.83rem;
+      overflow-x: auto;
+      white-space: nowrap;
+    }
+
+    .stat-strip {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+    }
+    .stat-card {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 11px 12px;
+    }
+    .stat-val {
+      font-size: 1.28rem;
+      font-weight: 700;
+      line-height: 1.15;
+      margin-bottom: 3px;
+    }
+    .stat-lbl {
+      font-size: 0.8rem;
+      color: var(--muted);
+      line-height: 1.3;
+    }
+
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .card-title {
+      font-size: 1rem;
+      font-weight: 700;
+    }
+    .card-sub {
+      font-size: 0.83rem;
+      color: var(--muted);
+    }
+
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .query-input-wrap {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .query-input {
+      flex: 1;
+      min-height: 38px;
+      padding: 0 11px;
+      border-radius: 6px;
+      border: 1px solid var(--rule);
+      background: var(--control);
+      color: var(--ink);
+      font-size: 0.88rem;
+    }
+    .query-input:focus {
+      outline: 2px solid var(--accent);
+      outline-offset: -1px;
+    }
+
+    .bcell {
+      fill: var(--cell-off);
+      transition: fill 140ms ease;
+    }
+    .bcell.in-subtree { fill: var(--cell-subtree); }
+    .bcell.is-hit { fill: var(--accent); }
+
+    .plan-meta {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      font-size: 0.81rem;
+    }
+    .plan-pill {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      padding: 7px 9px;
+    }
+    .plan-pill strong { display: block; font-size: 0.86rem; }
+    .plan-pill span { color: var(--muted); }
+
+    .sec-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+    h2 { font-size: clamp(1.45rem, 2.3vw, 1.85rem); line-height: 1.18; }
+    .sec-desc { color: var(--muted); font-size: 0.95rem; max-width: 66ch; }
+
+    .two-col {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 20px;
+      align-items: start;
+    }
+
+    .bar-list { display: grid; gap: 11px; margin-top: 12px; }
+    .bar-row { display: grid; gap: 4px; }
+    .bar-top {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.85rem;
+      gap: 8px;
+    }
+    .bar-track {
+      height: 12px;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      min-width: 3px;
+      background: var(--bar-stock);
+      border-radius: 3px;
+      transition: width 180ms ease;
+    }
+    .bar-fill.zf { background: var(--accent); }
+
+    .honest-box {
+      margin-top: 14px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--rule);
+      background: var(--surface);
+      font-size: 0.85rem;
+    }
+    .honest-box h3 { font-size: 0.92rem; margin-bottom: 6px; }
+    .honest-box ul { padding-left: 18px; display: grid; gap: 5px; color: var(--muted); }
+    .honest-box li strong { color: var(--ink); }
+
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }
+    th, td {
+      text-align: left;
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--rule);
+    }
+    th { font-weight: 600; color: var(--muted); font-size: 0.8rem; }
+    td.num, th.num { text-align: right; }
+    tr:last-child td { border-bottom: none; }
+
+    .ui-showcase {
+      display: grid;
+      grid-template-columns: 0.34fr 0.66fr;
+      gap: 18px;
+      align-items: stretch;
+    }
+    .lens-tabs {
+      display: grid;
+      gap: 8px;
+      align-content: start;
+    }
+    .lens-btn {
+      text-align: left;
+      padding: 11px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--rule);
+      background: var(--panel);
+      color: var(--ink);
+      cursor: pointer;
+    }
+    .lens-btn:hover { border-color: var(--accent); }
+    .lens-btn.is-active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .lens-btn strong { display: block; font-size: 0.92rem; margin-bottom: 2px; }
+    .lens-btn span { display: block; font-size: 0.82rem; color: var(--muted); }
+
+    .shot-frame {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      padding: 12px;
+      display: grid;
+      gap: 10px;
+    }
+    .shot-frame img {
+      width: 100%;
+      height: auto;
+      display: block;
+      border-radius: 6px;
+      border: 1px solid var(--rule);
+    }
+    .shot-caption {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    .shim-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 8px;
+      margin: 10px 0;
+    }
+
+    .syntax-list {
+      display: grid;
+      gap: 7px;
+    }
+    .syntax-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border: 1px solid var(--rule);
+      border-radius: 7px;
+      background: var(--control);
+      cursor: pointer;
+      text-align: left;
+      color: var(--ink);
+    }
+    .syntax-row:hover { border-color: var(--accent); }
+    .syntax-row code { font-size: 0.83rem; font-weight: 600; }
+    .syntax-row span { font-size: 0.82rem; color: var(--muted); text-align: right; }
+
+    .arch-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-top: 14px;
+    }
+    .arch-card {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .arch-card h3 { font-size: 0.95rem; margin-bottom: 6px; }
+    .arch-card p { font-size: 0.84rem; color: var(--muted); }
+
+    .install-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 14px;
+    }
+    .cmd-block {
+      background: var(--panel);
+      border: 1px solid var(--rule);
+      border-radius: 8px;
+      padding: 13px 14px;
+    }
+    .cmd-block h3 { font-size: 0.92rem; margin-bottom: 6px; }
+    .cmd-block pre {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      padding: 9px 10px;
+      overflow-x: auto;
+      font-size: 0.82rem;
+      line-height: 1.45;
+    }
+    .cmd-block p { font-size: 0.82rem; color: var(--muted); margin-top: 6px; }
+
+    footer {
+      padding: 24px 0 30px;
+      font-size: 0.85rem;
+      color: var(--muted);
+    }
+    .foot-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .foot-links { display: flex; gap: 16px; flex-wrap: wrap; }
+
+    @media (max-width: 960px) {
+      .hero-grid, .two-col, .ui-showcase, .arch-grid, .install-grid {
+        grid-template-columns: 1fr;
+        place-items: normal;
+        align-content: normal;
+      }
+      .stat-strip { grid-template-columns: repeat(2, 1fr); }
+    }
+
+    @media (max-width: 760px) {
+      section { padding: 24px 0; }
+      .wrap { padding: 0 16px; }
+      .two-col, .hero-grid, .ui-showcase, .arch-grid, .install-grid { gap: 14px; }
+      .nav-links { gap: 8px; font-size: 0.84rem; }
+      .brand, .nav-links a, .foot-links a, .btn, .query-input, .syntax-row, .lens-btn {
+        min-height: 44px;
+        min-width: 44px;
+      }
+      .nav-links a, .foot-links a {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0 6px;
+      }
+      .honest-box a { padding: 12px 2px; }
+      .plan-meta { grid-template-columns: 1fr; }
+      .install-box { flex-direction: column; align-items: stretch; }
+      .install-box code { font-size: 0.81rem; padding: 4px 0; }
+      th, td { font-size: 0.82rem; padding: 7px 6px; }
+    }
+
+    @media (max-width: 640px) {
+      .brand-tag { display: none; }
+      .nav-links a[href^="#"] { display: none; }
+      .nav { min-height: 56px; padding: 6px 0; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#top">
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <rect x="4" y="4" width="56" height="56" rx="14" fill="#1A1C20" stroke="#333742" stroke-width="2"/>
+          <circle cx="28" cy="28" r="13" fill="none" stroke="#DCA85B" stroke-width="4.2"/>
+          <line x1="38" y1="38" x2="49" y2="49" stroke="#DCA85B" stroke-width="4.6" stroke-linecap="round"/>
+          <path d="M22 23.5 H34 L22 32.5 H34" fill="none" stroke="#ECEEF2" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <span>ZenFind</span>
+        <span class="brand-tag mono">v0.7.0 / Linux</span>
+      </a>
+      <nav class="nav-links" aria-label="Sections">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#desktop">Desktop App</a>
+        <a href="#shims">Shims &amp; Syntax</a>
+        <a href="#architecture">Architecture</a>
+        <a href="#install">Install</a>
+        <a href="https://github.com/PedroACFerreira/ZenFind">GitHub</a>
+        <button type="button" class="btn" id="themeToggle" aria-label="Switch color theme">Lab Dark</button>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section>
+      <div class="wrap hero-grid">
+        <div>
+          <p class="kicker">Whole-disk filename, metadata, and subtree index for Linux</p>
+          <h1>Find any file across 38 million entries in milliseconds.</h1>
+          <p class="lead">
+            ZenFind indexes NVMe, SATA, and Btrfs drives into one compact memory-mapped file (31.2 bytes per entry),
+            keeps it live in 9.2 MiB of private daemon RAM, accelerates <code>find</code>, <code>fd</code>, and <code>plocate</code>
+            transparently for shells and coding agents, and ships a native Wayland desktop app.
+          </p>
+
+          <div class="install-box">
+            <code id="installCmd">curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.sh | bash</code>
+            <button type="button" class="btn" id="copyInstallBtn">Copy</button>
+          </div>
+
+          <div class="stat-strip">
+            <div class="stat-card">
+              <div class="stat-val">0.03 ms</div>
+              <div class="stat-lbl">Rare extension lookup across 37.95M files</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-val">659x</div>
+              <div class="stat-lbl">Faster than GNU find counting *.so in /usr</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-val">31.2 B</div>
+              <div class="stat-lbl">Per indexed entry on disk (1.10 GiB for 37.95M)</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-val">9.2 MiB</div>
+              <div class="stat-lbl">Daemon private heap at 1.5M live folder watches</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card" aria-label="Interactive ZFNIDX03 block pruning visualizer">
+          <div class="card-head">
+            <div>
+              <div class="card-title">ZFNIDX03 Query Planner Explorer</div>
+              <div class="card-sub">Illustrative 256-block projection of the 37,953,204-entry index</div>
+            </div>
+            <span class="brand-tag mono" id="planLatency">0.83 ms</span>
+          </div>
+
+          <div class="preset-row" id="heroPresets">
+            <button type="button" class="btn is-active" data-q="in:/usr *.so">in:/usr *.so</button>
+            <button type="button" class="btn" data-q="src/main.rs">src/main.rs</button>
+            <button type="button" class="btn" data-q="size:&gt;100mb">size:&gt;100mb</button>
+            <button type="button" class="btn" data-q="child:Cargo.toml">child:Cargo.toml</button>
+          </div>
+
+          <div class="query-input-wrap">
+            <input id="heroQuery" class="query-input mono" type="text" value="in:/usr *.so" aria-label="Try an Everything query">
+          </div>
+
+          <svg class="shim-svg" id="blockGrid" viewBox="0 0 516 132" role="img" aria-label="256 index blocks showing pruned, subtree-scoped, and surviving candidate blocks"></svg>
+
+          <div class="plan-meta">
+            <div class="plan-pill">
+              <strong id="metaSubtree" class="mono">DFS [412,080..1,024,358)</strong>
+              <span>Contiguous folder interval</span>
+            </div>
+            <div class="plan-pill">
+              <strong id="metaPostings" class="mono">ext:so posting intersect</strong>
+              <span>Candidate driver</span>
+            </div>
+            <div class="plan-pill">
+              <strong id="metaSurvivors" class="mono">6 / 256 blocks touched</strong>
+              <span>Zero disk reads</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks" class="alt-band">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Measured Linux Benchmarks</h2>
+          <p class="sec-desc">
+            Measured on Fedora Linux (AMD Ryzen 9 9950X3D, warm page cache, 5-run medians via hyperfine and zf --bench).
+          </p>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">/usr Head-to-Head (612,278 entries, 28.5 GB)</div>
+                <div class="card-sub" id="benchTaskSub">Wall-clock latency and peak resident RAM</div>
+              </div>
+            </div>
+            <div class="preset-row" id="benchTabs">
+              <button type="button" class="btn is-active" data-bench="so">Count *.so</button>
+              <button type="button" class="btn" data-bench="py">List all *.py</button>
+              <button type="button" class="btn" data-bench="stats">Folder sizes (/usr)</button>
+            </div>
+
+            <div class="bar-list" id="benchBars"></div>
+
+            <div class="honest-box">
+              <h3>When ZenFind is not the right tool</h3>
+              <ul>
+                <li><strong>Linux only:</strong> relies on getdents64, statx, inotify, fanotify, SO_PEERCRED, and Btrfs TREE_SEARCH_V2.</li>
+                <li><strong>Transient network mounts:</strong> NFS, SMB, and ephemeral FUSE mounts are skipped by default; use stock fd or find there.</li>
+                <li><strong>User-mode watch ceiling:</strong> unprivileged inotify caps at half of max_user_watches (up to 1.5M folders, skipping build caches). Use --system-service for single-mark fanotify per drive.</li>
+                <li><strong>Pure file-body grep:</strong> ZenFind indexes names, paths, sizes, and mtimes. Pair with <a href="https://github.com/PedroACFerreira/ZenGrep">ZenGrep (zrg)</a> for full-text search.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Whole-Disk Scale (37,953,204 entries, 7.7 TB, 5 drives)</div>
+                <div class="card-sub">Full reindex in 16.5 s inside a short-lived worker subprocess</div>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Query</th>
+                    <th class="num">Matches</th>
+                    <th class="num">Median</th>
+                    <th>Execution path</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr><td><code>*.typ</code></td><td class="num">164</td><td class="num"><strong>0.03 ms</strong></td><td>Extension inverted index</td></tr>
+                  <tr><td><code>zengrep</code></td><td class="num">268</td><td class="num"><strong>0.08 ms</strong></td><td>Block-32 unique-name trigrams</td></tr>
+                  <tr><td><code>size:&gt;100mb</code></td><td class="num">5,931</td><td class="num"><strong>0.38 ms</strong></td><td>128-entry bit-packed block min/max</td></tr>
+                  <tr><td><code>regex:^main\.rs$</code></td><td class="num">4,381</td><td class="num"><strong>0.73 ms</strong></td><td>HIR literal trigram extraction</td></tr>
+                  <tr><td><code>cargo toml</code></td><td class="num">29,899</td><td class="num"><strong>0.81 ms</strong></td><td>Multi-word trigram intersection</td></tr>
+                  <tr><td><code>child:Cargo.toml</code></td><td class="num">25,008</td><td class="num"><strong>1.89 ms</strong></td><td>Inverse parent lookup (live-aware)</td></tr>
+                  <tr><td><code>*.rs</code></td><td class="num">988,452</td><td class="num"><strong>2.67 ms</strong></td><td>Extension postings + bounded top-K</td></tr>
+                  <tr><td><code>src/main.rs</code></td><td class="num">2,264</td><td class="num"><strong>2.85 ms</strong></td><td>Slash-segment DFS interval pruning</td></tr>
+                  <tr><td><code>*.pdf size:&gt;1mb</code></td><td class="num">397,969</td><td class="num"><strong>2.98 ms</strong></td><td>Extension postings + packed sizes</td></tr>
+                  <tr><td><code>zf stats -I /usr</code></td><td class="num">612,278</td><td class="num"><strong>2.13 ms</strong></td><td>Contiguous range sum, 0 disk I/O</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="desktop">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Native Wayland &amp; X11 Desktop App (zenfind-ui)</h2>
+          <p class="sec-desc">
+            Four dedicated lenses, instant code and 64 MP downscaled image preview, CJK and accented glyph shaping,
+            safe XDG Trash, and full keyboard control with search focus always ready.
+          </p>
+        </div>
+
+        <div class="ui-showcase">
+          <div class="lens-tabs" id="lensTabs">
+            <button type="button" class="lens-btn is-active" data-img="assets/screenshots/ui-files-light.png" data-cap="Paper Light theme: scoped *.rs search with symlink target resolution and syntax-colored preview.">
+              <strong>Files Lens (Paper Light)</strong>
+              <span>Instant search, scope chips, symlink resolution, and code preview</span>
+            </button>
+            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-files-dark.png" data-cap="Lab Dark theme: identical contrast-checked hierarchy with live match highlighting and Inspector pane.">
+              <strong>Files Lens (Lab Dark)</strong>
+              <span>Warm amber active selection, Match and View menus, honest live status</span>
+            </button>
+            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-storage-dark.png" data-cap="Storage Lens: largest subfolders, extension breakdown, and largest files computed directly from the index with zero disk reads.">
+              <strong>Storage Breakdown (Alt+2)</strong>
+              <span>Drill-down breadcrumbs, proportional bars, and click-extension filtering</span>
+            </button>
+            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-duplicates-dark.png" data-cap="Duplicates Lens: instant same-name and same-size candidate grouping with on-demand streaming SHA-256 verification.">
+              <strong>Duplicates Inspector (Alt+4)</strong>
+              <span>Same-name and byte-size candidates plus streaming SHA-256 check</span>
+            </button>
+            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-palette-dark.png" data-cap="Command Palette (Ctrl+K): keyboard-first access to every file action, lens switch, theme toggle, and saved bookmark.">
+              <strong>Command Palette (Ctrl+K)</strong>
+              <span>Filter every action, view, and saved bookmark without leaving the keyboard</span>
+            </button>
+            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-help-dark.png" data-cap="Search Reference (F1): clickable Everything syntax examples alongside the complete keyboard shortcut table.">
+              <strong>Search Reference (F1)</strong>
+              <span>One-click runnable Everything syntax examples and shortcut reference</span>
+            </button>
+          </div>
+
+          <div class="shot-frame">
+            <img id="uiShotImg" src="assets/screenshots/ui-files-light.png" alt="ZenFind desktop application screenshot" width="1360" height="840">
+            <div class="shot-caption">
+              <span id="uiShotCap">Paper Light theme: scoped *.rs search with symlink target resolution and syntax-colored preview.</span>
+              <span class="mono">zenfind-ui / Responsive down to 780x460</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="shims" class="alt-band">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Drop-In Shims for Shells &amp; Coding Agents + Everything Syntax</h2>
+          <p class="sec-desc">
+            <code>zf --audit-agents --fix</code> wires transparent <code>find</code>, <code>fd</code>, and <code>plocate</code> shims into
+            <code>~/.local/bin</code> with zero config edits, vouching unwatched build folders in parallel and delegating mutations untouched.
+          </p>
+        </div>
+
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">How zf-shim Guarantees Parity</div>
+                <div class="card-sub">Click a real command to inspect its routing path</div>
+              </div>
+            </div>
+
+            <div class="preset-row" id="shimTabs">
+              <button type="button" class="btn is-active" data-shim="find_read">find . -name '*.toml'</button>
+              <button type="button" class="btn" data-shim="fd_read">fd -e rs -t f src</button>
+              <button type="button" class="btn" data-shim="find_exec">find . -name '*.tmp' -delete</button>
+            </div>
+
+            <svg class="shim-svg" viewBox="0 0 560 190" role="img" aria-label="zf-shim command routing diagram">
+              <rect x="14" y="68" width="138" height="54" rx="7" fill="none" stroke="currentColor" stroke-opacity="0.35"/>
+              <text x="83" y="91" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Caller / Agent</text>
+              <text id="svgCmdLabel" x="83" y="109" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">find . -name '*.toml'</text>
+
+              <rect x="194" y="68" width="126" height="54" rx="7" fill="none" stroke="currentColor" stroke-opacity="0.35"/>
+              <text x="257" y="91" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">zf-shim Parser</text>
+              <text id="svgGateLabel" x="257" y="109" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Pure read AST</text>
+
+              <rect id="svgFastBox" x="366" y="20" width="178" height="62" rx="7" fill="none" stroke="#8D570E" stroke-width="2.2"/>
+              <text x="455" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">ZenFind + 8T Vouch</text>
+              <text id="svgFastNote" x="455" y="63" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.8">Index + unwatched dir walk</text>
+
+              <rect id="svgPassBox" x="366" y="108" width="178" height="62" rx="7" fill="none" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.2"/>
+              <text x="455" y="132" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Stock Binary (execvp)</text>
+              <text x="455" y="151" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.72">/usr/bin/find, fd, plocate</text>
+
+              <line x1="152" y1="95" x2="194" y2="95" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.6"/>
+              <path id="svgFastEdge" d="M320 84 C342 84, 344 51, 366 51" fill="none" stroke="#8D570E" stroke-width="2.4"/>
+              <path id="svgPassEdge" d="M320 106 C342 106, 344 139, 366 139" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="1.4"/>
+            </svg>
+
+            <p class="card-sub" id="shimExplain">
+              Pure read flags answer from zenfindd while an 8-thread getdents64 pass vouches any unwatched build or cache directory inside the target scope, matching GNU find output byte-for-byte.
+            </p>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <div class="card-title">Everything Query Syntax (Click to Copy)</div>
+                <div class="card-sub" id="copiedSyntaxToast">Works identically in zf and zenfind-ui</div>
+              </div>
+            </div>
+            <div class="syntax-list" id="syntaxList">
+              <button type="button" class="syntax-row" data-copy="zf '*.pdf size:>5mb dm:week'">
+                <code>*.pdf size:&gt;5mb dm:week</code>
+                <span>Extension, size, and modified window</span>
+              </button>
+              <button type="button" class="syntax-row" data-copy="zf 'in:~/projects <*.rs | *.toml>'">
+                <code>in:~/projects &lt;*.rs | *.toml&gt;</code>
+                <span>O(1) subtree scope with boolean OR</span>
+              </button>
+              <button type="button" class="syntax-row" data-copy="zf 'child:Cargo.toml !target'">
+                <code>child:Cargo.toml !target</code>
+                <span>Folders with direct child, excluding target</span>
+              </button>
+              <button type="button" class="syntax-row" data-copy="zf 'regex:^main\.rs$'">
+                <code>regex:^main\.rs$</code>
+                <span>Required-literal trigram regex (&lt;1 ms)</span>
+              </button>
+              <button type="button" class="syntax-row" data-copy="zf 'sizedupe: *.parquet'">
+                <code>sizedupe: *.parquet</code>
+                <span>Duplicate byte-size candidates</span>
+              </button>
+              <button type="button" class="syntax-row" data-copy="zf 'ext:rs content:QueryPlan'">
+                <code>ext:rs content:QueryPlan</code>
+                <span>Filter paths in ZenFind, grep via zrg/rg</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Inside ZFNIDX03: 31.2 Bytes per File</h2>
+          <p class="sec-desc">
+            Every structure is memory-mapped directly from disk with zero pointer chasing, zero heap zone maps, and isolated out-of-process rebuilds.
+          </p>
+        </div>
+
+        <svg class="shim-svg" viewBox="0 0 980 112" role="img" aria-label="ZFNIDX03 binary file layout">
+          <rect x="12" y="18" width="120" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
+          <text x="72" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Header (128 B)</text>
+          <text x="72" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Magic, roots, CRC</text>
+
+          <rect x="142" y="18" width="200" height="76" rx="6" fill="none" stroke="var(--accent)" stroke-width="2"/>
+          <text x="242" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">EntryRec (8 B x N)</text>
+          <text x="242" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.8">DFS preorder + DirRec (12 B)</text>
+
+          <rect x="352" y="18" width="205" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
+          <text x="454" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Packed Sizes &amp; Mtimes</text>
+          <text x="454" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">128-entry blocks + [min, max]</text>
+
+          <rect x="567" y="18" width="215" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
+          <text x="674" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Unique Names + Block-32</text>
+          <text x="674" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Deduplicated names &amp; trigrams</text>
+
+          <rect x="792" y="18" width="176" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
+          <text x="880" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Ext &amp; Child Postings</text>
+          <text x="880" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Delta varint inverted lists</text>
+        </svg>
+
+        <div class="arch-grid">
+          <div class="arch-card">
+            <h3>Preorder DFS Topology</h3>
+            <p>Every folder owns a contiguous [dir_id, subtree_end) integer range, turning recursive in:, zf tree, and zf stats into linear slice scans.</p>
+          </div>
+          <div class="arch-card">
+            <h3>Block-32 Name Trigrams</h3>
+            <p>Trigrams index 32-name blocks of unique filenames rather than duplicate copies, shrinking postings ~3x and verifying regex or glob once per unique name.</p>
+          </div>
+          <div class="arch-card">
+            <h3>Runtime SIMD Verification</h3>
+            <p>Probes AVX-512 BW, AVX2, SSE2, or AArch64 NEON at startup for case-folded substring scanning and accent-aware matching.</p>
+          </div>
+          <div class="arch-card">
+            <h3>Zero-Leak Worker Rebuilds</h3>
+            <p>Rebuilds run inside an isolated --build-worker child process that exits after writing, while live events replay from an in-memory causal journal.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="install" class="alt-band">
+      <div class="wrap">
+        <div class="sec-head">
+          <h2>Install ZenFind in Seconds</h2>
+          <p class="sec-desc">
+            Static Linux musl binaries for zf, zfd, zf-shim, and zenfindd work on every Linux distribution, paired with zenfind-ui for Wayland and X11 desktops.
+          </p>
+        </div>
+
+        <div class="install-grid">
+          <div class="cmd-block">
+            <h3>1. Standard Desktop + CLI + Live User Service</h3>
+            <pre><code>curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.sh | bash
+systemctl --user enable --now zenfindd-user.service
+zf --status</code></pre>
+            <p>Installs into ~/.local/bin with bash, zsh, and fish completions plus the desktop launcher.</p>
+          </div>
+
+          <div class="cmd-block">
+            <h3>2. Wire Transparent find / fd / plocate Acceleration</h3>
+            <pre><code>zf --audit-agents --fix
+zf gain</code></pre>
+            <p>Installs safe PATH shims for shells and coding agents; undo anytime with zf --unwire-agents.</p>
+          </div>
+
+          <div class="cmd-block">
+            <h3>3. Cargo Source or Nix Flake</h3>
+            <pre><code>cargo install --locked --git https://github.com/PedroACFerreira/ZenFind zenfind-cli zenfind-daemon
+nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
+            <p>Use the default flake output on headless servers or #gui on Wayland and X11 workstations.</p>
+          </div>
+
+          <div class="cmd-block">
+            <h3>4. Optional Whole-Drive fanotify System Service</h3>
+            <pre><code>./scripts/install.sh --system-service
+./scripts/install.sh --uninstall</code></pre>
+            <p>Uses 1 fanotify filesystem mark per drive and direct Btrfs B-tree scanning, gated to root via SO_PEERCRED.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-row">
+      <div>ZenFind v0.7.0, dual-licensed under MIT and Apache-2.0.</div>
+      <div class="foot-links">
+        <a href="https://github.com/PedroACFerreira/ZenFind">GitHub Repository</a>
+        <a href="https://github.com/PedroACFerreira/ZenGrep">Companion: ZenGrep (zrg)</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const html = document.documentElement;
+      const themeBtn = document.getElementById("themeToggle");
+      function applyTheme(mode) {
+        html.setAttribute("data-theme", mode);
+        themeBtn.textContent = mode === "dark" ? "Paper Light" : "Lab Dark";
+      }
+      const urlTheme = new URLSearchParams(window.location.search).get("theme");
+      if (urlTheme === "dark" || urlTheme === "light") {
+        applyTheme(urlTheme);
+      } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+        applyTheme("dark");
+      }
+      themeBtn.addEventListener("click", function () {
+        const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        applyTheme(next);
+        updateShimAccent();
+      });
+
+      const copyBtn = document.getElementById("copyInstallBtn");
+      const installCmd = document.getElementById("installCmd").textContent;
+      copyBtn.addEventListener("click", function () {
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(installCmd).catch(function () {});
+        }
+        copyBtn.textContent = "Copied";
+        setTimeout(function () { copyBtn.textContent = "Copy"; }, 1400);
+      });
+
+      // 256-block ZFNIDX03 visualizer (32 x 8 SVG matrix)
+      const gridEl = document.getElementById("blockGrid");
+      const svgNs = "http://www.w3.org/2000/svg";
+      const cells = [];
+      for (let i = 0; i < 256; i++) {
+        const col = i % 32;
+        const row = (i / 32) | 0;
+        const r = document.createElementNS(svgNs, "rect");
+        r.setAttribute("x", String(6 + col * 15.8));
+        r.setAttribute("y", String(6 + row * 15.2));
+        r.setAttribute("width", "12.8");
+        r.setAttribute("height", "12.2");
+        r.setAttribute("rx", "2.2");
+        r.setAttribute("class", "bcell");
+        gridEl.appendChild(r);
+        cells.push(r);
+      }
+
+      const queryInput = document.getElementById("heroQuery");
+      const planLatency = document.getElementById("planLatency");
+      const metaSubtree = document.getElementById("metaSubtree");
+      const metaPostings = document.getElementById("metaPostings");
+      const metaSurvivors = document.getElementById("metaSurvivors");
+
+      function hashStr(s) {
+        let h = 2166136261 >>> 0;
+        for (let i = 0; i < s.length; i++) {
+          h ^= s.charCodeAt(i);
+          h = Math.imul(h, 16777619) >>> 0;
+        }
+        return h;
+      }
+
+      const MEASURED_PRESETS = {
+        "in:/usr *.so": { driver: "ext:so posting intersect", latency: "0.83 ms", hits: 6 },
+        "src/main.rs": { driver: "parent(src) + name(main.rs)", latency: "2.85 ms", hits: 5 },
+        "size:>100mb": { driver: "128-entry [min,max] block skip", latency: "0.38 ms", hits: 7 },
+        "child:Cargo.toml": { driver: "Inverse child->parent postings", latency: "1.89 ms", hits: 9 }
+      };
+
+      function renderQueryPlan(raw) {
+        const q = (raw || "").trim();
+        let subStart = 0, subEnd = 256;
+        let subtreeLabel = "DFS [0..37,953,204)";
+        if (/in:\/usr\b/i.test(q)) {
+          subStart = 28; subEnd = 68;
+          subtreeLabel = "DFS [412,080..1,024,358)";
+        } else if (/in:|^\w+\//.test(q)) {
+          subStart = 72; subEnd = 148;
+          subtreeLabel = "Slash / scope interval prune";
+        }
+
+        const measured = MEASURED_PRESETS[q];
+        let driver = measured ? measured.driver : "Block-32 trigram intersect";
+        let latency = measured ? measured.latency : "Planner trace";
+        let targetHits = measured ? measured.hits : 8;
+
+        if (!measured) {
+          if (/\*\.so\b|ext:\w+/i.test(q)) {
+            driver = "Inverted extension postings";
+            targetHits = 6;
+          } else if (/^dm:today$/i.test(q)) {
+            driver = "Packed mtime block scan";
+            latency = "8.83 ms";
+            targetHits = 10;
+          } else if (/^(pic|audio|video|doc|code|zip):$/i.test(q)) {
+            driver = "Category extension union";
+            if (/^pic:$/i.test(q)) latency = "6.82 ms";
+            targetHits = 11;
+          } else if (/size:|dm:|modified:/i.test(q)) {
+            driver = "128-entry [min,max] block skip";
+            targetHits = 7;
+          } else if (/child:/i.test(q)) {
+            driver = "Inverse child->parent postings";
+            targetHits = 9;
+          } else if (/regex:|re:/i.test(q)) {
+            driver = "HIR required-literal trigrams";
+            targetHits = 5;
+          } else if (q.length === 0) {
+            driver = "Recent top-K scan";
+            targetHits = 12;
+          }
+        }
+
+        const seed = hashStr(q || "zenfind");
+        const hitSet = new Set();
+        const span = Math.max(1, subEnd - subStart);
+        for (let k = 0; k < targetHits; k++) {
+          const idx = subStart + ((Math.imul(seed + k * 97, 2654435761) >>> 16) % span);
+          hitSet.add(idx);
+        }
+
+        for (let i = 0; i < 256; i++) {
+          cells[i].setAttribute("class", hitSet.has(i)
+            ? "bcell is-hit"
+            : (i >= subStart && i < subEnd && subSpanNarrow(subStart, subEnd) ? "bcell in-subtree" : "bcell"));
+        }
+
+        planLatency.textContent = latency;
+        metaSubtree.textContent = subtreeLabel;
+        metaPostings.textContent = driver;
+        metaSurvivors.textContent = hitSet.size + " / 256 blocks touched";
+      }
+
+      function subSpanNarrow(s, e) { return (e - s) < 256; }
+
+      document.getElementById("heroPresets").addEventListener("click", function (ev) {
+        const btn = ev.target.closest("button[data-q]");
+        if (!btn) return;
+        document.querySelectorAll("#heroPresets button").forEach(function (b) { b.classList.remove("is-active"); });
+        btn.classList.add("is-active");
+        queryInput.value = btn.getAttribute("data-q");
+        renderQueryPlan(queryInput.value);
+      });
+      queryInput.addEventListener("input", function () {
+        document.querySelectorAll("#heroPresets button").forEach(function (b) { b.classList.remove("is-active"); });
+        renderQueryPlan(queryInput.value);
+      });
+      renderQueryPlan(queryInput.value);
+
+      // Benchmark switcher (true linear horizontal bar scale vs slowest baseline = 100%)
+      const BENCH = {
+        so: {
+          sub: "Counting *.so across /usr (612,278 entries, 28.5 GB, linear bar scale)",
+          rows: [
+            { name: "ZenFind (zfd)", val: "0.83 ms / 3.1 MiB RSS", pct: 0.15, zf: true },
+            { name: "plocate", val: "17.7 ms (21x slower)", pct: 3.24, zf: false },
+            { name: "fd", val: "52.2 ms / 59.5 MiB RSS (63x slower)", pct: 9.56, zf: false },
+            { name: "GNU find", val: "546.1 ms (659x slower)", pct: 100, zf: false }
+          ]
+        },
+        py: {
+          sub: "Listing all *.py paths across /usr (612,278 entries, linear bar scale)",
+          rows: [
+            { name: "ZenFind (zfd)", val: "11.1 ms / 6.1 MiB RSS", pct: 1.84, zf: true },
+            { name: "fd", val: "54.8 ms / 59.4 MiB RSS (5.0x slower)", pct: 9.09, zf: false },
+            { name: "GNU find", val: "602.6 ms (54x slower)", pct: 100, zf: false }
+          ]
+        },
+        stats: {
+          sub: "Recursive directory size breakdown of /usr (28.5 GB, linear bar scale)",
+          rows: [
+            { name: "ZenFind (zf stats)", val: "4.1 ms / 3.7 MiB RSS (0 disk reads)", pct: 0.34, zf: true },
+            { name: "GNU du -sb", val: "1,192.0 ms (288x slower)", pct: 100, zf: false }
+          ]
+        }
+      };
+
+      const benchBars = document.getElementById("benchBars");
+      const benchTaskSub = document.getElementById("benchTaskSub");
+      function renderBench(key) {
+        const data = BENCH[key];
+        benchTaskSub.textContent = data.sub;
+        benchBars.innerHTML = data.rows.map(function (r) {
+          return '<div class="bar-row">' +
+            '<div class="bar-top"><strong>' + r.name + '</strong><span class="mono">' + r.val + '</span></div>' +
+            '<div class="bar-track"><div class="bar-fill' + (r.zf ? ' zf' : '') + '" style="width:' + r.pct + '%"></div></div>' +
+            '</div>';
+        }).join("");
+      }
+      document.getElementById("benchTabs").addEventListener("click", function (ev) {
+        const btn = ev.target.closest("button[data-bench]");
+        if (!btn) return;
+        document.querySelectorAll("#benchTabs button").forEach(function (b) { b.classList.remove("is-active"); });
+        btn.classList.add("is-active");
+        renderBench(btn.getAttribute("data-bench"));
+      });
+      renderBench("so");
+
+      // Desktop UI screenshot switcher
+      const shotImg = document.getElementById("uiShotImg");
+      const shotCap = document.getElementById("uiShotCap");
+      document.getElementById("lensTabs").addEventListener("click", function (ev) {
+        const btn = ev.target.closest(".lens-btn");
+        if (!btn) return;
+        document.querySelectorAll("#lensTabs .lens-btn").forEach(function (b) { b.classList.remove("is-active"); });
+        btn.classList.add("is-active");
+        shotImg.src = btn.getAttribute("data-img");
+        shotCap.textContent = btn.getAttribute("data-cap");
+      });
+
+      // Shim state explorer
+      const SHIMS = {
+        find_read: {
+          cmd: "find . -name '*.toml'",
+          gate: "Pure read AST",
+          fast: true,
+          fastNote: "Index + 8T unwatched walk",
+          explain: "Pure read flags answer from zenfindd while an 8-thread getdents64 pass vouches any unwatched build or cache directory inside the target scope, matching GNU find output byte-for-byte."
+        },
+        fd_read: {
+          cmd: "fd -e rs -t f src",
+          gate: "fd read flags + gitignore",
+          fast: true,
+          fastNote: "Sub-ms index + .gitignore filter",
+          explain: "Standard fd searches use ZenFind's inverted extension index and hierarchical .gitignore / .fdignore rules at 5x to 63x higher speed and ~10x lower RAM."
+        },
+        find_exec: {
+          cmd: "find . -name '*.tmp' -delete",
+          gate: "Side-effect flag (-delete)",
+          fast: false,
+          fastNote: "Bypassed for mutations",
+          explain: "Whenever a command includes -delete, -exec, -execdir, -ok, -fprint, or -x, zf-shim immediately execvp-replaces itself with the real system binary so mutations never touch the cache."
+        }
+      };
+
+      function currentAccent() {
+        return html.getAttribute("data-theme") === "dark" ? "#DCA85B" : "#8D570E";
+      }
+
+      let activeShimKey = "find_read";
+      function renderShim(key) {
+        activeShimKey = key;
+        const s = SHIMS[key];
+        const acc = currentAccent();
+        document.getElementById("svgCmdLabel").textContent = s.cmd;
+        document.getElementById("svgGateLabel").textContent = s.gate;
+        document.getElementById("svgFastNote").textContent = s.fastNote;
+        document.getElementById("shimExplain").textContent = s.explain;
+
+        const fastBox = document.getElementById("svgFastBox");
+        const passBox = document.getElementById("svgPassBox");
+        const fastEdge = document.getElementById("svgFastEdge");
+        const passEdge = document.getElementById("svgPassEdge");
+
+        if (s.fast) {
+          fastBox.setAttribute("stroke", acc);
+          fastBox.setAttribute("stroke-width", "2.2");
+          fastBox.removeAttribute("stroke-opacity");
+          fastEdge.setAttribute("stroke", acc);
+          fastEdge.setAttribute("stroke-width", "2.4");
+          fastEdge.removeAttribute("stroke-opacity");
+
+          passBox.setAttribute("stroke", "currentColor");
+          passBox.setAttribute("stroke-opacity", "0.28");
+          passBox.setAttribute("stroke-width", "1.2");
+          passEdge.setAttribute("stroke", "currentColor");
+          passEdge.setAttribute("stroke-opacity", "0.25");
+          passEdge.setAttribute("stroke-width", "1.4");
+        } else {
+          passBox.setAttribute("stroke", acc);
+          passBox.setAttribute("stroke-width", "2.2");
+          passBox.removeAttribute("stroke-opacity");
+          passEdge.setAttribute("stroke", acc);
+          passEdge.setAttribute("stroke-width", "2.4");
+          passEdge.removeAttribute("stroke-opacity");
+
+          fastBox.setAttribute("stroke", "currentColor");
+          fastBox.setAttribute("stroke-opacity", "0.28");
+          fastBox.setAttribute("stroke-width", "1.2");
+          fastEdge.setAttribute("stroke", "currentColor");
+          fastEdge.setAttribute("stroke-opacity", "0.25");
+          fastEdge.setAttribute("stroke-width", "1.4");
+        }
+      }
+      function updateShimAccent() { renderShim(activeShimKey); }
+      document.getElementById("shimTabs").addEventListener("click", function (ev) {
+        const btn = ev.target.closest("button[data-shim]");
+        if (!btn) return;
+        document.querySelectorAll("#shimTabs button").forEach(function (b) { b.classList.remove("is-active"); });
+        btn.classList.add("is-active");
+        renderShim(btn.getAttribute("data-shim"));
+      });
+      renderShim("find_read");
+
+      // Syntax copy rows
+      const toast = document.getElementById("copiedSyntaxToast");
+      document.getElementById("syntaxList").addEventListener("click", function (ev) {
+        const row = ev.target.closest(".syntax-row");
+        if (!row) return;
+        const cmd = row.getAttribute("data-copy");
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(cmd).catch(function () {});
+        }
+        toast.textContent = "Copied: " + cmd;
+        setTimeout(function () {
+          toast.textContent = "Works identically in zf and zenfind-ui";
+        }, 1800);
+      });
+    })();
+  </script>
+</body>
+</html>

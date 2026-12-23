@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=ZenFind
+Comment=Instant whole-disk Linux file finder with ZenGrep content search
+Exec=%h/.local/bin/zenfind-ui
+Icon=zenfind
+Terminal=false
+Type=Application
+Categories=Utility;System;FileTools;
+Keywords=search;find;everything;files;zengrep;
+StartupWMClass=zenfind
