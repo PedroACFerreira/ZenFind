@@ -249,9 +249,9 @@ pub(super) enum Verdict {
 }
 
 const WALK_BUDGET: Duration = Duration::from_millis(2_500);
-const DAEMON_ASK_BUDGET: Duration = Duration::from_millis(80);
+const DAEMON_ASK_BUDGET: Duration = Duration::from_millis(200);
 /// For whole drives and homes, which are not walked instead.
-const DAEMON_ASK_BUDGET_UMBRELLA: Duration = Duration::from_millis(150);
+const DAEMON_ASK_BUDGET_UMBRELLA: Duration = Duration::from_millis(300);
 const SHIM_TOTAL_BUDGET: Duration = Duration::from_millis(3_000);
 const DIRECT_WALK_ENTRY_CAP: usize = 500_000;
 

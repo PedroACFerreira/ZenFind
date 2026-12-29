@@ -55,15 +55,15 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install differential parity tools (find, fd 10.3.0, plocate)
+      - name: Install differential parity tools (find, fd 10.5.2, plocate)
         run: |
           sudo apt-get update
           sudo apt-get install -y plocate curl tar
           FD_ARCH="$(uname -m)"
-          FD_TGZ="fd-v10.3.0-${FD_ARCH}-unknown-linux-musl.tar.gz"
-          curl -fsSL "https://github.com/sharkdp/fd/releases/download/v10.3.0/${FD_TGZ}" -o "$RUNNER_TEMP/${FD_TGZ}"
+          FD_TGZ="fd-v10.5.2-${FD_ARCH}-unknown-linux-musl.tar.gz"
+          curl -fsSL "https://github.com/sharkdp/fd/releases/download/v10.5.2/${FD_TGZ}" -o "$RUNNER_TEMP/${FD_TGZ}"
           tar -xzf "$RUNNER_TEMP/${FD_TGZ}" -C "$RUNNER_TEMP"
-          sudo install -m 0755 "$RUNNER_TEMP/fd-v10.3.0-${FD_ARCH}-unknown-linux-musl/fd" /usr/local/bin/fd
+          sudo install -m 0755 "$RUNNER_TEMP/fd-v10.5.2-${FD_ARCH}-unknown-linux-musl/fd" /usr/local/bin/fd
           sudo ln -sf /usr/local/bin/fd /usr/bin/fd
           sudo ln -sf /usr/local/bin/fd /usr/local/bin/fdfind
           fd --version
@@ -108,10 +108,10 @@ jobs:
           fi
       - name: Compile everything, tests included
         run: cargo check --locked --workspace --all-targets
-      - name: Test core, CLI, daemon, and UI library (including native live watchers)
+      - name: Test core, CLI, daemon, and UI unit tests (including native live watchers)
         run: |
           cargo test --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon
-          cargo test --locked -p zenfind-ui --lib
+          cargo test --locked -p zenfind-ui --bins
       - name: Install, upgrade and uninstall with install.ps1
         if: runner.os == 'Windows'
         shell: powershell

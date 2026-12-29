@@ -567,9 +567,9 @@
           <p class="kicker">Whole-disk filename, metadata, and subtree index for Linux, macOS, and Windows</p>
           <h1>Find any file across 38 million entries in milliseconds.</h1>
           <p class="lead">
-            ZenFind indexes NVMe, SATA, APFS, NTFS, and Btrfs drives into one compact memory-mapped file (~25–31 bytes per entry),
-            keeps it live in a low-memory watcher daemon, accelerates <code>find</code>, <code>fd</code>, and <code>plocate</code>
-            for shells and coding agents, and ships a native desktop app across Linux, macOS, and Windows.
+            ZenFind indexes your drives into one compact file (~25 to 31 bytes per entry),
+            keeps it current in a lightweight background watcher, accelerates <code>find</code>, <code>fd</code>, and <code>plocate</code>
+            for shells and coding agents, and includes a desktop app across Linux, macOS, and Windows.
           </p>
 
           <div class="install-box">
@@ -588,20 +588,20 @@
             </div>
             <div class="stat-card">
               <div class="stat-val">~2 ms</div>
-              <div class="stat-lbl">Standalone dupe: / sizedupe: / dmdupe: via ZFNCFLD2</div>
+              <div class="stat-lbl">Duplicate name, size, or date check across 50M+ files</div>
             </div>
             <div class="stat-card">
               <div class="stat-val">9.2 MiB</div>
-              <div class="stat-lbl">Daemon private heap (up to 2.5M folder watch cap)</div>
+              <div class="stat-lbl">Watcher memory (up to 2.5M watched folders)</div>
             </div>
           </div>
         </div>
 
-        <div class="card" aria-label="Interactive ZFNIDX04 block pruning visualizer">
+        <div class="card" aria-label="Interactive index block pruning visualizer">
           <div class="card-head">
             <div>
-              <div class="card-title">ZFNIDX04 Query Planner Explorer</div>
-              <div class="card-sub">Illustrative 256-block projection of the 37,953,204-entry index</div>
+              <div class="card-title">Query Planner Explorer</div>
+              <div class="card-sub">Illustrative 256-block view of a 37,953,204-file index</div>
             </div>
             <span class="brand-tag mono" id="planLatency">0.83 ms</span>
           </div>
@@ -665,12 +665,12 @@
             <div class="bar-list" id="benchBars"></div>
 
             <div class="honest-box">
-              <h3>When ZenFind is not the right tool</h3>
+              <h3>Good to know</h3>
               <ul>
-                <li><strong>Platform-specific kernel features:</strong> privileged whole-mount fanotify and direct Btrfs B-tree scanning are Linux --system-service features; macOS uses FSEvents, Windows uses ReadDirectoryChangesW, and zf-shim intercepts find/fd/plocate on Linux and macOS while Windows wires fd.exe to zfd.exe.</li>
-                <li><strong>Transient network mounts:</strong> NFS, SMB, and ephemeral FUSE mounts are skipped by default; use stock fd or find there.</li>
-                <li><strong>Linux user-mode watch ceiling:</strong> unprivileged inotify caps at half of max_user_watches (up to 2.5M folders, with Btrfs generation fast catch-up skip). Use --system-service on Linux for single-mark fanotify per drive.</li>
-                <li><strong>Pure file-body grep:</strong> ZenFind indexes names, paths, sizes, and mtimes. Pair with <a href="https://github.com/PedroACFerreira/ZenGrep">ZenGrep (zrg)</a> for full-text search.</li>
+                <li><strong>Network and virtual mounts:</strong> remote network shares and temporary virtual folders are skipped by default; standard <code>fd</code> and <code>find</code> handle them normally.</li>
+                <li><strong>Very large folder counts on Linux:</strong> standard user installs watch up to half of your system's folder-watch budget so editors keep plenty of headroom, refreshing any remaining folders in the background.</li>
+                <li><strong>Windows command shims:</strong> Windows installs link <code>fd</code> and <code>fdfind</code> while leaving <code>C:\Windows\System32\find.exe</code> untouched so legacy scripts keep working.</li>
+                <li><strong>Searching inside file text:</strong> ZenFind indexes names, paths, sizes, and dates. Pair it with <a href="https://github.com/PedroACFerreira/ZenGrep">ZenGrep (zrg)</a> for instant repo-wide text search.</li>
               </ul>
             </div>
           </div>
@@ -679,7 +679,7 @@
             <div class="card-head">
               <div>
                 <div class="card-title">Whole-Disk Scale (37,953,204 entries, 7.7 TB, 5 drives)</div>
-                <div class="card-sub">Full reindex in 16.5 s inside a short-lived worker subprocess</div>
+                <div class="card-sub">Full index build in 16.5 s inside a short-lived helper process</div>
               </div>
             </div>
             <div class="table-wrap">
@@ -689,20 +689,20 @@
                     <th>Query</th>
                     <th class="num">Matches</th>
                     <th class="num">Median</th>
-                    <th>Execution path</th>
+                    <th>What it checks</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr><td><code>*.typ</code></td><td class="num">164</td><td class="num"><strong>0.03 ms</strong></td><td>Extension inverted index</td></tr>
-                  <tr><td><code>zengrep</code></td><td class="num">268</td><td class="num"><strong>0.08 ms</strong></td><td>Block-32 unique-name trigrams</td></tr>
-                  <tr><td><code>size:&gt;100mb</code></td><td class="num">5,931</td><td class="num"><strong>0.38 ms</strong></td><td>128-entry bit-packed block min/max</td></tr>
-                  <tr><td><code>regex:^main\.rs$</code></td><td class="num">4,381</td><td class="num"><strong>0.73 ms</strong></td><td>HIR literal trigram extraction</td></tr>
-                  <tr><td><code>cargo toml</code></td><td class="num">29,899</td><td class="num"><strong>0.81 ms</strong></td><td>Multi-word trigram intersection</td></tr>
-                  <tr><td><code>child:Cargo.toml</code></td><td class="num">25,008</td><td class="num"><strong>1.89 ms</strong></td><td>Inverse parent lookup (live-aware)</td></tr>
-                  <tr><td><code>*.rs</code></td><td class="num">988,452</td><td class="num"><strong>2.67 ms</strong></td><td>Extension postings + bounded top-K</td></tr>
-                  <tr><td><code>src/main.rs</code></td><td class="num">2,264</td><td class="num"><strong>2.85 ms</strong></td><td>Slash-segment DFS interval pruning</td></tr>
-                  <tr><td><code>*.pdf size:&gt;1mb</code></td><td class="num">397,969</td><td class="num"><strong>2.98 ms</strong></td><td>Extension postings + packed sizes</td></tr>
-                  <tr><td><code>zf stats -I /usr</code></td><td class="num">612,278</td><td class="num"><strong>2.13 ms</strong></td><td>Contiguous range sum, 0 disk I/O</td></tr>
+                  <tr><td><code>*.typ</code></td><td class="num">164</td><td class="num"><strong>0.03 ms</strong></td><td>File extension</td></tr>
+                  <tr><td><code>zengrep</code></td><td class="num">268</td><td class="num"><strong>0.08 ms</strong></td><td>Filename substring</td></tr>
+                  <tr><td><code>size:&gt;100mb</code></td><td class="num">5,931</td><td class="num"><strong>0.38 ms</strong></td><td>File size range</td></tr>
+                  <tr><td><code>regex:^main\.rs$</code></td><td class="num">4,381</td><td class="num"><strong>0.73 ms</strong></td><td>Regular expression</td></tr>
+                  <tr><td><code>cargo toml</code></td><td class="num">29,899</td><td class="num"><strong>0.81 ms</strong></td><td>Multiple filename terms</td></tr>
+                  <tr><td><code>child:Cargo.toml</code></td><td class="num">25,008</td><td class="num"><strong>1.89 ms</strong></td><td>Folders containing Cargo.toml</td></tr>
+                  <tr><td><code>*.rs</code></td><td class="num">988,452</td><td class="num"><strong>2.67 ms</strong></td><td>Common extension across disk</td></tr>
+                  <tr><td><code>src/main.rs</code></td><td class="num">2,264</td><td class="num"><strong>2.85 ms</strong></td><td>Folder + filename suffix</td></tr>
+                  <tr><td><code>*.pdf size:&gt;1mb</code></td><td class="num">397,969</td><td class="num"><strong>2.98 ms</strong></td><td>Extension + size</td></tr>
+                  <tr><td><code>zf stats -I /usr</code></td><td class="num">612,278</td><td class="num"><strong>2.13 ms</strong></td><td>Folder &amp; extension totals, 0 disk reads</td></tr>
                 </tbody>
               </table>
             </div>
@@ -763,9 +763,9 @@
     <section id="shims" class="alt-band">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Default Auto-Wired Shims for Local Shells, Remote SSH &amp; Coding Agents</h2>
+          <h2>Automatic Acceleration for Local Shells, Remote SSH &amp; Coding Agents</h2>
           <p class="sec-desc">
-            <code>install.sh</code> and <code>install.ps1</code> (via <code>zf --audit-agents --fix</code>; opt out with <code>--no-wire-agents</code> / <code>-NoWireAgents</code>) wire loop-safe <code>find</code> (including symbolic <code>-perm</code> and <code>find -H</code>), <code>fd</code>, and <code>plocate</code> shims, non-interactive SSH <code>~/.bashrc</code> PATH priority, and agent skills automatically—vouching or 8-thread <code>direct_walk</code>-accelerating unwatched and excluded build folders while delegating mutations untouched.
+            <code>install.sh</code> and <code>install.ps1</code> set up loop-safe <code>find</code>, <code>fd</code>, and <code>plocate</code> shims, non-interactive SSH <code>PATH</code> priority, and coding-agent skill files automatically, checking any unwatched build folders on the fly while passing file-modifying commands straight to the system tool.
           </p>
         </div>
 
@@ -807,7 +807,7 @@
             </svg>
 
             <p class="card-sub" id="shimExplain">
-              Pure read flags answer from zenfindd while an 8-thread getdents64 pass vouches any unwatched build or cache directory inside the target scope, matching GNU find output byte-for-byte.
+              Read-only searches answer from the live index while a parallel local walk checks any unwatched build or cache directory inside your target folder, matching system find output line for line.
             </p>
           </div>
 
@@ -860,50 +860,50 @@
     <section id="architecture">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Inside ZFNIDX04 + ZFNCFLD2: ~25–31 Bytes per File</h2>
+          <h2>How the Index Stays Under 31 Bytes per File</h2>
           <p class="sec-desc">
-            Every structure is memory-mapped directly from disk with zero pointer chasing, checksummed pre-computed duplicate/case-fold tables, and isolated out-of-process rebuilds.
+            A single compact file read directly from memory, with pre-computed duplicate tables and short-lived helper rebuilds that return all build memory to the OS.
           </p>
         </div>
 
-        <svg class="shim-svg" viewBox="0 0 980 112" role="img" aria-label="ZFNIDX04 binary file layout">
+        <svg class="shim-svg" viewBox="0 0 980 112" role="img" aria-label="ZenFind index file layout">
           <rect x="12" y="18" width="120" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
-          <text x="72" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Header (360 B)</text>
-          <text x="72" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Magic, roots, checksum</text>
+          <text x="72" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Header</text>
+          <text x="72" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Roots &amp; checksum</text>
 
           <rect x="142" y="18" width="200" height="76" rx="6" fill="none" stroke="var(--accent)" stroke-width="2"/>
-          <text x="242" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">EntryRec (8 B x N)</text>
-          <text x="242" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.8">DFS preorder + DirRec (12 B)</text>
+          <text x="242" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">File &amp; Folder Tree</text>
+          <text x="242" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.8">8 B per file in folder order</text>
 
           <rect x="352" y="18" width="205" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
-          <text x="454" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Packed Sizes &amp; Mtimes</text>
-          <text x="454" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">128-entry blocks + [min, max]</text>
+          <text x="454" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Sizes &amp; Dates</text>
+          <text x="454" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">128-file blocks + min/max</text>
 
           <rect x="567" y="18" width="215" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
-          <text x="674" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Unique Names + Block-32</text>
-          <text x="674" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Deduplicated names &amp; trigrams</text>
+          <text x="674" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Unique Filenames</text>
+          <text x="674" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Deduplicated names &amp; 3-char keys</text>
 
           <rect x="792" y="18" width="176" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
-          <text x="880" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Ext &amp; ZFNCFLD2</text>
-          <text x="880" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Postings &amp; ~2 ms dupes</text>
+          <text x="880" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Extensions &amp; Dupes</text>
+          <text x="880" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">~2 ms duplicate lookups</text>
         </svg>
 
         <div class="arch-grid">
           <div class="arch-card">
-            <h3>Preorder DFS Topology</h3>
-            <p>Every folder owns a contiguous [dir_id, subtree_end) integer range, turning recursive in:, zf tree, and zf stats into linear slice scans.</p>
+            <h3>Folder-Order Layout</h3>
+            <p>Every folder occupies one contiguous slice of the table, turning <code>in:</code> scopes, directory trees, and folder size totals into straight sequential scans.</p>
           </div>
           <div class="arch-card">
-            <h3>ZFNCFLD2 Dupe &amp; Fold Tables</h3>
-            <p>Checksummed pre-computed case-fold alias, duplicate-name, duplicate-size, and duplicate-mtime tables answer standalone dupe:, sizedupe:, and dmdupe: in ~2 ms at ~20 MiB RSS.</p>
+            <h3>Instant Duplicate Tables</h3>
+            <p>Pre-computed duplicate-name, duplicate-size, and duplicate-date tables answer <code>dupe:</code>, <code>sizedupe:</code>, and <code>dmdupe:</code> in ~2 ms across 50M+ files.</p>
           </div>
           <div class="arch-card">
-            <h3>Runtime SIMD &amp; Sub-ms Brace Globs</h3>
-            <p>Probes AVX-512 BW, AVX2, SSE2, or AArch64 NEON at startup for accent-aware substring scans, and pre-expands brace globs like <code>*.{rs,toml}</code> at parse time for sub-millisecond (~200x faster) matching.</p>
+            <h3>Fast Wildcards &amp; Accents</h3>
+            <p>Uses wide CPU vector instructions automatically for case-insensitive and accent-aware matching, and expands brace globs like <code>*.{rs,toml}</code> up front.</p>
           </div>
           <div class="arch-card">
-            <h3>3-Min Compaction &amp; Storm Hibernation</h3>
-            <p>Clean live deltas compact in memory every 3 minutes inside an isolated SCHED_IDLE + IOPRIO_CLASS_IDLE worker, zero-query build storms hibernate background walks, <code>--exclude</code> / <code>~/.config/zenfind/ignore</code> skip scratch trees, and Btrfs roots skip clean generations.</p>
+            <h3>Quiet Background Updates</h3>
+            <p>Live edits fold into memory every few minutes in a low-priority helper process, pause during heavy builds when idle, and survive daemon restarts.</p>
           </div>
         </div>
       </div>
@@ -914,40 +914,21 @@
         <div class="sec-head">
           <h2>Install ZenFind on Linux, macOS, or Windows</h2>
           <p class="sec-desc">
-            Prebuilt 8-platform release archives across Linux (x86_64/aarch64 gnu + static musl), macOS (Intel &amp; Apple Silicon), and Windows (x64 &amp; ARM64), with single-directory installs into <code>~/.local/bin</code> or <code>%USERPROFILE%\.local\bin</code> wiring CLI shims, non-interactive SSH PATH, coding-agent skills, live watcher daemon, and desktop UI out of the box.
+            Prebuilt archives for Linux, macOS, and Windows install into <code>~/.local/bin</code> (or <code>%USERPROFILE%\.local\bin</code>) and set up the CLI, background watcher, desktop app, and coding-agent integration in one step.
           </p>
         </div>
 
-        <div class="install-grid">
+        <div class="two-col">
           <div class="cmd-block">
-            <h3>1. Linux &amp; macOS (Auto-Wires Shims + Agents by Default)</h3>
-            <pre><code>curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.sh | bash
-systemctl --user enable --now zenfindd-user.service  # Linux (macOS launchd starts automatically)
-zf --status</code></pre>
-            <p>Installs into ~/.local/bin and wires find/fd/plocate shims + SSH PATH + agent skills (pass --no-wire-agents for side-by-side).</p>
+            <h3>Linux &amp; macOS</h3>
+            <pre><code>curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.sh | bash</code></pre>
+            <p>Pass <code>--no-gui</code> on headless servers, <code>--no-wire-agents</code> for side-by-side install, or <code>--uninstall</code> to remove cleanly.</p>
           </div>
 
           <div class="cmd-block">
-            <h3>2. Windows PowerShell (Auto-Wires fd.exe + Agent Skills)</h3>
-            <pre><code>irm https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.ps1 | iex
-zf --daemon
-zf --status</code></pre>
-            <p>Installs into %USERPROFILE%\.local\bin, updates User PATH, and wires fd.exe + skills (pass -NoWireAgents to opt out or -StartAtLogon).</p>
-          </div>
-
-          <div class="cmd-block">
-            <h3>3. Opt-In Telemetry, Excludes, Cargo Source, or Nix Flake</h3>
-            <pre><code>zf --telemetry on &amp;&amp; zf --gain &amp;&amp; ZENFIND_EXCLUDE=/scratch zf --status
-cargo install --locked --git https://github.com/PedroACFerreira/ZenFind zenfind-cli zenfind-daemon
-nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
-            <p>Enable opt-in local telemetry (zf --telemetry on) to inspect accelerated calls with zf --gain; undo shim &amp; PATH wiring anytime with zf --unwire-agents.</p>
-          </div>
-
-          <div class="cmd-block">
-            <h3>4. Optional Linux Whole-Drive fanotify + /usr/local/bin Service</h3>
-            <pre><code>./scripts/install.sh --system-service
-./scripts/install.sh --uninstall --system-service</code></pre>
-            <p>Linux root service using 1 fanotify mark per drive, direct Btrfs B-tree scanning, and /usr/local/bin symlinks.</p>
+            <h3>Windows (PowerShell)</h3>
+            <pre><code>irm https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.ps1 | iex</code></pre>
+            <p>Pass <code>-StartAtLogon</code> to launch the background watcher automatically at sign-in, <code>-NoWireAgents</code> to skip shims, or <code>-Uninstall</code> to remove.</p>
           </div>
         </div>
       </div>
@@ -1076,17 +1057,17 @@ nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
             if (/^pic:$/i.test(q)) latency = "6.82 ms";
             targetHits = 11;
           } else if (/\b(dupe|sizedupe|dmdupe):/i.test(q)) {
-            driver = "ZFNCFLD2 pre-computed dupe table";
+            driver = "Pre-computed duplicate table";
             latency = "~2.0 ms";
             targetHits = 6;
           } else if (/size:|dm:|modified:/i.test(q)) {
-            driver = "128-entry [min,max] block skip";
+            driver = "128-file [min,max] block skip";
             targetHits = 7;
           } else if (/child:/i.test(q)) {
-            driver = "Inverse child->parent postings";
+            driver = "Inverse child->parent lookup";
             targetHits = 9;
           } else if (/regex:|re:/i.test(q)) {
-            driver = "HIR required-literal trigrams";
+            driver = "Literal substring prefilter";
             targetHits = 5;
           } else if (q.length === 0) {
             driver = "Recent top-K scan";
@@ -1195,10 +1176,10 @@ nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
       const SHIMS = {
         find_read: {
           cmd: "find . -name '*.toml'",
-          gate: "Pure read AST",
+          gate: "Read-only search",
           fast: true,
-          fastNote: "Index + 8T unwatched walk",
-          explain: "Pure read flags answer from zenfindd while an 8-thread getdents64 pass vouches any unwatched build or cache directory inside the target scope, matching GNU find output byte-for-byte."
+          fastNote: "Index + unwatched folder check",
+          explain: "Read-only searches answer from the live index while a parallel local walk checks any unwatched build or cache directory inside your target folder, matching system find output line for line."
         },
         fd_read: {
           cmd: "fd -e rs -t f src",

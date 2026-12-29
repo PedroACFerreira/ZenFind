@@ -44,11 +44,14 @@ jobs:
       - name: Install Linux GUI & parity test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y shellcheck fd-find plocate pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
-          if [ -x /usr/bin/fdfind ]; then
-            [ -e /usr/local/bin/fd ] || sudo ln -s /usr/bin/fdfind /usr/local/bin/fd
-            [ -e /usr/bin/fd ] || sudo ln -s /usr/bin/fdfind /usr/bin/fd
-          fi
+          sudo apt-get install -y shellcheck plocate curl tar pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+          FD_ARCH="$(uname -m)"
+          FD_TGZ="fd-v10.5.2-${FD_ARCH}-unknown-linux-musl.tar.gz"
+          curl -fsSL "https://github.com/sharkdp/fd/releases/download/v10.5.2/${FD_TGZ}" -o "$RUNNER_TEMP/${FD_TGZ}"
+          tar -xzf "$RUNNER_TEMP/${FD_TGZ}" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/fd-v10.5.2-${FD_ARCH}-unknown-linux-musl/fd" /usr/local/bin/fd
+          sudo ln -sf /usr/local/bin/fd /usr/bin/fd
+          sudo ln -sf /usr/local/bin/fd /usr/local/bin/fdfind
       - name: Run shellcheck, full test suite, & strict clippy
         run: |
           shellcheck scripts/install.sh

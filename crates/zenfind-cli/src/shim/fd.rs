@@ -107,12 +107,40 @@ fn gitconfig_has_custom_excludes(path: &Path) -> bool {
 
 fn has_unusual_fd_config() -> bool {
     let set = |k: &str| env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let config = set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config")));
+    let home = set("HOME");
+    let config = set("XDG_CONFIG_HOME").or_else(|| Some(home.as_ref()?.join(".config")));
+    let apple_fd = cfg!(target_os = "macos")
+        && set("XDG_CONFIG_HOME").is_none()
+        && home
+            .as_ref()
+            .is_some_and(|h| h.join("Library/Application Support/fd/ignore").exists());
+    let global_git_unusual = match set("GIT_CONFIG_GLOBAL") {
+        Some(p) => gitconfig_has_custom_excludes(&p),
+        None => {
+            home.as_ref()
+                .is_some_and(|h| gitconfig_has_custom_excludes(&h.join(".gitconfig")))
+                || config.as_ref().is_some_and(|c| {
+                    c.join("git/ignore").exists()
+                        || gitconfig_has_custom_excludes(&c.join("git/config"))
+                })
+        }
+    };
+    let no_sys = env::var_os("GIT_CONFIG_NOSYSTEM")
+        .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "yes")));
+    let sys_git_unusual = !no_sys
+        && (set("GIT_CONFIG_SYSTEM").is_some_and(|p| gitconfig_has_custom_excludes(&p))
+            || [
+                "/etc/gitconfig",
+                "/opt/homebrew/etc/gitconfig",
+                "/usr/local/etc/gitconfig",
+            ]
+            .iter()
+            .any(|p| gitconfig_has_custom_excludes(Path::new(p))));
     config.is_none_or(|c| c.join("fd/ignore").exists())
+        || apple_fd
         || set("GIT_CONFIG_COUNT").is_some()
-        || set("GIT_CONFIG_GLOBAL").is_some()
-        || set("GIT_CONFIG_SYSTEM").is_some_and(|p| p.exists())
-        || gitconfig_has_custom_excludes(Path::new("/etc/gitconfig"))
+        || global_git_unusual
+        || sys_git_unusual
 }
 
 pub(super) fn parse_fd_args(raw_args: &[OsString]) -> Result<FdPlan, &'static str> {

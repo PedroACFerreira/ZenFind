@@ -792,7 +792,7 @@ fn write_preserving_mode(path: &Path, content: &[u8], default_mode: u32) -> std:
     })
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn env_d_dir(home: &Path) -> PathBuf {
     if home_dir().is_some_and(|h| is_same_path(&h, home))
         && let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty())

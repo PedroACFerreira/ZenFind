@@ -742,6 +742,11 @@ fn current_realtime_ns() -> i128 {
 
 /// Run as `find`, `fd`, `fdfind`, `plocate` or `locate`, whichever name this was started with.
 pub fn shim_main() {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        // Keep the Mach-O / ELF early-constructor `.o` member pulled in from `libzenfind_cli.rlib`.
+        std::hint::black_box(&INIT_CHECK_STDOUT);
+    }
     install_sigpipe_ignore();
     let mut raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     let (kind, argv0) = detect_prog_and_argv0(&mut raw_args);

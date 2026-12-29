@@ -431,7 +431,18 @@ fn silent_stalled_ipc_client_does_not_block_concurrent_queries() {
     let last = crowd.last_mut().unwrap();
     last.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    assert_eq!(last.read(&mut [0u8; 1]).unwrap(), 0);
+    let mut probe = [0u8; 1];
+    if last.read(&mut probe).unwrap() != 0 {
+        // On Windows, `connect_ipc` sends the 32-byte auth handshake up front, so excess sockets
+        // receive an explicit `Response::Error("daemon busy")` frame before closing cleanly.
+        let mut rest = Vec::from(&probe[..]);
+        last.read_to_end(&mut rest).unwrap();
+        let text = String::from_utf8_lossy(&rest);
+        assert!(
+            text.contains("daemon busy"),
+            "expected EOF or daemon busy rejection, got: {text:?}"
+        );
+    }
 
     // A client sending an oversized/malformed frame gets an explicit `Response::Error` before close.
     {

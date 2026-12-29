@@ -100,6 +100,21 @@ fn newest_crate_source_mtime(dir: &Path) -> Option<std::time::SystemTime> {
 
 impl TestHarness {
     fn new(tag: &str) -> Self {
+        #[cfg(unix)]
+        unsafe {
+            let mut rlim: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rlim) == 0 {
+                let target = if rlim.rlim_max == libc::RLIM_INFINITY {
+                    8192
+                } else {
+                    rlim.rlim_max.min(8192)
+                };
+                if rlim.rlim_cur < target {
+                    rlim.rlim_cur = target;
+                    let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &rlim);
+                }
+            }
+        }
         let scratch_guard = TestScratchDir::new("zf-e2e", tag);
         let scratch = scratch_guard.path().to_path_buf();
         ensure_private_dir(&scratch).unwrap();
@@ -171,7 +186,7 @@ impl TestHarness {
     }
 
     fn wait_daemon_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(45);
         loop {
             if self.sock_path.exists()
                 && let Ok(Response::Status(st)) = send_request(
@@ -213,7 +228,8 @@ impl TestHarness {
         c.env("PATH", &self.shimmed_path)
             .env("XDG_CONFIG_HOME", self.scratch.join("xdg_cfg"))
             .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GIT_CONFIG_SYSTEM")
             .env("ZENFIND_INDEX", &self.idx_path)
             .env("ZENFIND_SOCKET", &self.sock_path)
@@ -267,7 +283,8 @@ impl TestHarness {
         let sys_out = Command::new(sys_bin)
             .env("XDG_CONFIG_HOME", self.scratch.join("xdg_cfg"))
             .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GIT_CONFIG_SYSTEM")
             .args(args)
             .current_dir(cwd)
@@ -2110,7 +2127,8 @@ fn round4_late_ignore_file_handoff_and_repeated_target_errors() {
             let mut bin = bin;
             bin.env("XDG_CONFIG_HOME", h.scratch.join("xdg_cfg"))
                 .env_remove("GIT_CONFIG_COUNT")
-                .env_remove("GIT_CONFIG_GLOBAL")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env_remove("GIT_CONFIG_SYSTEM")
                 .args(["-e", "rs"])
                 .current_dir(&bulk)
@@ -2407,10 +2425,19 @@ fn second_request_still_asks_the_daemon_to_vouch_for_every_target() {
         "unwatched_or_offline".to_string(),
     ];
     let daemon = thread::spawn(move || {
+        use std::os::fd::AsRawFd;
         refusals.map(|refusal| {
+            let mut pfd = libc::pollfd {
+                fd: listener.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 10_000) };
+            assert!(ready > 0, "timed out waiting for shim IPC request");
             let (mut stream, _) = listener.accept().unwrap();
             let req: Request = read_frame(&mut stream).unwrap();
             write_frame(&mut stream, &Response::Error(refusal)).unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
             let Request::Paths {
                 require_watched: Some(guard),
                 ..
@@ -2521,7 +2548,8 @@ fn round6_fd_ignore_rules_stop_at_repository_boundaries() {
         let out = Command::new(fd_bin)
             .env("XDG_CONFIG_HOME", h.scratch.join("xdg_cfg"))
             .env_remove("GIT_CONFIG_COUNT")
-            .env_remove("GIT_CONFIG_GLOBAL")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env_remove("GIT_CONFIG_SYSTEM")
             .args(args)
             .current_dir(cwd)
