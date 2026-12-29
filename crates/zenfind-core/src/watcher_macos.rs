@@ -215,6 +215,7 @@ impl Watch {
         let handle = thread::Builder::new()
             .name("zenfind-fsevents".into())
             .spawn(move || unsafe {
+                let _ = &stream_send;
                 let stream = stream_send.0;
                 let target = &*(target_addr as *const Target);
                 let rl = CFRunLoopGetCurrent();

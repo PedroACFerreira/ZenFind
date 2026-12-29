@@ -1051,7 +1051,11 @@ mod tests {
 
         let dir = TestScratchDir::new("zfd-excl", "fp");
         let root = dir.join("root");
-        let secret = root.join("secret_space ");
+        let secret = root.join(if cfg!(windows) {
+            "secret space"
+        } else {
+            "secret_space "
+        });
         fs::create_dir_all(&secret).unwrap();
         fs::write(root.join("keep.rs"), "pub fn ok() {}").unwrap();
         fs::write(secret.join("key.pem"), "secret").unwrap();

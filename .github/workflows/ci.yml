@@ -48,21 +48,25 @@ jobs:
             target: aarch64-unknown-linux-gnu
             build_gui: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Install differential parity tools (find, fd, plocate)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install differential parity tools (find, fd 10.3.0, plocate)
         run: |
           sudo apt-get update
-          sudo apt-get install -y fd-find plocate
-          if [ -x /usr/bin/fdfind ]; then
-            [ -e /usr/local/bin/fd ] || sudo ln -s /usr/bin/fdfind /usr/local/bin/fd
-            [ -e /usr/bin/fd ] || sudo ln -s /usr/bin/fdfind /usr/bin/fd
-          fi
+          sudo apt-get install -y plocate curl tar
+          FD_ARCH="$(uname -m)"
+          FD_TGZ="fd-v10.3.0-${FD_ARCH}-unknown-linux-musl.tar.gz"
+          curl -fsSL "https://github.com/sharkdp/fd/releases/download/v10.3.0/${FD_TGZ}" -o "$RUNNER_TEMP/${FD_TGZ}"
+          tar -xzf "$RUNNER_TEMP/${FD_TGZ}" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/fd-v10.3.0-${FD_ARCH}-unknown-linux-musl/fd" /usr/local/bin/fd
+          sudo ln -sf /usr/local/bin/fd /usr/bin/fd
+          sudo ln -sf /usr/local/bin/fd /usr/local/bin/fdfind
+          fd --version
       - name: Install Linux GUI system libraries
         if: matrix.build_gui
         run: |
@@ -91,11 +95,11 @@ jobs:
           - name: macos-aarch64
             os: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install differential parity tools (fd) on macOS
         if: runner.os == 'macOS'
         run: |
@@ -134,14 +138,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
           targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install Linux GUI, shellcheck, & musl toolchains
         run: |
           sudo apt-get update
