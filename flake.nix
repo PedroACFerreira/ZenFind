@@ -1,5 +1,5 @@
 {
-  description = "ZenFind (zf / zfd / zf-shim / zenfindd / zenfind-ui) — Instant whole-disk Linux file finder";
+  description = "ZenFind (zf / zfd / zf-shim / zenfindd / zenfind-ui) — Instant whole-disk file finder for Linux, macOS, and Windows";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -17,20 +17,22 @@
           # Headless CLI, shim, + daemon package (zero GUI/X11/Wayland dependencies).
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "zenfind";
-            version = "0.7.0";
+            version = "0.8.0";
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [ "-p" "zenfind-cli" "-p" "zenfind-daemon" ];
+            cargoBuildFlags = [ "-p" "zenfind-cli" "-p" "zenfind-daemon" "--bin" "zf" "--bin" "zenfindd" ];
             nativeBuildInputs = [ pkgs.installShellFiles ];
             doCheck = false;
             postInstall = ''
+              ln -f $out/bin/zf $out/bin/zfd
+              ln -f $out/bin/zf $out/bin/zf-shim
               installShellCompletion --cmd zf \
                 --bash <($out/bin/zf --completions bash) \
                 --fish <($out/bin/zf --completions fish) \
                 --zsh <($out/bin/zf --completions zsh)
             '';
             meta = with pkgs.lib; {
-              description = "Instant whole-disk Linux file finder with Everything syntax, fd/find/plocate shims, and live watching";
+              description = "Instant whole-disk file finder with Everything syntax, fd/find/plocate shims, and live watching";
               homepage = "https://github.com/PedroACFerreira/ZenFind";
               license = with licenses; [ mit asl20 ];
               platforms = platforms.linux;
@@ -51,13 +53,16 @@
             ];
           in pkgs.rustPlatform.buildRustPackage {
             pname = "zenfind-full";
-            version = "0.7.0";
+            version = "0.8.0";
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
+            cargoBuildFlags = [ "-p" "zenfind-cli" "-p" "zenfind-daemon" "-p" "zenfind-ui" "--bin" "zf" "--bin" "zenfindd" "--bin" "zenfind-ui" ];
             nativeBuildInputs = [ pkgs.pkg-config pkgs.installShellFiles pkgs.makeWrapper ];
             buildInputs = guiLibs;
             doCheck = false;
             postInstall = ''
+              ln -f $out/bin/zf $out/bin/zfd
+              ln -f $out/bin/zf $out/bin/zf-shim
               wrapProgram $out/bin/zenfind-ui \
                 --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath guiLibs}
               installShellCompletion --cmd zf \

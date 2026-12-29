@@ -1,10 +1,64 @@
 //! Private atomic persistence for preferences, named bookmarks, search history, and window layout.
 
 use std::fs;
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use zenfind_core::paths::{user_config_dir, write_private_file};
 use zenfind_core::query::SortBy;
 
 use crate::theme::ThemeMode;
+
+/// A file of the user's that is only overwritten once what could not be read from it is backed up.
+struct ConfigFile {
+    name: &'static str,
+    /// The last read failed although the file is there, so what is in it was never shown.
+    unread: AtomicBool,
+}
+
+static PREFS: ConfigFile = ConfigFile::new("prefs.tsv");
+static BOOKMARKS: ConfigFile = ConfigFile::new("bookmarks.tsv");
+static HISTORY: ConfigFile = ConfigFile::new("history.txt");
+
+impl ConfigFile {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            unread: AtomicBool::new(false),
+        }
+    }
+
+    fn load(&self, dir: &Path) -> io::Result<String> {
+        let read = fs::read_to_string(dir.join(self.name));
+        let unread = matches!(&read, Err(e) if e.kind() != io::ErrorKind::NotFound);
+        self.unread.store(unread, Ordering::Relaxed);
+        read
+    }
+
+    fn save(&self, dir: &Path, content: &[u8]) -> io::Result<()> {
+        let path = dir.join(self.name);
+        if self.unread.load(Ordering::Relaxed) {
+            match fs::copy(&path, dir.join(format!("{}.bak", self.name))) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("{} is unreadable and was left as it is: {e}", self.name),
+                    ));
+                }
+                _ => self.unread.store(false, Ordering::Relaxed),
+            }
+        }
+        write_private_file(&path, content)
+    }
+
+    /// For what is saved in passing, where nobody is told of a failure.
+    fn save_quietly(&self, content: &str) {
+        if let Err(e) = self.save(&user_config_dir(), content.as_bytes()) {
+            eprintln!("[zenfind-ui] could not save {}: {e}", self.name);
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bookmark {
@@ -44,63 +98,78 @@ impl Default for UserPrefs {
     }
 }
 
+const SORT_NAMES: &[(SortBy, &str)] = &[
+    (SortBy::Relevance, "relevance"),
+    (SortBy::NameAsc, "name_asc"),
+    (SortBy::NameDesc, "name_desc"),
+    (SortBy::PathAsc, "path_asc"),
+    (SortBy::PathDesc, "path_desc"),
+    (SortBy::SizeAsc, "size_asc"),
+    (SortBy::SizeDesc, "size_desc"),
+    (SortBy::ModifiedAsc, "modified_asc"),
+    (SortBy::ModifiedDesc, "modified_desc"),
+];
+
 pub fn sanitize_tsv_field(s: &str) -> String {
     s.chars()
-        .map(|c| match c {
-            '\t' | '\r' | '\n' => ' ',
-            _ => c,
+        .map(|c| {
+            if matches!(c, '\t' | '\r' | '\n') {
+                ' '
+            } else {
+                c
+            }
         })
         .collect::<String>()
         .trim()
         .to_string()
 }
 
+fn parse_clamped(v: &str, out: &mut f32, min: f32, max: f32) {
+    if let Ok(x) = v.parse::<f32>()
+        && !x.is_nan()
+    {
+        *out = x.clamp(min, max);
+    }
+}
+
 pub fn load_prefs() -> UserPrefs {
     let mut prefs = UserPrefs::default();
-    if let Ok(raw) = fs::read_to_string(user_config_dir().join("prefs.tsv")) {
-        for line in raw.lines() {
-            if let Some((k, v)) = line.split_once('\t') {
-                let v = v.trim();
-                match k.trim() {
-                    "theme" => {
-                        if let Some(m) = ThemeMode::from_str_opt(v) {
-                            prefs.theme_mode = m;
-                        }
-                    }
-                    "preview" => prefs.show_preview = v == "1",
-                    "hidden" => prefs.include_hidden = v != "0",
-                    "skip_ignored" => prefs.skip_ignored = v == "1",
-                    "content_regex" => prefs.content_regex = v == "1",
-                    "sort" => prefs.sort = parse_sort(v),
-                    "window_w" => {
-                        if let Ok(x) = v.parse::<f32>() {
-                            prefs.window_w = x.clamp(780.0, 3840.0);
-                        }
-                    }
-                    "window_h" => {
-                        if let Ok(x) = v.parse::<f32>() {
-                            prefs.window_h = x.clamp(460.0, 2400.0);
-                        }
-                    }
-                    "name_col_w" => {
-                        if let Ok(x) = v.parse::<f32>() {
-                            prefs.name_col_w = x.clamp(130.0, 800.0);
-                        }
-                    }
-                    "preview_w" => {
-                        if let Ok(x) = v.parse::<f32>() {
-                            prefs.preview_w = x.clamp(240.0, 900.0);
-                        }
-                    }
-                    _ => {}
+    let Ok(raw) = PREFS.load(&user_config_dir()) else {
+        return prefs;
+    };
+    for (k, v) in raw.lines().filter_map(|l| l.split_once('\t')) {
+        let v = v.trim();
+        match k.trim() {
+            "theme" => {
+                if let Some(m) = ThemeMode::from_str_opt(v) {
+                    prefs.theme_mode = m;
                 }
             }
+            "preview" => prefs.show_preview = v == "1",
+            "hidden" => prefs.include_hidden = v != "0",
+            "skip_ignored" => prefs.skip_ignored = v == "1",
+            "content_regex" => prefs.content_regex = v == "1",
+            "sort" => {
+                prefs.sort = SORT_NAMES
+                    .iter()
+                    .find_map(|&(s, name)| (name == v).then_some(s))
+                    .unwrap_or(SortBy::Relevance);
+            }
+            "window_w" => parse_clamped(v, &mut prefs.window_w, 780.0, 3840.0),
+            "window_h" => parse_clamped(v, &mut prefs.window_h, 460.0, 2400.0),
+            "name_col_w" => parse_clamped(v, &mut prefs.name_col_w, 130.0, 800.0),
+            "preview_w" => parse_clamped(v, &mut prefs.preview_w, 240.0, 900.0),
+            _ => {}
         }
     }
     prefs
 }
 
 pub fn save_prefs(prefs: &UserPrefs) {
+    let sort_str = SORT_NAMES
+        .iter()
+        .find_map(|&(s, name)| (s == prefs.sort).then_some(name))
+        .unwrap_or("relevance");
     let content = format!(
         "theme\t{}\npreview\t{}\nhidden\t{}\nskip_ignored\t{}\ncontent_regex\t{}\nsort\t{}\nwindow_w\t{:.0}\nwindow_h\t{:.0}\nname_col_w\t{:.0}\npreview_w\t{:.0}\n",
         prefs.theme_mode.as_str(),
@@ -108,41 +177,13 @@ pub fn save_prefs(prefs: &UserPrefs) {
         u8::from(prefs.include_hidden),
         u8::from(prefs.skip_ignored),
         u8::from(prefs.content_regex),
-        sort_to_str(prefs.sort),
+        sort_str,
         prefs.window_w.clamp(780.0, 3840.0),
         prefs.window_h.clamp(460.0, 2400.0),
         prefs.name_col_w.clamp(130.0, 800.0),
         prefs.preview_w.clamp(240.0, 900.0),
     );
-    write_private_config("prefs.tsv", &content);
-}
-
-fn sort_to_str(s: SortBy) -> &'static str {
-    match s {
-        SortBy::Relevance => "relevance",
-        SortBy::NameAsc => "name_asc",
-        SortBy::NameDesc => "name_desc",
-        SortBy::PathAsc => "path_asc",
-        SortBy::PathDesc => "path_desc",
-        SortBy::SizeAsc => "size_asc",
-        SortBy::SizeDesc => "size_desc",
-        SortBy::ModifiedAsc => "modified_asc",
-        SortBy::ModifiedDesc => "modified_desc",
-    }
-}
-
-fn parse_sort(s: &str) -> SortBy {
-    match s {
-        "name_asc" => SortBy::NameAsc,
-        "name_desc" => SortBy::NameDesc,
-        "path_asc" => SortBy::PathAsc,
-        "path_desc" => SortBy::PathDesc,
-        "size_asc" => SortBy::SizeAsc,
-        "size_desc" => SortBy::SizeDesc,
-        "modified_asc" => SortBy::ModifiedAsc,
-        "modified_desc" => SortBy::ModifiedDesc,
-        _ => SortBy::Relevance,
-    }
+    PREFS.save_quietly(&content);
 }
 
 pub fn default_bookmarks() -> Vec<Bookmark> {
@@ -162,64 +203,82 @@ pub fn default_bookmarks() -> Vec<Bookmark> {
     .collect()
 }
 
-/// Distinguishes missing `bookmarks.tsv` (seeds defaults) from an intentionally cleared empty file.
-pub fn load_bookmarks() -> Vec<Bookmark> {
-    let path = user_config_dir().join("bookmarks.tsv");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return default_bookmarks();
-    };
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        if line.trim().is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.splitn(3, '\t');
-        let Some(label) = parts.next() else {
-            continue;
-        };
-        let Some(query) = parts.next() else {
-            continue;
-        };
-        let scope = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let label = label.trim();
-        let query = query.trim();
-        if !label.is_empty() && (!query.is_empty() || scope.is_some()) {
-            out.push(Bookmark {
-                label: label.to_string(),
-                query: query.to_string(),
-                scope,
-            });
-        }
+fn escape_bookmark_label(s: &str) -> String {
+    let clean = sanitize_tsv_field(s);
+    if clean.starts_with('#') || clean.starts_with('\\') {
+        format!("\\{clean}")
+    } else {
+        clean
     }
-    out
 }
 
-pub fn save_bookmarks(list: &[Bookmark]) {
+fn unescape_bookmark_label(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix('\\')
+        && (rest.starts_with('#') || rest.starts_with('\\'))
+    {
+        rest.to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+/// Distinguishes missing `bookmarks.tsv` (seeds defaults ONLY on `ErrorKind::NotFound`)
+/// from an intentionally cleared empty file or transient read error (never overwrites user file).
+pub fn load_bookmarks() -> Vec<Bookmark> {
+    let raw = match BOOKMARKS.load(&user_config_dir()) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return default_bookmarks(),
+        Err(_) => return Vec::new(),
+    };
+    raw.lines()
+        .filter(|l| {
+            let trimmed = l.trim();
+            !trimmed.is_empty()
+                && !trimmed.starts_with("# zenfind")
+                && !(trimmed.starts_with('#') && !l.contains('\t'))
+        })
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            let label = unescape_bookmark_label(parts.next()?.trim());
+            let query = parts.next()?.trim();
+            let scope = parts
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            (!label.is_empty() && (!query.is_empty() || scope.is_some())).then(|| Bookmark {
+                label,
+                query: query.to_string(),
+                scope,
+            })
+        })
+        .collect()
+}
+
+pub fn save_bookmarks(list: &[Bookmark]) -> io::Result<()> {
+    let mut out = String::new();
     if list.is_empty() {
         // Keep a header comment so reload knows the user intentionally cleared all bookmarks.
-        write_private_config("bookmarks.tsv", "# zenfind bookmarks (empty)\n");
-        return;
+        out.push_str("# zenfind bookmarks (empty)\n");
     }
-    let mut out = String::new();
     for b in list {
-        let lbl = sanitize_tsv_field(&b.label);
-        let q = sanitize_tsv_field(&b.query);
         let sc = b
             .scope
             .as_deref()
             .map(sanitize_tsv_field)
             .unwrap_or_default();
-        out.push_str(&format!("{lbl}\t{q}\t{sc}\n"));
+        out.push_str(&format!(
+            "{}\t{}\t{sc}\n",
+            escape_bookmark_label(&b.label),
+            sanitize_tsv_field(&b.query),
+        ));
     }
-    write_private_config("bookmarks.tsv", &out);
+    BOOKMARKS.save(&user_config_dir(), out.as_bytes())
 }
 
 pub fn load_history() -> Vec<String> {
-    fs::read_to_string(user_config_dir().join("history.txt"))
+    HISTORY
+        .load(&user_config_dir())
         .map(|s| {
             s.lines()
                 .map(sanitize_tsv_field)
@@ -236,9 +295,37 @@ pub fn save_history(list: &[String]) {
         .map(|s| sanitize_tsv_field(s))
         .filter(|s| !s.is_empty())
         .collect();
-    write_private_config("history.txt", &cleaned.join("\n"));
+    HISTORY.save_quietly(&cleaned.join("\n"));
 }
 
-fn write_private_config(filename: &str, content: &str) {
-    let _ = write_private_file(&user_config_dir().join(filename), content.as_bytes());
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_could_not_be_read_is_backed_up_or_left_alone() {
+        let dir = zenfind_core::TestScratchDir::new("zf-ui-store", "unread");
+        fs::create_dir_all(&dir).unwrap();
+        let (path, bak) = (dir.join("history.txt"), dir.join("history.txt.bak"));
+        let file = ConfigFile::new("history.txt");
+        fs::write(&path, b"old \xff search").unwrap();
+        assert!(file.load(&dir).is_err());
+
+        // A folder in place of the backup makes it fail, whoever runs this.
+        fs::create_dir(&bak).unwrap();
+        assert!(file.save(&dir, b"new").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old \xff search");
+
+        fs::remove_dir(&bak).unwrap();
+        file.save(&dir, b"new").unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), b"old \xff search");
+        assert_eq!(file.load(&dir).unwrap(), "new");
+
+        // Gone meanwhile: nothing to back up, nothing in the way.
+        fs::write(&path, b"\xff").unwrap();
+        assert!(file.load(&dir).is_err());
+        fs::remove_file(&path).unwrap();
+        file.save(&dir, b"newer").unwrap();
+        assert_eq!(file.load(&dir).unwrap(), "newer");
+    }
 }

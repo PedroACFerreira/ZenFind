@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ZenFind (zf) | Instant whole-disk file search for Linux</title>
-  <meta name="description" content="Sub-millisecond whole-disk Linux file search across 37.95 million files: Everything query syntax, drop-in find/fd/plocate shims, 9.2 MiB live watcher daemon, and a native Wayland desktop app.">
+  <title>ZenFind (zf) | Instant whole-disk file search for Linux, macOS, and Windows</title>
+  <meta name="description" content="Sub-millisecond whole-disk file search for Linux, macOS, and Windows across tens of millions of files: Everything query syntax, find/fd/plocate shims, low-RAM live watcher daemon, and native desktop app.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="ZenFind (zf) | Instant whole-disk file search for Linux">
-  <meta property="og:description" content="Sub-millisecond whole-disk Linux file search across 37.95M files: Everything syntax, drop-in find/fd/plocate shims, 9.2 MiB live daemon, and native Wayland desktop app.">
+  <meta property="og:title" content="ZenFind (zf) | Instant whole-disk file search for Linux, macOS, and Windows">
+  <meta property="og:description" content="Sub-millisecond whole-disk file search for Linux, macOS, and Windows: Everything syntax, find/fd/plocate acceleration, live watcher daemon, and native desktop app.">
   <meta property="og:image" content="https://pedroacferreira.github.io/ZenFind/assets/brand/social-card.png">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="ZenFind (zf) | Instant whole-disk file search for Linux">
-  <meta name="twitter:description" content="Sub-millisecond whole-disk Linux file search across 37.95M files: Everything syntax, drop-in find/fd/plocate shims, 9.2 MiB live daemon, and native Wayland desktop app.">
+  <meta name="twitter:title" content="ZenFind (zf) | Instant whole-disk file search for Linux, macOS, and Windows">
+  <meta name="twitter:description" content="Sub-millisecond whole-disk file search for Linux, macOS, and Windows: Everything syntax, find/fd/plocate acceleration, live watcher daemon, and native desktop app.">
   <meta name="twitter:image" content="https://pedroacferreira.github.io/ZenFind/assets/brand/social-card.png">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23181A1F'/%3E%3Ccircle cx='14.5' cy='14.5' r='7.5' fill='none' stroke='%23E5A03C' stroke-width='2.6'/%3E%3Cpath d='M20 20l5.5 5.5' stroke='%23E5A03C' stroke-width='2.8' stroke-linecap='round'/%3E%3C/svg%3E">
   <style>
@@ -546,7 +546,7 @@
           <path d="M22 23.5 H34 L22 32.5 H34" fill="none" stroke="#ECEEF2" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
         <span>ZenFind</span>
-        <span class="brand-tag mono">v0.7.0 / Linux</span>
+        <span class="brand-tag mono">v0.8.0 / Linux · macOS · Windows</span>
       </a>
       <nav class="nav-links" aria-label="Sections">
         <a href="#benchmarks">Benchmarks</a>
@@ -564,12 +564,12 @@
     <section>
       <div class="wrap hero-grid">
         <div>
-          <p class="kicker">Whole-disk filename, metadata, and subtree index for Linux</p>
+          <p class="kicker">Whole-disk filename, metadata, and subtree index for Linux, macOS, and Windows</p>
           <h1>Find any file across 38 million entries in milliseconds.</h1>
           <p class="lead">
-            ZenFind indexes NVMe, SATA, and Btrfs drives into one compact memory-mapped file (31.2 bytes per entry),
-            keeps it live in 9.2 MiB of private daemon RAM, accelerates <code>find</code>, <code>fd</code>, and <code>plocate</code>
-            transparently for shells and coding agents, and ships a native Wayland desktop app.
+            ZenFind indexes NVMe, SATA, APFS, NTFS, and Btrfs drives into one compact memory-mapped file (~25–31 bytes per entry),
+            keeps it live in a low-memory watcher daemon, accelerates <code>find</code>, <code>fd</code>, and <code>plocate</code>
+            for shells and coding agents, and ships a native desktop app across Linux, macOS, and Windows.
           </p>
 
           <div class="install-box">
@@ -587,20 +587,20 @@
               <div class="stat-lbl">Faster than GNU find counting *.so in /usr</div>
             </div>
             <div class="stat-card">
-              <div class="stat-val">31.2 B</div>
-              <div class="stat-lbl">Per indexed entry on disk (1.10 GiB for 37.95M)</div>
+              <div class="stat-val">~2 ms</div>
+              <div class="stat-lbl">Standalone dupe: / sizedupe: / dmdupe: via ZFNCFLD2</div>
             </div>
             <div class="stat-card">
               <div class="stat-val">9.2 MiB</div>
-              <div class="stat-lbl">Daemon private heap at 1.5M live folder watches</div>
+              <div class="stat-lbl">Daemon private heap (up to 2.5M folder watch cap)</div>
             </div>
           </div>
         </div>
 
-        <div class="card" aria-label="Interactive ZFNIDX03 block pruning visualizer">
+        <div class="card" aria-label="Interactive ZFNIDX04 block pruning visualizer">
           <div class="card-head">
             <div>
-              <div class="card-title">ZFNIDX03 Query Planner Explorer</div>
+              <div class="card-title">ZFNIDX04 Query Planner Explorer</div>
               <div class="card-sub">Illustrative 256-block projection of the 37,953,204-entry index</div>
             </div>
             <span class="brand-tag mono" id="planLatency">0.83 ms</span>
@@ -608,6 +608,8 @@
 
           <div class="preset-row" id="heroPresets">
             <button type="button" class="btn is-active" data-q="in:/usr *.so">in:/usr *.so</button>
+            <button type="button" class="btn" data-q="indir:Downloads *.pdf">indir:Downloads *.pdf</button>
+            <button type="button" class="btn" data-q="dir:ZenFind">dir:ZenFind</button>
             <button type="button" class="btn" data-q="src/main.rs">src/main.rs</button>
             <button type="button" class="btn" data-q="size:&gt;100mb">size:&gt;100mb</button>
             <button type="button" class="btn" data-q="child:Cargo.toml">child:Cargo.toml</button>
@@ -665,9 +667,9 @@
             <div class="honest-box">
               <h3>When ZenFind is not the right tool</h3>
               <ul>
-                <li><strong>Linux only:</strong> relies on getdents64, statx, inotify, fanotify, SO_PEERCRED, and Btrfs TREE_SEARCH_V2.</li>
+                <li><strong>Platform-specific kernel features:</strong> privileged whole-mount fanotify and direct Btrfs B-tree scanning are Linux --system-service features; macOS uses FSEvents, Windows uses ReadDirectoryChangesW, and zf-shim intercepts find/fd/plocate on Linux and macOS while Windows wires fd.exe to zfd.exe.</li>
                 <li><strong>Transient network mounts:</strong> NFS, SMB, and ephemeral FUSE mounts are skipped by default; use stock fd or find there.</li>
-                <li><strong>User-mode watch ceiling:</strong> unprivileged inotify caps at half of max_user_watches (up to 1.5M folders, skipping build caches). Use --system-service for single-mark fanotify per drive.</li>
+                <li><strong>Linux user-mode watch ceiling:</strong> unprivileged inotify caps at half of max_user_watches (up to 2.5M folders, with Btrfs generation fast catch-up skip). Use --system-service on Linux for single-mark fanotify per drive.</li>
                 <li><strong>Pure file-body grep:</strong> ZenFind indexes names, paths, sizes, and mtimes. Pair with <a href="https://github.com/PedroACFerreira/ZenGrep">ZenGrep (zrg)</a> for full-text search.</li>
               </ul>
             </div>
@@ -712,30 +714,30 @@
     <section id="desktop">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Native Wayland &amp; X11 Desktop App (zenfind-ui)</h2>
+          <h2>Native Desktop App for Linux, macOS &amp; Windows (zenfind-ui)</h2>
           <p class="sec-desc">
-            Four dedicated lenses, instant code and 64 MP downscaled image preview, CJK and accented glyph shaping,
-            safe XDG Trash, and full keyboard control with search focus always ready.
+            Four dedicated lenses, Folder Scope Picker (<code>Ctrl+O</code>) with <code>Tab</code> drill-in and Back/Forward navigation (<code>Alt+Left</code>/<code>Alt+Right</code>),
+            code, Archive (<code>.zip</code>/<code>.tar</code>/<code>.tar.gz</code>), CSV/TSV, and 64 MP image previews, Grouped Duplicates, and native Wayland, X11, Win32 OLE, and macOS AppKit file drag-and-drop plus cross-platform <code>Ctrl+Shift+C</code> clipboard file/image copy.
           </p>
         </div>
 
         <div class="ui-showcase">
           <div class="lens-tabs" id="lensTabs">
-            <button type="button" class="lens-btn is-active" data-img="assets/screenshots/ui-files-light.png" data-cap="Paper Light theme: scoped *.rs search with symlink target resolution and syntax-colored preview.">
+            <button type="button" class="lens-btn is-active" data-img="assets/screenshots/ui-files-light.png" data-cap="Paper Light theme: Folder Scope Picker (Ctrl+O), Back/Forward navigation (Alt+Left/Alt+Right), and code, Archive, and CSV previews.">
               <strong>Files Lens (Paper Light)</strong>
-              <span>Instant search, scope chips, symlink resolution, and code preview</span>
+              <span>Folder Scope Picker (Ctrl+O), Back/Forward history, code, Archive &amp; CSV previews</span>
             </button>
-            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-files-dark.png" data-cap="Lab Dark theme: identical contrast-checked hierarchy with live match highlighting and Inspector pane.">
+            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-files-dark.png" data-cap="Lab Dark theme: drag files straight into Slack, browsers, and file managers, or copy files and images to the clipboard via Ctrl+Shift+C.">
               <strong>Files Lens (Lab Dark)</strong>
-              <span>Warm amber active selection, Match and View menus, honest live status</span>
+              <span>Native Slack/browser/file-manager drag-and-drop + Ctrl+Shift+C clipboard copy</span>
             </button>
             <button type="button" class="lens-btn" data-img="assets/screenshots/ui-storage-dark.png" data-cap="Storage Lens: largest subfolders, extension breakdown, and largest files computed directly from the index with zero disk reads.">
               <strong>Storage Breakdown (Alt+2)</strong>
-              <span>Drill-down breadcrumbs, proportional bars, and click-extension filtering</span>
+              <span>Drill-down breadcrumbs, Back/Forward navigation, and extension filtering</span>
             </button>
-            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-duplicates-dark.png" data-cap="Duplicates Lens: instant same-name and same-size candidate grouping with on-demand streaming SHA-256 verification.">
-              <strong>Duplicates Inspector (Alt+4)</strong>
-              <span>Same-name and byte-size candidates plus streaming SHA-256 check</span>
+            <button type="button" class="lens-btn" data-img="assets/screenshots/ui-duplicates-dark.png" data-cap="Duplicates Lens: grouped same-name and byte-size duplicate sets with Select Redundant and on-demand streaming SHA-256 verification.">
+              <strong>Grouped Duplicates (Alt+4)</strong>
+              <span>Grouped duplicate sets, Select Redundant, and streaming SHA-256 check</span>
             </button>
             <button type="button" class="lens-btn" data-img="assets/screenshots/ui-palette-dark.png" data-cap="Command Palette (Ctrl+K): keyboard-first access to every file action, lens switch, theme toggle, and saved bookmark.">
               <strong>Command Palette (Ctrl+K)</strong>
@@ -750,7 +752,7 @@
           <div class="shot-frame">
             <img id="uiShotImg" src="assets/screenshots/ui-files-light.png" alt="ZenFind desktop application screenshot" width="1360" height="840">
             <div class="shot-caption">
-              <span id="uiShotCap">Paper Light theme: scoped *.rs search with symlink target resolution and syntax-colored preview.</span>
+              <span id="uiShotCap">Paper Light theme: Folder Scope Picker (Ctrl+O), Back/Forward navigation (Alt+Left/Alt+Right), and code, Archive, and CSV previews.</span>
               <span class="mono">zenfind-ui / Responsive down to 780x460</span>
             </div>
           </div>
@@ -761,10 +763,9 @@
     <section id="shims" class="alt-band">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Drop-In Shims for Shells &amp; Coding Agents + Everything Syntax</h2>
+          <h2>Default Auto-Wired Shims for Local Shells, Remote SSH &amp; Coding Agents</h2>
           <p class="sec-desc">
-            <code>zf --audit-agents --fix</code> wires transparent <code>find</code>, <code>fd</code>, and <code>plocate</code> shims into
-            <code>~/.local/bin</code> with zero config edits, vouching unwatched build folders in parallel and delegating mutations untouched.
+            <code>install.sh</code> and <code>install.ps1</code> (via <code>zf --audit-agents --fix</code>; opt out with <code>--no-wire-agents</code> / <code>-NoWireAgents</code>) wire loop-safe <code>find</code> (including symbolic <code>-perm</code> and <code>find -H</code>), <code>fd</code>, and <code>plocate</code> shims, non-interactive SSH <code>~/.bashrc</code> PATH priority, and agent skills automatically—vouching or 8-thread <code>direct_walk</code>-accelerating unwatched and excluded build folders while delegating mutations untouched.
           </p>
         </div>
 
@@ -826,6 +827,14 @@
                 <code>in:~/projects &lt;*.rs | *.toml&gt;</code>
                 <span>O(1) subtree scope with boolean OR</span>
               </button>
+              <button type="button" class="syntax-row" data-copy="zf 'indir:Downloads *.pdf'">
+                <code>indir:Downloads *.pdf</code>
+                <span>Inside matching folder names (no full path)</span>
+              </button>
+              <button type="button" class="syntax-row" data-copy="zf 'dir:ZenFind'">
+                <code>dir:ZenFind</code>
+                <span>Match directories by name (folder: alias)</span>
+              </button>
               <button type="button" class="syntax-row" data-copy="zf 'child:Cargo.toml !target'">
                 <code>child:Cargo.toml !target</code>
                 <span>Folders with direct child, excluding target</span>
@@ -851,16 +860,16 @@
     <section id="architecture">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Inside ZFNIDX03: 31.2 Bytes per File</h2>
+          <h2>Inside ZFNIDX04 + ZFNCFLD2: ~25–31 Bytes per File</h2>
           <p class="sec-desc">
-            Every structure is memory-mapped directly from disk with zero pointer chasing, zero heap zone maps, and isolated out-of-process rebuilds.
+            Every structure is memory-mapped directly from disk with zero pointer chasing, checksummed pre-computed duplicate/case-fold tables, and isolated out-of-process rebuilds.
           </p>
         </div>
 
-        <svg class="shim-svg" viewBox="0 0 980 112" role="img" aria-label="ZFNIDX03 binary file layout">
+        <svg class="shim-svg" viewBox="0 0 980 112" role="img" aria-label="ZFNIDX04 binary file layout">
           <rect x="12" y="18" width="120" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
-          <text x="72" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Header (128 B)</text>
-          <text x="72" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Magic, roots, CRC</text>
+          <text x="72" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Header (360 B)</text>
+          <text x="72" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Magic, roots, checksum</text>
 
           <rect x="142" y="18" width="200" height="76" rx="6" fill="none" stroke="var(--accent)" stroke-width="2"/>
           <text x="242" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">EntryRec (8 B x N)</text>
@@ -875,8 +884,8 @@
           <text x="674" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Deduplicated names &amp; trigrams</text>
 
           <rect x="792" y="18" width="176" height="76" rx="6" fill="none" stroke="currentColor" stroke-opacity="0.4"/>
-          <text x="880" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Ext &amp; Child Postings</text>
-          <text x="880" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Delta varint inverted lists</text>
+          <text x="880" y="48" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Ext &amp; ZFNCFLD2</text>
+          <text x="880" y="68" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Postings &amp; ~2 ms dupes</text>
         </svg>
 
         <div class="arch-grid">
@@ -885,16 +894,16 @@
             <p>Every folder owns a contiguous [dir_id, subtree_end) integer range, turning recursive in:, zf tree, and zf stats into linear slice scans.</p>
           </div>
           <div class="arch-card">
-            <h3>Block-32 Name Trigrams</h3>
-            <p>Trigrams index 32-name blocks of unique filenames rather than duplicate copies, shrinking postings ~3x and verifying regex or glob once per unique name.</p>
+            <h3>ZFNCFLD2 Dupe &amp; Fold Tables</h3>
+            <p>Checksummed pre-computed case-fold alias, duplicate-name, duplicate-size, and duplicate-mtime tables answer standalone dupe:, sizedupe:, and dmdupe: in ~2 ms at ~20 MiB RSS.</p>
           </div>
           <div class="arch-card">
-            <h3>Runtime SIMD Verification</h3>
-            <p>Probes AVX-512 BW, AVX2, SSE2, or AArch64 NEON at startup for case-folded substring scanning and accent-aware matching.</p>
+            <h3>Runtime SIMD &amp; Sub-ms Brace Globs</h3>
+            <p>Probes AVX-512 BW, AVX2, SSE2, or AArch64 NEON at startup for accent-aware substring scans, and pre-expands brace globs like <code>*.{rs,toml}</code> at parse time for sub-millisecond (~200x faster) matching.</p>
           </div>
           <div class="arch-card">
-            <h3>Zero-Leak Worker Rebuilds</h3>
-            <p>Rebuilds run inside an isolated --build-worker child process that exits after writing, while live events replay from an in-memory causal journal.</p>
+            <h3>3-Min Compaction &amp; Storm Hibernation</h3>
+            <p>Clean live deltas compact in memory every 3 minutes inside an isolated SCHED_IDLE + IOPRIO_CLASS_IDLE worker, zero-query build storms hibernate background walks, <code>--exclude</code> / <code>~/.config/zenfind/ignore</code> skip scratch trees, and Btrfs roots skip clean generations.</p>
           </div>
         </div>
       </div>
@@ -903,40 +912,42 @@
     <section id="install" class="alt-band">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Install ZenFind in Seconds</h2>
+          <h2>Install ZenFind on Linux, macOS, or Windows</h2>
           <p class="sec-desc">
-            Static Linux musl binaries for zf, zfd, zf-shim, and zenfindd work on every Linux distribution, paired with zenfind-ui for Wayland and X11 desktops.
+            Prebuilt 8-platform release archives across Linux (x86_64/aarch64 gnu + static musl), macOS (Intel &amp; Apple Silicon), and Windows (x64 &amp; ARM64), with single-directory installs into <code>~/.local/bin</code> or <code>%USERPROFILE%\.local\bin</code> wiring CLI shims, non-interactive SSH PATH, coding-agent skills, live watcher daemon, and desktop UI out of the box.
           </p>
         </div>
 
         <div class="install-grid">
           <div class="cmd-block">
-            <h3>1. Standard Desktop + CLI + Live User Service</h3>
+            <h3>1. Linux &amp; macOS (Auto-Wires Shims + Agents by Default)</h3>
             <pre><code>curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.sh | bash
-systemctl --user enable --now zenfindd-user.service
+systemctl --user enable --now zenfindd-user.service  # Linux (macOS launchd starts automatically)
 zf --status</code></pre>
-            <p>Installs into ~/.local/bin with bash, zsh, and fish completions plus the desktop launcher.</p>
+            <p>Installs into ~/.local/bin and wires find/fd/plocate shims + SSH PATH + agent skills (pass --no-wire-agents for side-by-side).</p>
           </div>
 
           <div class="cmd-block">
-            <h3>2. Wire Transparent find / fd / plocate Acceleration</h3>
-            <pre><code>zf --audit-agents --fix
-zf gain</code></pre>
-            <p>Installs safe PATH shims for shells and coding agents; undo anytime with zf --unwire-agents.</p>
+            <h3>2. Windows PowerShell (Auto-Wires fd.exe + Agent Skills)</h3>
+            <pre><code>irm https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.ps1 | iex
+zf --daemon
+zf --status</code></pre>
+            <p>Installs into %USERPROFILE%\.local\bin, updates User PATH, and wires fd.exe + skills (pass -NoWireAgents to opt out or -StartAtLogon).</p>
           </div>
 
           <div class="cmd-block">
-            <h3>3. Cargo Source or Nix Flake</h3>
-            <pre><code>cargo install --locked --git https://github.com/PedroACFerreira/ZenFind zenfind-cli zenfind-daemon
+            <h3>3. Opt-In Telemetry, Excludes, Cargo Source, or Nix Flake</h3>
+            <pre><code>zf --telemetry on &amp;&amp; zf --gain &amp;&amp; ZENFIND_EXCLUDE=/scratch zf --status
+cargo install --locked --git https://github.com/PedroACFerreira/ZenFind zenfind-cli zenfind-daemon
 nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
-            <p>Use the default flake output on headless servers or #gui on Wayland and X11 workstations.</p>
+            <p>Enable opt-in local telemetry (zf --telemetry on) to inspect accelerated calls with zf --gain; undo shim &amp; PATH wiring anytime with zf --unwire-agents.</p>
           </div>
 
           <div class="cmd-block">
-            <h3>4. Optional Whole-Drive fanotify System Service</h3>
+            <h3>4. Optional Linux Whole-Drive fanotify + /usr/local/bin Service</h3>
             <pre><code>./scripts/install.sh --system-service
-./scripts/install.sh --uninstall</code></pre>
-            <p>Uses 1 fanotify filesystem mark per drive and direct Btrfs B-tree scanning, gated to root via SO_PEERCRED.</p>
+./scripts/install.sh --uninstall --system-service</code></pre>
+            <p>Linux root service using 1 fanotify mark per drive, direct Btrfs B-tree scanning, and /usr/local/bin symlinks.</p>
           </div>
         </div>
       </div>
@@ -945,7 +956,7 @@ nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
 
   <footer>
     <div class="wrap foot-row">
-      <div>ZenFind v0.7.0, dual-licensed under MIT and Apache-2.0.</div>
+      <div>ZenFind v0.8.0, dual-licensed under MIT and Apache-2.0.</div>
       <div class="foot-links">
         <a href="https://github.com/PedroACFerreira/ZenFind">GitHub Repository</a>
         <a href="https://github.com/PedroACFerreira/ZenGrep">Companion: ZenGrep (zrg)</a>
@@ -983,7 +994,7 @@ nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
         setTimeout(function () { copyBtn.textContent = "Copy"; }, 1400);
       });
 
-      // 256-block ZFNIDX03 visualizer (32 x 8 SVG matrix)
+      // 256-block ZFNIDX04 visualizer (32 x 8 SVG matrix)
       const gridEl = document.getElementById("blockGrid");
       const svgNs = "http://www.w3.org/2000/svg";
       const cells = [];
@@ -1030,6 +1041,9 @@ nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
         if (/in:\/usr\b/i.test(q)) {
           subStart = 28; subEnd = 68;
           subtreeLabel = "DFS [412,080..1,024,358)";
+        } else if (/\b(indir|under):/i.test(q)) {
+          subStart = 54; subEnd = 118;
+          subtreeLabel = "Matched-folder DFS intervals";
         } else if (/in:|^\w+\//.test(q)) {
           subStart = 72; subEnd = 148;
           subtreeLabel = "Slash / scope interval prune";
@@ -1041,7 +1055,16 @@ nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
         let targetHits = measured ? measured.hits : 8;
 
         if (!measured) {
-          if (/\*\.so\b|ext:\w+/i.test(q)) {
+          if (/\b(indir|under):/i.test(q)) {
+            driver = "Folder-trigram + subtree union";
+            targetHits = 6;
+          } else if (/\b(dir|folder):/i.test(q)) {
+            driver = "DirRec bitvector + name trigrams";
+            targetHits = 5;
+          } else if (/\{[^}]+,[^}]+\}/.test(q)) {
+            driver = "Parse-time brace glob expansion";
+            targetHits = 6;
+          } else if (/\*\.so\b|ext:\w+/i.test(q)) {
             driver = "Inverted extension postings";
             targetHits = 6;
           } else if (/^dm:today$/i.test(q)) {
@@ -1052,6 +1075,10 @@ nix profile install github:PedroACFerreira/ZenFind#gui</code></pre>
             driver = "Category extension union";
             if (/^pic:$/i.test(q)) latency = "6.82 ms";
             targetHits = 11;
+          } else if (/\b(dupe|sizedupe|dmdupe):/i.test(q)) {
+            driver = "ZFNCFLD2 pre-computed dupe table";
+            latency = "~2.0 ms";
+            targetHits = 6;
           } else if (/size:|dm:|modified:/i.test(q)) {
             driver = "128-entry [min,max] block skip";
             targetHits = 7;

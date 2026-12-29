@@ -2,11 +2,18 @@
 
 mod app;
 mod desktop;
+#[cfg_attr(
+    not(all(unix, not(target_os = "macos"))),
+    path = "drag_out_unsupported.rs"
+)]
+mod drag_out;
 mod input;
 mod preview;
 mod selection;
+mod sha256;
 mod store;
 mod theme;
+#[cfg(all(unix, any(test, feature = "ui-tour")))]
 mod tour;
 mod view_inspector;
 mod view_modals;
@@ -29,17 +36,21 @@ pub fn save_rgba_png(path: &Path, img: &ColorImage) -> std::io::Result<()> {
     if let Some(p) = path.parent() {
         fs::create_dir_all(p)?;
     }
-    let file = fs::File::create(path)?;
-    let w = std::io::BufWriter::new(file);
-    let res = img.resolution();
-    let mut encoder = png::Encoder::new(w, res[0] as u32, res[1] as u32);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header().map_err(std::io::Error::other)?;
-    writer
-        .write_image_data(img.as_raw())
-        .map_err(std::io::Error::other)
+    let mut w = std::io::BufWriter::new(fs::File::create(path)?);
+    let [width, height] = img.resolution();
+    preview::write_rgba_png(&mut w, img.as_raw(), width as u32, height as u32)
+        .map_err(std::io::Error::other)?;
+    // Dropping the writer would hide a full disk.
+    std::io::Write::flush(&mut w)
 }
+
+const TOUR_HELP: &str = if cfg!(all(unix, any(test, feature = "ui-tour"))) {
+    "
+      --headless-tour <DIR>    Run self-tests and render headless screenshot tour into <DIR>
+      --self-test [DIR]        Run windowless UI regression self-tests only"
+} else {
+    ""
+};
 
 fn print_help() {
     println!(
@@ -56,9 +67,7 @@ OPTIONS:
       --theme <MODE>           Theme override: dark, light, system
       --preview                Open with Preview & Inspector pane visible
       --size <WxH>             Initial window inner size (e.g. 1360x840)
-      --screenshot <PATH>      Save PNG screenshot once loaded and exit
-      --headless-tour <DIR>    Run self-tests and render headless screenshot tour into <DIR>
-      --self-test <DIR>        Run windowless UI regression self-tests only
+      --screenshot <PATH>      Save PNG screenshot once loaded and exit{TOUR_HELP}
   -h, --help                   Print help and exit
   -V, --version                Print version and exit",
         env!("CARGO_PKG_VERSION")
@@ -66,169 +75,179 @@ OPTIONS:
 }
 
 fn parse_lens_arg(s: &str) -> Option<Lens> {
-    if s.eq_ignore_ascii_case("files") || s.eq_ignore_ascii_case("search") {
-        Some(Lens::Files)
-    } else if s.eq_ignore_ascii_case("storage") || s.eq_ignore_ascii_case("stats") {
-        Some(Lens::Storage)
-    } else if s.eq_ignore_ascii_case("recent") {
-        Some(Lens::Recent)
-    } else if s.eq_ignore_ascii_case("duplicates") || s.eq_ignore_ascii_case("dupes") {
-        Some(Lens::Duplicates)
-    } else {
-        None
-    }
+    [
+        ("files", Lens::Files),
+        ("search", Lens::Files),
+        ("storage", Lens::Storage),
+        ("stats", Lens::Storage),
+        ("recent", Lens::Recent),
+        ("duplicates", Lens::Duplicates),
+        ("dupes", Lens::Duplicates),
+    ]
+    .into_iter()
+    .find_map(|(k, v)| s.eq_ignore_ascii_case(k).then_some(v))
 }
 
 fn parse_size_arg(s: &str) -> Option<[f32; 2]> {
     let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
-    let wf: f32 = w.parse().ok()?;
-    let hf: f32 = h.parse().ok()?;
-    if (320.0..=7680.0).contains(&wf) && (240.0..=4320.0).contains(&hf) {
-        Some([wf, hf])
-    } else {
-        None
+    let (wf, hf) = (w.parse::<f32>().ok()?, h.parse::<f32>().ok()?);
+    ((320.0..=7680.0).contains(&wf) && (240.0..=4320.0).contains(&hf)).then_some([wf, hf])
+}
+
+/// The index only knows full paths, so `--scope .` means the folder the command ran in.
+fn absolute_scope(dir: &str) -> String {
+    if dir.is_empty() || dir.starts_with('~') {
+        return dir.to_string();
     }
+    // Rebuilding from the parts drops `.` and a trailing slash.
+    std::path::absolute(dir).map_or_else(
+        |_| dir.to_string(),
+        |p| {
+            p.components()
+                .collect::<PathBuf>()
+                .to_string_lossy()
+                .into_owned()
+        },
+    )
+}
+
+fn bad_arg(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("zenfind-ui: {msg}");
+    ExitCode::from(2)
+}
+
+fn take_os_arg<'a>(
+    args: &'a [std::ffi::OsString],
+    i: &mut usize,
+    missing_msg: &str,
+) -> Result<&'a std::ffi::OsStr, ExitCode> {
+    let val = args.get(*i + 1).ok_or_else(|| bad_arg(missing_msg))?;
+    *i += 1;
+    Ok(val.as_os_str())
 }
 
 fn main() -> ExitCode {
+    try_main().unwrap_or_else(|code| code)
+}
+
+fn try_main() -> Result<ExitCode, ExitCode> {
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut launch = AppLaunchOpts::default();
-    let mut explicit_size: Option<[f32; 2]> = None;
-    let mut headless_tour_dir: Option<PathBuf> = None;
-    let mut self_test_dir: Option<PathBuf> = None;
+    let mut explicit_size = None;
+    #[cfg(all(unix, any(test, feature = "ui-tour")))]
+    let (mut headless_tour_dir, mut self_test_dir) = (None, None::<(PathBuf, bool)>);
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let arg_lossy = args[i].to_string_lossy();
+        match arg_lossy.as_ref() {
             "-h" | "--help" => {
                 print_help();
-                return ExitCode::SUCCESS;
+                return Ok(ExitCode::SUCCESS);
             }
             "-V" | "--version" => {
                 println!("zenfind-ui {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
+                return Ok(ExitCode::SUCCESS);
             }
             "-q" | "--query" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("zenfind-ui: --query requires a value");
-                    return ExitCode::from(2);
-                };
-                i += 1;
-                launch.initial_query = val.clone();
+                launch.initial_query = take_os_arg(&args, &mut i, "--query requires a value")?
+                    .to_string_lossy()
+                    .into_owned();
             }
             "--scope" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("zenfind-ui: --scope requires a directory path");
-                    return ExitCode::from(2);
-                };
-                i += 1;
-                launch.initial_scope = Some(val.clone());
+                let dir = take_os_arg(&args, &mut i, "--scope requires a directory path")?;
+                launch.initial_scope = Some(absolute_scope(&dir.to_string_lossy()));
             }
             "--lens" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("zenfind-ui: --lens requires files|storage|recent|duplicates");
-                    return ExitCode::from(2);
-                };
-                let Some(lens) = parse_lens_arg(val) else {
-                    eprintln!(
-                        "zenfind-ui: unknown --lens '{val}' (expected files, storage, recent, or duplicates)"
-                    );
-                    return ExitCode::from(2);
-                };
-                i += 1;
-                launch.initial_lens = Some(lens);
+                let v = take_os_arg(
+                    &args,
+                    &mut i,
+                    "--lens requires files|storage|recent|duplicates",
+                )?
+                .to_string_lossy();
+                launch.initial_lens = Some(parse_lens_arg(&v).ok_or_else(|| {
+                    bad_arg(format!(
+                        "unknown --lens '{v}' (expected files, storage, recent, or duplicates)"
+                    ))
+                })?);
             }
             "--theme" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("zenfind-ui: --theme requires dark|light|system");
-                    return ExitCode::from(2);
-                };
-                let Some(mode) = ThemeMode::from_str_opt(val) else {
-                    eprintln!(
-                        "zenfind-ui: invalid --theme '{val}' (expected dark, light, or system)"
-                    );
-                    return ExitCode::from(2);
-                };
-                i += 1;
-                launch.theme_override = Some(mode);
+                let v = take_os_arg(&args, &mut i, "--theme requires dark|light|system")?
+                    .to_string_lossy();
+                launch.theme_override = Some(ThemeMode::from_str_opt(&v).ok_or_else(|| {
+                    bad_arg(format!(
+                        "invalid --theme '{v}' (expected dark, light, or system)"
+                    ))
+                })?);
             }
             "--preview" => launch.preview_override = Some(true),
             "--help-modal" => launch.open_help = true,
             "--palette" => launch.open_palette = true,
+            "--folder-picker" => launch.open_folder_picker = true,
             "--size" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("zenfind-ui: --size requires WxH (e.g. 1360x840)");
-                    return ExitCode::from(2);
-                };
-                let Some(sz) = parse_size_arg(val) else {
-                    eprintln!("zenfind-ui: invalid --size '{val}' (expected WxH)");
-                    return ExitCode::from(2);
-                };
-                i += 1;
+                let v = take_os_arg(&args, &mut i, "--size requires WxH (e.g. 1360x840)")?
+                    .to_string_lossy();
+                let sz = parse_size_arg(&v)
+                    .ok_or_else(|| bad_arg(format!("invalid --size '{v}' (expected WxH)")))?;
                 explicit_size = Some(sz);
                 launch.cli_size_override = Some(sz);
             }
             "--screenshot" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("zenfind-ui: --screenshot requires an output PNG path");
-                    return ExitCode::from(2);
-                };
-                i += 1;
-                launch.screenshot_out = Some(PathBuf::from(val));
+                let v = take_os_arg(&args, &mut i, "--screenshot requires an output PNG path")?;
+                launch.screenshot_out = Some(PathBuf::from(v));
             }
+            #[cfg(not(all(unix, any(test, feature = "ui-tour"))))]
+            "--headless-tour" | "--self-test" => {
+                return Err(bad_arg(format!(
+                    "'{arg_lossy}' needs a build with `cargo build --release -p zenfind-ui --features ui-tour`"
+                )));
+            }
+            #[cfg(all(unix, any(test, feature = "ui-tour")))]
             "--headless-tour" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("zenfind-ui: --headless-tour requires an output directory");
-                    return ExitCode::from(2);
-                };
-                i += 1;
-                headless_tour_dir = Some(PathBuf::from(val));
+                let v = take_os_arg(
+                    &args,
+                    &mut i,
+                    "--headless-tour requires an output directory",
+                )?;
+                headless_tour_dir = Some(PathBuf::from(v));
             }
+            #[cfg(all(unix, any(test, feature = "ui-tour")))]
             "--self-test" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("zenfind-ui: --self-test requires a scratch directory");
-                    return ExitCode::from(2);
-                };
-                i += 1;
-                self_test_dir = Some(PathBuf::from(val));
+                if let Some(next) = args.get(i + 1)
+                    && !next.to_string_lossy().starts_with('-')
+                {
+                    i += 1;
+                    self_test_dir = Some((PathBuf::from(next), false));
+                } else {
+                    self_test_dir = Some((tour::default_scratch_dir(), true));
+                }
             }
             other => {
-                eprintln!("zenfind-ui: unrecognized option '{other}' (run zenfind-ui --help)");
-                return ExitCode::from(2);
+                return Err(bad_arg(format!(
+                    "unrecognized option '{other}' (run zenfind-ui --help)"
+                )));
             }
         }
         i += 1;
     }
 
-    if let Some(dir) = self_test_dir {
-        desktop::enable_test_action_intercept();
-        return match tour::run_windowless_self_tests(&dir) {
-            Ok(lines) => {
-                for l in lines {
-                    println!("{l}");
-                }
-                ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("SELF-TEST FAILED: {e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-
-    if let Some(dir) = headless_tour_dir {
-        desktop::enable_test_action_intercept();
-        return match tour::run_headless_tour(&dir) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("HEADLESS TOUR FAILED: {e}");
-                ExitCode::FAILURE
-            }
-        };
+    #[cfg(all(unix, any(test, feature = "ui-tour")))]
+    {
+        if self_test_dir.is_none() && args.iter().any(|a| a == "--self-test") {
+            self_test_dir = Some((tour::default_scratch_dir(), true));
+        }
+        if let Some(code) = tour::run_requested(self_test_dir, headless_tour_dir) {
+            return Ok(code);
+        }
     }
 
     let prefs = load_prefs();
@@ -242,17 +261,19 @@ fn main() -> ExitCode {
         ..Default::default()
     };
 
-    match eframe::run_native(
-        "ZenFind",
-        options,
-        Box::new(move |cc| Ok(Box::new(ZenFindApp::new(cc, launch)))),
-    ) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("zenfind-ui error: {e}");
-            ExitCode::FAILURE
-        }
-    }
+    Ok(
+        match eframe::run_native(
+            "ZenFind",
+            options,
+            Box::new(move |cc| Ok(Box::new(ZenFindApp::new(cc, launch)))),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("zenfind-ui error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+    )
 }
 
 #[cfg(test)]
@@ -260,17 +281,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_relative_scope_becomes_a_full_path() {
+        let cwd = std::env::current_dir()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(absolute_scope("."), cwd);
+        assert_eq!(absolute_scope("src/"), format!("{cwd}/src"));
+        for same in ["/", "/w/docs", "~/docs", ""] {
+            assert_eq!(absolute_scope(same), same);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn windowless_ui_regression_suite() {
         desktop::enable_test_action_intercept();
-        let root = std::env::var("TMPDIR")
-            .ok()
-            .filter(|s| !s.is_empty() && s != "/tmp" && !s.starts_with("/tmp/"))
-            .map(PathBuf::from)
-            .unwrap_or_else(zenfind_core::paths::user_cache_dir);
-        let base = root.join(format!("zenfind_ui_test_{}", std::process::id()));
+        let base = tour::default_scratch_dir();
         let res = tour::run_windowless_self_tests(&base);
         let _ = fs::remove_dir_all(&base);
         let checks = res.expect("all windowless UI regression checks must pass");
-        assert!(checks.len() >= 14);
+        assert!(checks.len() >= 20);
     }
 }

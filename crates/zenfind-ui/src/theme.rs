@@ -3,8 +3,10 @@
 //! neutral icons, and automatic CJK / RTL / Indic / symbol fallback font registration.
 
 use std::fs;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use eframe::egui::{
     self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Stroke,
@@ -177,48 +179,52 @@ impl Theme {
         v.extreme_bg_color = self.input_bg;
         v.faint_bg_color = self.surface_alt;
 
-        set_widget_style(
-            &mut v.widgets.noninteractive,
-            self.surface,
-            self.border,
-            self.text,
-        );
-        set_widget_style(
-            &mut v.widgets.inactive,
-            self.surface_alt,
-            self.border_strong,
-            self.text,
-        );
-        set_widget_style(
-            &mut v.widgets.hovered,
-            self.btn_hover,
-            self.border_strong,
-            self.text,
-        );
-        set_widget_style(
-            &mut v.widgets.active,
-            self.btn_active,
-            self.accent,
-            self.text,
-        );
-        set_widget_style(
-            &mut v.widgets.open,
-            self.accent_bg,
-            self.accent,
-            self.accent,
-        );
+        for (w, bg, border, fg) in [
+            (
+                &mut v.widgets.noninteractive,
+                self.surface,
+                self.border,
+                self.text,
+            ),
+            (
+                &mut v.widgets.inactive,
+                self.surface_alt,
+                self.border_strong,
+                self.text,
+            ),
+            (
+                &mut v.widgets.hovered,
+                self.btn_hover,
+                self.border_strong,
+                self.text,
+            ),
+            (
+                &mut v.widgets.active,
+                self.btn_active,
+                self.accent,
+                self.text,
+            ),
+            (
+                &mut v.widgets.open,
+                self.accent_bg,
+                self.accent,
+                self.accent,
+            ),
+        ] {
+            w.bg_fill = bg;
+            w.weak_bg_fill = bg;
+            w.bg_stroke = Stroke::new(1.0, border);
+            w.fg_stroke = Stroke::new(1.0, fg);
+        }
 
-        v.selection.bg_fill = self.row_selected;
+        v.selection.bg_fill = if self.dark {
+            rgb(0x46, 0x39, 0x24)
+        } else {
+            rgb(0xE8, 0xD3, 0xAD)
+        };
         v.selection.stroke = Stroke::new(1.5, self.accent);
         ctx.set_visuals(v);
     }
-}
-
-fn set_widget_style(w: &mut egui::style::WidgetVisuals, bg: Color32, border: Color32, fg: Color32) {
-    w.bg_fill = bg;
-    w.weak_bg_fill = bg;
-    w.bg_stroke = Stroke::new(1.0, border);
-    w.fg_stroke = Stroke::new(1.0, fg);
 }
 
 #[inline]
@@ -247,8 +253,18 @@ pub fn mono_sm() -> FontId {
 }
 
 /// Register crisp primary Linux fonts + international script fallbacks (CJK, Arabic, Hebrew,
-/// Devanagari, Thai, Symbols, Emoji outlines) when present on disk. Never panics or blocks if absent.
+/// Devanagari, Thai, Symbols, Emoji outlines) when present on disk, cached once in `OnceLock`
+/// so repeated context/theme/zoom updates clone `Arc`-backed `FontDefinitions` in nanoseconds.
 pub fn install_system_fonts(ctx: &egui::Context) {
+    static SYSTEM_FONTS: OnceLock<FontDefinitions> = OnceLock::new();
+    ctx.set_fonts(
+        SYSTEM_FONTS
+            .get_or_init(build_system_font_definitions)
+            .clone(),
+    );
+}
+
+fn build_system_font_definitions() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
 
     const PRIMARY_SANS: &[(&str, &str)] = &[
@@ -266,12 +282,6 @@ pub fn install_system_fonts(ctx: &egui::Context) {
             "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         ),
     ];
-    for &(key, path) in PRIMARY_SANS {
-        if try_insert_font(&mut defs, key, path, true, FontFamily::Proportional) {
-            break;
-        }
-    }
-
     const PRIMARY_MONO: &[(&str, &str)] = &[
         (
             "jb_mono_fc",
@@ -290,13 +300,9 @@ pub fn install_system_fonts(ctx: &egui::Context) {
             "/usr/share/fonts/google-noto-vf/NotoSansMono[wght].ttf",
         ),
     ];
-    for &(key, path) in PRIMARY_MONO {
-        if try_insert_font(&mut defs, key, path, true, FontFamily::Monospace) {
-            break;
-        }
-    }
+    insert_first_primary(&mut defs, PRIMARY_SANS, FontFamily::Proportional);
+    insert_first_primary(&mut defs, PRIMARY_MONO, FontFamily::Monospace);
 
-    // International & symbol fallback chain appended to BOTH Proportional and Monospace families.
     const FALLBACKS: &[(&str, &[&str])] = &[
         (
             "cjk_fallback",
@@ -353,51 +359,68 @@ pub fn install_system_fonts(ctx: &egui::Context) {
     ];
 
     for &(key, candidates) in FALLBACKS {
-        for &path in candidates {
-            if let Some(bytes) = read_font_capped(path, 48 * 1024 * 1024) {
-                defs.font_data
-                    .insert(key.to_string(), Arc::new(FontData::from_owned(bytes)));
-                if let Some(fam) = defs.families.get_mut(&FontFamily::Proportional) {
-                    fam.push(key.to_string());
+        if let Some(bytes) = candidates
+            .iter()
+            .find_map(|p| mmap_font_capped(p, 48 * 1024 * 1024))
+        {
+            defs.font_data
+                .insert(key.to_string(), Arc::new(FontData::from_static(bytes)));
+            for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+                if let Some(list) = defs.families.get_mut(&fam) {
+                    list.push(key.to_string());
                 }
-                if let Some(fam) = defs.families.get_mut(&FontFamily::Monospace) {
-                    fam.push(key.to_string());
-                }
-                break;
             }
         }
     }
-
-    ctx.set_fonts(defs);
+    defs
 }
 
-fn try_insert_font(
+fn insert_first_primary(
     defs: &mut FontDefinitions,
-    key: &str,
-    path: &str,
-    prepend: bool,
+    candidates: &[(&str, &str)],
     family: FontFamily,
-) -> bool {
-    let Some(bytes) = read_font_capped(path, 16 * 1024 * 1024) else {
-        return false;
-    };
-    defs.font_data
-        .insert(key.to_string(), Arc::new(FontData::from_owned(bytes)));
-    if let Some(list) = defs.families.get_mut(&family) {
-        if prepend {
-            list.insert(0, key.to_string());
-        } else {
-            list.push(key.to_string());
+) {
+    for &(key, path) in candidates {
+        if let Some(bytes) = mmap_font_capped(path, 16 * 1024 * 1024) {
+            defs.font_data
+                .insert(key.to_string(), Arc::new(FontData::from_static(bytes)));
+            if let Some(list) = defs.families.get_mut(&family) {
+                list.insert(0, key.to_string());
+            }
+            return;
         }
     }
-    true
 }
 
-fn read_font_capped(path: &str, max_bytes: u64) -> Option<Vec<u8>> {
-    let p = Path::new(path);
-    let meta = fs::metadata(p).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+/// Maps system `.ttf` / `.ttc` files via read-only `mmap` (shared clean page-cache pages, zero
+/// `RssAnon` heap copy!). Called at most once per font inside `SYSTEM_FONTS.get_or_init(...)`.
+fn mmap_font_capped(path: &str, max_bytes: u64) -> Option<&'static [u8]> {
+    let file = fs::File::open(Path::new(path)).ok()?;
+    let meta = file.metadata().ok()?;
+    let len = meta.len();
+    if !meta.is_file() || len == 0 || len > max_bytes {
         return None;
     }
-    fs::read(p).ok()
+    #[cfg(not(unix))]
+    return fs::read(path).ok().map(|bytes| &*bytes.leak());
+    #[cfg(unix)]
+    map_font_file(&file, usize::try_from(len).ok()?)
+}
+
+#[cfg(unix)]
+fn map_font_file(file: &fs::File, map_len: usize) -> Option<&'static [u8]> {
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED || ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), map_len) })
 }

@@ -3,78 +3,204 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+pub(crate) use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+#[cfg(windows)]
+pub(crate) use windows_ext::{MetadataExt, OsStrExt};
+
+/// What the rest of the code expects of names and file details, for Windows.
+#[cfg(windows)]
+mod windows_ext {
+    use std::ffi::OsStr;
+
+    pub(crate) trait OsStrExt {
+        fn as_bytes(&self) -> &[u8];
+        fn from_bytes(bytes: &[u8]) -> &Self;
+    }
+
+    impl OsStrExt for OsStr {
+        fn as_bytes(&self) -> &[u8] {
+            self.as_encoded_bytes()
+        }
+
+        /// A name that is not valid Unicode reads as one that does not exist.
+        fn from_bytes(bytes: &[u8]) -> &Self {
+            OsStr::new(std::str::from_utf8(bytes).unwrap_or("\u{fffd}"))
+        }
+    }
+
+    pub(crate) trait MetadataExt {
+        fn mtime(&self) -> i64;
+    }
+
+    impl MetadataExt for std::fs::Metadata {
+        fn mtime(&self) -> i64 {
+            self.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64)
+        }
+    }
+}
+
+/// `bytes` starts at the top of a drive: `/...`, or `C:/...` on Windows.
+#[inline]
+pub(crate) fn is_abs_bytes(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"/") || drive_root_len(bytes) > 0
+}
+
+/// Length of a leading `C:/`, always 0 off Windows.
+#[inline]
+pub(crate) fn drive_root_len(bytes: &[u8]) -> usize {
+    match bytes {
+        [d, b':', b'/', ..] if cfg!(windows) && d.is_ascii_alphabetic() => 3,
+        _ => 0,
+    }
+}
+
+/// `path` without trailing slashes, except the one that is all there is of `/` or `C:/`.
+#[inline]
+pub fn trim_trailing_slash(path: &str) -> &str {
+    let keep = drive_root_len(path.as_bytes()).max(usize::from(path.starts_with('/')));
+    &path[..path.trim_end_matches('/').len().max(keep)]
+}
+
+/// A path typed or reported the Windows way (`\\\\?\\c:\\a`) as the index spells it (`C:/a`).
+#[cfg(any(windows, test))]
+pub(crate) fn index_spelling(path: &str) -> String {
+    let plain = match path.strip_prefix(r"\\?\") {
+        Some(rest) => rest
+            .strip_prefix(r"UNC\")
+            .map_or_else(|| rest.to_string(), |share| format!("//{share}")),
+        None => path.to_string(),
+    };
+    let mut out = plain.replace('\\', "/");
+    if out.as_bytes().get(1) == Some(&b':') {
+        out[..1].make_ascii_uppercase();
+        if out.len() == 2 {
+            out.push('/');
+        }
+    }
+    out
+}
+
+/// Bytes of a path from outside as the index spells it. Changes nothing off Windows.
+pub(crate) fn to_index_bytes(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    #[cfg(windows)]
+    if (raw.contains(&b'\\') || !raw.first().is_some_and(u8::is_ascii_uppercase) || raw.len() == 2)
+        && let Ok(s) = std::str::from_utf8(raw)
+    {
+        return std::borrow::Cow::Owned(index_spelling(s).into_bytes());
+    }
+    std::borrow::Cow::Borrowed(raw)
+}
+
+/// `path` spelled as the index spells it: `C:/a/b`, never `C:/a\\b`. Changes nothing off Windows.
+#[inline(always)]
+pub(crate) fn index_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    if path.as_os_str().as_bytes().contains(&b'\\')
+        && let Some(s) = path.to_str()
+    {
+        return std::borrow::Cow::Owned(index_spelling(s).into());
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
+/// `path` as a string without trailing slashes, spelled as the index spells it.
+pub(crate) fn index_string(path: &Path) -> String {
+    let bytes = path.as_os_str().as_bytes();
+    let s = String::from_utf8_lossy(&to_index_bytes(bytes)).into_owned();
+    trim_trailing_slash(&s).to_string()
+}
+
+/// `fs::canonicalize`, spelled as the index spells paths.
+pub fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
+    let canon = fs::canonicalize(path)?;
+    #[cfg(windows)]
+    if let Some(s) = canon.to_str() {
+        return Ok(index_spelling(s).into());
+    }
+    Ok(canon)
+}
+
+/// Options for creating a file only its owner can read (on Windows its folder sees to that), never
+/// through a symlink.
+pub(crate) fn private_file_options() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.write(true);
+    opts
+}
 
 pub const SYSTEM_SOCKET_PATH: &str = "/run/zenfind/zenfind.sock";
 pub const SYSTEM_INDEX_PATH: &str = "/var/cache/zenfind/index.zfn";
 
 #[inline]
 pub fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
+    #[cfg(windows)]
+    if let Some(profile) = env_nonempty("USERPROFILE") {
+        return Some(profile);
+    }
+    env_nonempty("HOME")
+}
+
+#[inline]
+fn env_nonempty(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
 
-pub fn user_config_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("zenfind");
-    }
-    home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
+/// `<env_key>/zenfind`, or on Windows `<win_key>\\zenfind`, or `~/<dot_rel>/zenfind`.
+fn xdg_zenfind_dir(env_key: &str, win_key: &str, dot_rel: &str) -> PathBuf {
+    env_nonempty(env_key)
+        .or_else(|| cfg!(windows).then(|| env_nonempty(win_key))?)
+        .unwrap_or_else(|| {
+            home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(dot_rel)
+        })
         .join("zenfind")
+}
+
+pub fn user_config_dir() -> PathBuf {
+    xdg_zenfind_dir("XDG_CONFIG_HOME", "APPDATA", ".config")
 }
 
 pub fn user_cache_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("zenfind");
-    }
-    home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".cache")
-        .join("zenfind")
+    xdg_zenfind_dir("XDG_CACHE_HOME", "LOCALAPPDATA", ".cache")
 }
 
 pub fn user_index_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ZENFIND_INDEX")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    user_cache_dir().join("index.zfn")
+    env_nonempty("ZENFIND_INDEX").unwrap_or_else(|| user_cache_dir().join("index.zfn"))
 }
 
 pub fn user_socket_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ZENFIND_SOCKET")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR")
-        && !rt.is_empty()
-    {
-        return PathBuf::from(rt).join("zenfind.sock");
-    }
-    user_cache_dir().join("zenfind.sock")
+    env_nonempty("ZENFIND_SOCKET").unwrap_or_else(|| {
+        env_nonempty("XDG_RUNTIME_DIR")
+            .unwrap_or_else(user_cache_dir)
+            .join("zenfind.sock")
+    })
 }
 
 /// Prefer running system daemon socket if accessible for connect, else user daemon socket.
 /// Uses a single `access(R_OK | W_OK)` syscall instead of `statx` + `access`.
 pub fn preferred_socket_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ZENFIND_SOCKET")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
+    if let Some(p) = env_nonempty("ZENFIND_SOCKET") {
+        return p;
     }
     let sys = Path::new(SYSTEM_SOCKET_PATH);
-    if is_access_ok(sys, libc::R_OK | libc::W_OK) {
+    // There is no system daemon on Windows, and anyone may create such a path there.
+    if !cfg!(windows) && is_access_ok(sys, R_OK | W_OK) {
         return sys.to_path_buf();
     }
     user_socket_path()
@@ -82,28 +208,159 @@ pub fn preferred_socket_path() -> PathBuf {
 
 /// Prefer user index if present, falling back to accessible system index if present.
 pub fn preferred_index_path() -> PathBuf {
-    if let Ok(p) = std::env::var("ZENFIND_INDEX")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
+    if let Some(p) = env_nonempty("ZENFIND_INDEX") {
+        return p;
     }
     let user = user_index_path();
-    if is_access_ok(&user, libc::R_OK) {
+    if is_access_ok(&user, R_OK) {
         return user;
     }
     let sys = Path::new(SYSTEM_INDEX_PATH);
-    if is_access_ok(sys, libc::R_OK) {
+    if !cfg!(windows) && is_access_ok(sys, R_OK) {
         return sys.to_path_buf();
     }
     user
 }
 
+#[cfg(unix)]
+pub(crate) use libc::{R_OK, W_OK};
+#[cfg(windows)]
+pub(crate) const R_OK: libc::c_int = 4;
+#[cfg(windows)]
+pub(crate) const W_OK: libc::c_int = 2;
+
+/// Whether this user may use `p` that way. Windows keeps no such bits, so there it means "exists".
+#[cfg(windows)]
+pub fn is_access_ok(p: &Path, _mode: libc::c_int) -> bool {
+    p.exists()
+}
+
+#[cfg(unix)]
 #[inline]
-fn is_access_ok(p: &Path, mode: libc::c_int) -> bool {
+pub fn is_access_ok(p: &Path, mode: libc::c_int) -> bool {
     let Ok(cpath) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
         return false;
     };
     unsafe { libc::access(cpath.as_ptr(), mode) == 0 }
+}
+
+/// Read the user's saved folder-watch limit spec (`auto`, `max`, or count) from `~/.config/zenfind/daemon.tsv`.
+pub fn load_saved_watch_limit() -> Option<String> {
+    let raw = fs::read(user_config_dir().join("daemon.tsv")).ok()?;
+    for line in String::from_utf8_lossy(&raw).lines() {
+        if let Some((k, v)) = line.split_once('\t')
+            && k.trim() == "max_watches"
+        {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Lexically normalize one `skip_watch` path (collapse `//` and `/./`, resolve `..`, strip trailing `/`).
+/// Returns `None` for non-absolute paths or `"/"`.
+pub fn normalize_watch_skip_path(raw: &str) -> Option<String> {
+    let v = to_index_bytes(raw.trim().as_bytes());
+    let v = std::str::from_utf8(&v).ok()?;
+    if !is_abs_bytes(v.as_bytes()) {
+        return None;
+    }
+    let cleaned = lexical_clean_abs(Path::new(v), Path::new("/"));
+    let cleaned = to_index_bytes(cleaned.as_os_str().as_bytes()).into_owned();
+    let norm = String::from_utf8(cleaned).ok()?;
+    let norm = trim_trailing_slash(&norm);
+    (is_abs_bytes(norm.as_bytes()) && !norm.ends_with('/')).then(|| norm.to_string())
+}
+
+/// Normalize one exclude path without `.trim()` stripping legitimate leading/trailing spaces in
+/// folder names. Collapses `//` and `/./`, resolves `..`, strips trailing `/`, and returns `None`
+/// for empty, non-absolute, or umbrella `"/"` paths.
+pub fn normalize_exclude_path(raw: &Path) -> Option<String> {
+    if raw.as_os_str().is_empty() {
+        return None;
+    }
+    let lossy = raw.to_string_lossy();
+    let v = to_index_bytes(lossy.as_bytes());
+    let v = String::from_utf8_lossy(&v);
+    if !is_abs_bytes(v.as_bytes()) {
+        return None;
+    }
+    let cleaned = lexical_clean_abs(Path::new(v.as_ref()), Path::new("/"));
+    let cleaned_lossy = cleaned.to_string_lossy();
+    let cleaned_idx = to_index_bytes(cleaned_lossy.as_bytes());
+    let norm = String::from_utf8_lossy(&cleaned_idx);
+    let norm = trim_trailing_slash(&norm);
+    (is_abs_bytes(norm.as_bytes()) && !norm.ends_with('/')).then(|| norm.to_string())
+}
+
+/// Parse normalized `skip_watch\t<abs_path>` directives from `daemon.tsv` content.
+pub fn parse_watch_skips(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('\t')
+            && k.trim() == "skip_watch"
+            && let Some(norm) = normalize_watch_skip_path(v)
+            && !out.contains(&norm)
+        {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// [`parse_watch_skips`] line by line, so one path that is not valid UTF-8 costs only its own line.
+fn parse_watch_skips_bytes(raw: &[u8]) -> Vec<String> {
+    let text: Vec<&str> = raw
+        .split(|&b| b == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .collect();
+    parse_watch_skips(&text.join("\n"))
+}
+
+/// Read user-configured static archive/recovery folder prefixes (`skip_watch\t<abs_path>`)
+/// from `~/.config/zenfind/daemon.tsv` that stay 100% indexed & searchable while skipping live `inotify` watches.
+pub fn load_saved_watch_skips() -> Vec<String> {
+    let Ok(raw) = fs::read(user_config_dir().join("daemon.tsv")) else {
+        return Vec::new();
+    };
+    parse_watch_skips_bytes(&raw)
+}
+
+/// Atomically persist the user's folder-watch limit spec (`auto`, `max`, or count) to `~/.config/zenfind/daemon.tsv`,
+/// leaving every other line (such as `skip_watch\t...`) byte for byte as it was.
+pub fn save_watch_limit_spec(spec: &str) -> std::io::Result<()> {
+    save_watch_limit_to(&user_config_dir().join("daemon.tsv"), spec)
+}
+
+fn save_watch_limit_to(cfg_path: &Path, spec: &str) -> std::io::Result<()> {
+    let clean: String = spec
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    // Settings that are there but cannot be read must not be written over.
+    let existing = match fs::read(cfg_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let is_limit = |line: &[u8]| {
+        line.iter()
+            .position(|&b| b == b'\t')
+            .is_some_and(|tab| line[..tab].trim_ascii() == b"max_watches")
+    };
+    let mut out = format!("max_watches\t{}\n", clean.trim()).into_bytes();
+    for line in existing.split_inclusive(|&b| b == b'\n') {
+        if !is_limit(line) {
+            out.extend_from_slice(line);
+        }
+    }
+    if !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    write_private_file(cfg_path, &out)
 }
 
 /// Locate a sibling ZenFind binary next to `current_exe()`, `~/.local/bin`, or `PATH`.
@@ -132,7 +389,6 @@ pub fn find_sibling_binary(name: &str) -> Option<PathBuf> {
 /// Create a directory tree with explicit mode (refusing symlink target) if missing.
 /// Only applies `mode` when ZenFind creates the directory (never modifies pre-existing directories!).
 pub fn ensure_dir_mode(dir: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -145,7 +401,13 @@ pub fn ensure_dir_mode(dir: &Path, mode: u32) -> std::io::Result<()> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(dir)?;
-            let _ = fs::set_permissions(dir, std::fs::Permissions::from_mode(mode));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode));
+            }
+            #[cfg(windows)]
+            let _ = mode;
             Ok(())
         }
         Err(e) => Err(e),
@@ -157,7 +419,8 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     ensure_dir_mode(dir, 0o700)
 }
 
-/// Atomically write a private (`0600`) file via a sibling `.tmp.<pid>` + `rename`.
+/// Atomically write a private (`0600`) file via a sibling `.tmp.<pid>.<n>` + `rename`: after a crash or
+/// a full disk, `path` holds either what it held before or all of `content`.
 pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
@@ -166,26 +429,52 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("config");
-    let tmp = path.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
-    let mut f = OpenOptions::new()
+    // Threads writing the same file at once must not share the temporary one.
+    static WRITES: AtomicU64 = AtomicU64::new(0);
+    let n = WRITES.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{n}", std::process::id()));
+    let mut f = private_file_options()
         .create(true)
-        .write(true)
         .truncate(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
         .open(&tmp)?;
-    f.write_all(content)?;
-    fs::rename(&tmp, path)
+    let written = f.write_all(content).and_then(|()| f.sync_all());
+    drop(f);
+    let done = written.and_then(|()| fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// True if `path` equals `root` or lies strictly beneath `root` on a `/` boundary.
 #[inline]
 pub fn bytes_is_under_root(path: &[u8], root: &[u8]) -> bool {
     path == root
-        || root == b"/"
+        || (root.ends_with(b"/") && is_abs_bytes(root) && path.starts_with(root))
         || path
             .strip_prefix(root)
             .is_some_and(|rest| rest.starts_with(b"/"))
+}
+
+/// True if `path` equals `dir` or lies strictly beneath `dir` on a `/` boundary (handling trailing `/`).
+#[inline]
+pub fn str_is_under_dir(path: &str, dir: &str) -> bool {
+    let d = dir.trim_end_matches('/');
+    if d.is_empty() {
+        return path.starts_with('/');
+    }
+    bytes_is_under_root(path.trim_end_matches('/').as_bytes(), d.as_bytes())
+}
+
+/// True if `path` lies strictly beneath `dir` (`path != dir`) on a `/` boundary.
+#[inline]
+pub fn str_is_strictly_under(path: &str, dir: &str) -> bool {
+    let p = path.trim_end_matches('/');
+    let d = dir.trim_end_matches('/');
+    if d.is_empty() {
+        return p.len() > 1 && p.starts_with('/');
+    }
+    p.strip_prefix(d).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Count `/` path depth identically to `EntryRec::depth` (`"/" -> 0`, `"/a" -> 1`, `"/a/b" -> 2`).
@@ -202,7 +491,8 @@ pub fn slash_depth(norm_abs: &str) -> usize {
     }
 }
 
-/// Clean `.` and `..` lexically relative to `base` without resolving symlinks (`/`-rooted).
+/// Clean `.` and `..` lexically relative to `base` without resolving symlinks (`/`-rooted), spelled as
+/// the index spells paths.
 pub fn lexical_clean_abs(p: &Path, base: &Path) -> PathBuf {
     use std::path::Component;
     let abs = if p.is_absolute() {
@@ -225,7 +515,16 @@ pub fn lexical_clean_abs(p: &Path, base: &Path) -> PathBuf {
     if out.as_os_str().is_empty() {
         out.push("/");
     }
+    #[cfg(windows)]
+    if let Some(s) = out.to_str() {
+        return index_spelling(s).into();
+    }
     out
+}
+
+/// Whether two cleaned paths are the same, for a system that may ignore case.
+pub fn is_same_path(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b))
 }
 
 fn cached_canon_home() -> Option<&'static str> {
@@ -233,7 +532,7 @@ fn cached_canon_home() -> Option<&'static str> {
     CANON_HOME
         .get_or_init(|| {
             let h = home_dir()?;
-            let resolved = h.canonicalize().unwrap_or(h);
+            let resolved = canonicalize(&h).unwrap_or(h);
             Some(resolved.to_string_lossy().trim_end_matches('/').to_string())
         })
         .as_deref()
@@ -244,6 +543,7 @@ pub fn is_umbrella_canon_root(resolved: &Path) -> bool {
     let s = resolved.to_string_lossy();
     let trimmed = s.trim_end_matches('/');
     if trimmed.is_empty()
+        || (cfg!(windows) && (trimmed.len() == 2 || trimmed.ends_with(":/Users")))
         || matches!(
             trimmed,
             "/home"
@@ -257,15 +557,17 @@ pub fn is_umbrella_canon_root(resolved: &Path) -> bool {
                 | "/root"
                 | "/run"
                 | "/run/media"
+                | "/Users"
+                | "/Volumes"
         )
     {
         return true;
     }
     if let Some(h) = cached_canon_home()
         && (trimmed == h
-            || trimmed
-                .strip_prefix(h)
-                .is_some_and(|sub| matches!(sub, "/Desktop" | "/.cache" | "/.local/share")))
+            || trimmed.strip_prefix(h).is_some_and(|sub| {
+                matches!(sub, "/Desktop" | "/.cache" | "/.local/share" | "/.cursor")
+            }))
     {
         return true;
     }
@@ -276,11 +578,9 @@ pub fn is_umbrella_canon_root(resolved: &Path) -> bool {
             return true;
         }
     }
-    if let Ok(extra) = std::env::var("ZENFIND_EXTRA_UMBRELLA_DIRS") {
-        for raw in extra.split(':').filter(|s| !s.is_empty()) {
-            let ex = Path::new(raw)
-                .canonicalize()
-                .unwrap_or_else(|_| PathBuf::from(raw));
+    if let Some(extra) = std::env::var_os("ZENFIND_EXTRA_UMBRELLA_DIRS") {
+        for raw in std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()) {
+            let ex = canonicalize(&raw).unwrap_or(raw);
             if ex.to_string_lossy().trim_end_matches('/') == trimmed {
                 return true;
             }
@@ -291,9 +591,110 @@ pub fn is_umbrella_canon_root(resolved: &Path) -> bool {
 
 /// Shared umbrella-root detector for `zfd`, `zf find`, and `zf tree` hang/crawl protection.
 pub fn is_umbrella_root(p: &Path) -> bool {
-    let resolved = p.canonicalize().unwrap_or_else(|_| {
+    let resolved = canonicalize(p).unwrap_or_else(|_| {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
         lexical_clean_abs(p, &cwd)
     });
     is_umbrella_canon_root(&resolved)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths_are_spelled_the_way_the_index_does() {
+        for (given, want) in [
+            (r"\\?\c:\Users\Ann", "C:/Users/Ann"),
+            (r"D:\", "D:/"),
+            ("d:", "D:/"),
+            (r"\\?\UNC\nas\share\a", "//nas/share/a"),
+            ("C:/a/b", "C:/a/b"),
+        ] {
+            assert_eq!(index_spelling(given), want);
+        }
+        assert_eq!(trim_trailing_slash("/"), "/");
+        assert_eq!(trim_trailing_slash("//"), "/");
+        assert_eq!(trim_trailing_slash("/a/b//"), "/a/b");
+        assert_eq!(trim_trailing_slash(""), "");
+        assert_eq!(drive_root_len(b"C:/a"), if cfg!(windows) { 3 } else { 0 });
+    }
+
+    #[test]
+    fn saving_the_watch_limit_keeps_every_other_setting() {
+        let dir = crate::TestScratchDir::new("zenfind-paths", "limit");
+        let cfg = dir.join("daemon.tsv");
+        save_watch_limit_to(&cfg, "500k").unwrap();
+        assert_eq!(fs::read(&cfg).unwrap(), b"max_watches\t500k\n");
+
+        let rest = b"# mine\n\nskip_watch\t/data/caf\xe9\nskip_watch\t/data/ok\r\nother\tx";
+        fs::write(&cfg, [b"max_watches\tauto\n".as_slice(), rest].concat()).unwrap();
+        save_watch_limit_to(&cfg, "1.5m").unwrap();
+        let want = [b"max_watches\t1.5m\n".as_slice(), rest, b"\n"].concat();
+        assert_eq!(fs::read(&cfg).unwrap(), want);
+        // The unreadable path costs its own line, not the setting after it.
+        assert_eq!(parse_watch_skips_bytes(&want), ["/data/ok"]);
+        assert_eq!(fs::read_dir(&*dir).unwrap().count(), 1, "no temp file left");
+
+        // Settings that cannot be read are an error, not an empty file to replace.
+        let blocked = dir.join("blocked.tsv");
+        fs::create_dir(&blocked).unwrap();
+        assert!(save_watch_limit_to(&blocked, "auto").is_err());
+        assert!(blocked.is_dir());
+    }
+
+    #[test]
+    fn private_files_are_written_whole_or_not_at_all() {
+        let dir = crate::TestScratchDir::new("zenfind-test", "private_write");
+        let path = dir.join("conf.tsv");
+        let names = || {
+            let mut v: Vec<_> = fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        };
+        let texts: Vec<String> = (0..8).map(|i| i.to_string().repeat(20_000)).collect();
+        write_private_file(&path, texts[0].as_bytes()).unwrap();
+        // Windows may refuse to replace a file that another thread is replacing.
+        std::thread::scope(|s| {
+            for text in &texts {
+                let path = &path;
+                s.spawn(move || {
+                    let done = write_private_file(path, text.as_bytes());
+                    assert!(done.is_ok() || cfg!(windows), "{done:?}");
+                });
+            }
+        });
+        assert!(texts.contains(&fs::read_to_string(&path).unwrap()));
+        assert_eq!(names(), ["conf.tsv"]);
+
+        // A folder with something in it cannot be replaced.
+        fs::create_dir_all(dir.join("taken/x")).unwrap();
+        assert!(write_private_file(&dir.join("taken"), b"x").is_err());
+        assert_eq!(names(), ["conf.tsv", "taken"]);
+    }
+
+    // A leading `//` is one slash on Unix and a network share on Windows.
+    #[cfg(unix)]
+    #[test]
+    fn skip_watch_path_normalization_collapses_slashes_dots_and_parents() {
+        let raw = "\
+max_watches\tauto
+skip_watch\t/home/alice//Archive/./old/../2024/
+skip_watch\t/home/alice/Archive/2024
+skip_watch\t//run/media/alice/Backup/./
+skip_watch\t/
+skip_watch\t/a/..
+skip_watch\trelative/path
+";
+        assert_eq!(
+            parse_watch_skips(raw),
+            vec![
+                "/home/alice/Archive/2024".to_string(),
+                "/run/media/alice/Backup".to_string(),
+            ]
+        );
+    }
 }

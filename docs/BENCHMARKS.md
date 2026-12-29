@@ -1,6 +1,6 @@
 # ZenFind Benchmarks
 
-All numbers in `README.md` and `assets/brand/bench-hero-*.svg` were measured directly against ZenFind `v0.7.0` (`ZFNIDX03`) release builds (`cargo build --release --workspace`).
+Baseline CLI and whole-disk benchmarks in `README.md` and `assets/brand/bench-hero-*.svg` were measured on Fedora Linux release builds (`cargo build --release --workspace`). The current on-disk format (`ZFNIDX04` + checksummed `ZFNCFLD2` pre-computed tables) shrinks per-entry storage further (~25–31 bytes/entry) and adds `~2 ms` standalone `dupe:`, `sizedupe:`, and `dmdupe:` lookups across 50M+ entries at `~20 MiB` RSS.
 
 ## Test Machine
 
@@ -65,6 +65,7 @@ All numbers in `README.md` and `assets/brand/bench-hero-*.svg` were measured dir
 | `path:src *.rs` | 489,089 | **7.59 ms** | Directory interval + extension postings |
 | `dm:today` | 1,488,120 | **8.83 ms** | Inline mtime block pruning + parallel cutoff ranker |
 | `dm:week` | 12,274,243 | **9.08 ms** | Parallel bounded top-K chunk ranker |
+| `dupe:` / `sizedupe:` / `dmdupe:` (50M+ scale) | — | **~2.0 ms** | Pre-computed checksummed `ZFNCFLD2` duplicate tables (`~20 MiB` RSS) |
 | `zf stats -I /usr` (612k entries, 28.5 GB) | — | **2.13 ms** | Zero-I/O columnar DFS accumulation |
 | `zf stats /` (13.4M active files, 7.7 TB) | — | **56.3 ms** | Zero-I/O whole-disk columnar accumulation |
 
@@ -72,9 +73,10 @@ All numbers in `README.md` and `assets/brand/bench-hero-*.svg` were measured dir
 
 | Metric | Measurement |
 | :--- | ---: |
-| Full parallel scan + `ZFNIDX03` build wall time | **16.5 s** (`8.1 s` scan + `8.4 s` build) |
-| Rebuild RAM retained in `zenfindd` after build | **0 MiB** (rebuilds run in an isolated `--build-worker` child process that exits on completion) |
-| On-disk `.zfn` index size (`ZFNIDX03`) | **1.10 GiB** (`1,185,432,711 bytes` = **31.2 bytes/entry**, including full trigrams, extensions, sizes & mtimes) |
+| Full parallel scan + index build wall time | **16.5 s** (`8.1 s` scan + `8.4 s` build) |
+| Rebuild RAM retained in `zenfindd` after build | **0 MiB** (rebuilds run in an isolated `SCHED_IDLE` + `IOPRIO_CLASS_IDLE` `--build-worker` child process that exits on completion; zero-query build storms hibernate background walks automatically) |
+| Unwatched / daemon-free `zf-shim` fallback (`direct_walk`) | **Persistent 8-worker `getdents64` queue** (`2.5 s` / `500k`-entry cap on bounded local folders, ~4×–10× faster than single-threaded GNU `find` even with `zenfindd` stopped or `--exclude`d) |
+| On-disk `.zfn` index size (`ZFNIDX04` + embedded `ZFNCFLD2`/`ZFNCEND2`) | **~25 – 31.2 bytes/entry** (`1.10 GiB` baseline for 37.95M entries including trigrams, extensions, sizes, mtimes & embedded duplicate tables) |
 | Live `zenfindd` private heap (`RssAnon`, 1.5M watches) | **9.2 MiB** (`9,460 kB` idle; down ~19× from `ZFNIDX02`) |
 | Live `zenfindd` total `VmRSS` at idle (1.5M watches) | **75.8 MiB** (`77,572 kB`, 8 threads, after 10s idle `MADV_DONTNEED` page release) |
 | CLI client RSS (`zf`, `zfd`) | **3.1 – 6.1 MiB** |

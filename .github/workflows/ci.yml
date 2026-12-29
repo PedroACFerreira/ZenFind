@@ -73,6 +73,49 @@ jobs:
           cargo build --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon --target ${{ matrix.target }}
           cargo test --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon --target ${{ matrix.target }}
 
+  windows-macos:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x86_64
+            os: windows-2022
+          - name: macos-aarch64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile everything, tests included
+        run: cargo check --locked --workspace --all-targets
+      - name: Test core, CLI, and daemon (including native live watchers)
+        run: cargo test --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon
+      - name: Install, upgrade and uninstall with install.ps1
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked -p zenfind-cli -p zenfind-daemon --bin zf --bin zenfindd
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $stage = New-Item -ItemType Directory "$env:RUNNER_TEMP\stage"
+          Copy-Item scripts\install.ps1, target\debug\zf.exe, target\debug\zenfindd.exe $stage
+          $env:USERPROFILE = "$(New-Item -ItemType Directory "$env:RUNNER_TEMP\some user")"
+          $bin = "$env:USERPROFILE\.local\bin"
+          foreach ($shell in 'powershell', 'pwsh') {
+            & $shell -NoProfile -ExecutionPolicy Bypass -File "$stage\install.ps1" -NoGui
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            if ("$(& "$bin\zfd.exe" --version)" -notlike 'zfd *') { throw 'zfd.exe does not answer to its name' }
+          }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
+          if (@($path -eq $bin).Count -ne 1) { throw "PATH should hold $bin once: $path" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File "$stage\install.ps1" -Uninstall
+          if (Get-ChildItem $bin) { throw 'uninstalling left files behind' }
+
   lint-docs-musl:
     name: clippy, shellcheck, rustdoc, & static musl build
     runs-on: ubuntu-24.04
@@ -104,7 +147,13 @@ jobs:
         env:
           CC_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
         run: |
-          cargo build --locked --target x86_64-unknown-linux-musl -p zenfind-cli -p zenfind-daemon
+          cargo build --locked --target x86_64-unknown-linux-musl -p zenfind-cli -p zenfind-daemon --bin zf --bin zenfindd
+          # The layout `release.yml` and `install.sh` ship: one binary under three names.
+          out=target/x86_64-unknown-linux-musl/debug
+          ln -f "$out/zf" "$out/zfd"
+          ln -f "$out/zf" "$out/zf-shim"
           for bin in zf zfd zf-shim zenfindd; do
-            test -x "target/x86_64-unknown-linux-musl/debug/${bin}"
+            test -x "$out/$bin"
           done
+          "$out/zf" --version | grep -E '^zf '
+          "$out/zfd" --version | grep -E '^zfd '

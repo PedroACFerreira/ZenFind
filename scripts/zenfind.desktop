@@ -8,3 +8,20 @@ Type=Application
 Categories=Utility;System;FileTools;
 Keywords=search;find;everything;files;zengrep;
 StartupWMClass=zenfind
+Actions=Files;Storage;Recent;Duplicates;
+
+[Desktop Action Files]
+Name=Search Files
+Exec=%h/.local/bin/zenfind-ui --lens files
+
+[Desktop Action Storage]
+Name=Storage Breakdown
+Exec=%h/.local/bin/zenfind-ui --lens storage
+
+[Desktop Action Recent]
+Name=Recent Files
+Exec=%h/.local/bin/zenfind-ui --lens recent
+
+[Desktop Action Duplicates]
+Name=Find Duplicates
+Exec=%h/.local/bin/zenfind-ui --lens duplicates

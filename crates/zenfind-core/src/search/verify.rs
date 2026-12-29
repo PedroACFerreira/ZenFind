@@ -1,11 +1,28 @@
 //! Entry verification, extension bitset filter, and parent-cached enclosing skip checks.
 
-use std::os::unix::ffi::OsStrExt;
+use std::borrow::Cow;
+use std::ffi::OsStr;
 use std::path::Path;
 
-use crate::index::{DeltaOverlay, LiveEntry, MmapIndex};
-use crate::query::{KindFilter, NegatedRange, QueryBranch};
+use crate::index::{DeltaOverlay, LiveEntry, MmapIndex, is_indexable_ext};
+use crate::query::{KindFilter, NameMatcher, NegatedRange, QueryBranch};
 use crate::simd::eq_ascii_casefold;
+
+use super::is_ignored_dir_name;
+
+/// Indexed path bytes as the OS wants them: exact on Unix, where a name need not be UTF-8.
+#[cfg(unix)]
+pub(crate) fn os_str(bytes: &[u8]) -> Cow<'_, OsStr> {
+    Cow::Borrowed(std::os::unix::ffi::OsStrExt::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn os_str(bytes: &[u8]) -> Cow<'_, OsStr> {
+    match String::from_utf8_lossy(bytes) {
+        Cow::Borrowed(s) => Cow::Borrowed(OsStr::new(s)),
+        Cow::Owned(s) => Cow::Owned(s.into()),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct VerifyFlags {
@@ -13,8 +30,29 @@ pub(crate) struct VerifyFlags {
     pub skip_ignored: bool,
     pub scope_dir_id: u32,
     pub skip_path_must: bool,
+    pub skip_path_must_not: bool,
     /// Names were already tested against `name_must` AND `name_must_not`.
     pub skip_name_must: bool,
+    /// All `child_must` / `child_must_not` filters were already proven by inverse child lookup.
+    pub skip_child_must: bool,
+    /// Base deletion was already verified by caller (`DeletionCursor`).
+    pub skip_deletion_check: bool,
+}
+
+impl VerifyFlags {
+    /// Everything counts, hidden or not, and nothing has been checked yet.
+    pub fn unrestricted() -> Self {
+        Self {
+            include_hidden: true,
+            skip_ignored: false,
+            scope_dir_id: u32::MAX,
+            skip_path_must: false,
+            skip_path_must_not: false,
+            skip_name_must: false,
+            skip_child_must: false,
+            skip_deletion_check: false,
+        }
+    }
 }
 
 pub(crate) struct ExtFilter<'a> {
@@ -25,8 +63,32 @@ pub(crate) struct ExtFilter<'a> {
     pub exc_fallback: Vec<&'a str>,
     pub has_exc: bool,
     pub suffix_ext_hint: Option<u16>,
+    /// Some name has an accented spelling of the hinted extension and thus no extension id, so entries
+    /// without one still need the name check.
+    pub suffix_ext_allow_zero: bool,
     pub excluded_ranges: Vec<(u32, u32)>,
     pub excluded_parent_ids: Vec<u32>,
+    pub kind_sub_extfs: Vec<Option<ExtFilter<'a>>>,
+}
+
+#[inline(always)]
+fn set_ext_bit(bits: &mut [u64; 128], id: u16) -> bool {
+    let idx = id as usize;
+    if idx < 8192 {
+        bits[idx >> 6] |= 1u64 << (idx & 63);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
+pub(crate) fn kind_matches(kind: KindFilter, is_dir: bool) -> bool {
+    match kind {
+        KindFilter::Any => true,
+        KindFilter::FilesOnly => !is_dir,
+        KindFilter::DirsOnly => is_dir,
+    }
 }
 
 impl<'a> ExtFilter<'a> {
@@ -43,24 +105,22 @@ impl<'a> ExtFilter<'a> {
             exc_fallback: Vec::new(),
             has_exc: false,
             suffix_ext_hint: None,
+            suffix_ext_allow_zero: false,
             excluded_ranges: Vec::new(),
             excluded_parent_ids: Vec::new(),
+            kind_sub_extfs: branch
+                .kind_branch_must_not
+                .iter()
+                .map(|sub| Self::build_with_flags(base, sub, true))
+                .collect(),
         };
         let saturated = base.ext_names.len() >= crate::format::ENTRY_EXT_MAX as usize;
         for ext in &branch.exts_include {
             if let Some(id) = base.lookup_ext_id(ext) {
                 extf.inc_ids.push(id);
-                let idx = id as usize;
-                if idx < 8192 {
-                    extf.inc_bits[idx >> 6] |= 1u64 << (idx & 63);
-                }
-            } else {
-                let indexable = !ext.is_empty()
-                    && ext.len() <= 16
-                    && ext.bytes().all(|b| b.is_ascii_alphanumeric());
-                if saturated || !indexable {
-                    extf.inc_fallback.push(ext.as_str());
-                }
+                set_ext_bit(&mut extf.inc_bits, id);
+            } else if saturated || !is_indexable_ext(ext.as_bytes()) {
+                extf.inc_fallback.push(ext.as_str());
             }
         }
         if !branch.exts_include.is_empty()
@@ -69,17 +129,48 @@ impl<'a> ExtFilter<'a> {
         {
             return None;
         }
+        if !saturated
+            && extf.inc_ids.is_empty()
+            && !extf.inc_fallback.is_empty()
+            && extf.suffix_ext_hint.is_none()
+        {
+            // Multi-dot `ext:tar.gz` -> hint final `.gz` `ext_id` for O(1) non-hidden rejection!
+            let mut tail_ext: Option<&str> = None;
+            let mut all_same_tail = true;
+            for &fb in &extf.inc_fallback {
+                if let Some(dot) = fb.rfind('.')
+                    && is_indexable_ext(&fb.as_bytes()[dot + 1..])
+                {
+                    let t = &fb[dot + 1..];
+                    if tail_ext.is_some_and(|prev| prev != t) {
+                        all_same_tail = false;
+                        break;
+                    }
+                    tail_ext = Some(t);
+                } else {
+                    all_same_tail = false;
+                    break;
+                }
+            }
+            if all_same_tail
+                && let Some(t) = tail_ext
+                && let Some(id) = base.lookup_ext_id(t)
+            {
+                let diac_safe = branch.match_diacritics || !base.has_folded_ascii_ext(t);
+                extf.suffix_ext_hint = Some(id);
+                extf.suffix_ext_allow_zero = !diac_safe;
+            }
+        }
         // Extract an O(1) `EntryRec::ext_id` hint from `Suffix(".<alnum 1..=16>")` (`glob:"*.py"`, `-name "*.py"`)
         // OR from a trailing `.<alnum 1..=16>` suffix on a `path_must` wildcard (`src/*.rs`, `glob:src/**/*.rs`):
-        // non-hidden regular files cannot end in `.<ext>` unless `rec.ext_id() == id`!
+        // non-hidden regular files cannot end in `.<ext>` unless `rec.ext_id() == id` — or, with accents
+        // folded, unless their extension has an accent (`naïve.rš`) and so no id at all.
         if !saturated && extf.inc_ids.is_empty() && extf.inc_fallback.is_empty() {
             let mut ext_cand: Option<String> = None;
             for m in &branch.name_must {
                 if let crate::query::NameMatcher::Suffix { lower, .. } = m
                     && let Some(ext_b) = lower.strip_prefix(b".")
-                    && !ext_b.is_empty()
-                    && ext_b.len() <= 16
-                    && ext_b.iter().all(|b| b.is_ascii_alphanumeric())
+                    && is_indexable_ext(ext_b)
                     && let Ok(ext_s) = std::str::from_utf8(ext_b)
                 {
                     ext_cand = Some(ext_s.to_string());
@@ -91,35 +182,38 @@ impl<'a> ExtFilter<'a> {
                     if let crate::query::NameMatcher::Wildcard { raw, .. } = pm
                         && let Some(suf) = extract_wildcard_trailing_basename_suffix(raw)
                         && let Some(dot_pos) = suf.rfind('.')
+                        && is_indexable_ext(&suf.as_bytes()[dot_pos + 1..])
                     {
-                        let ext_part = &suf[dot_pos + 1..];
-                        if !ext_part.is_empty()
-                            && ext_part.len() <= 16
-                            && ext_part.bytes().all(|b| b.is_ascii_alphanumeric())
-                        {
-                            ext_cand = Some(ext_part.to_ascii_lowercase());
-                            break;
-                        }
+                        ext_cand = Some(suf[dot_pos + 1..].to_ascii_lowercase());
+                        break;
                     }
                 }
             }
             if let Some(ref ext_s) = ext_cand {
+                let diac_safe = branch.match_diacritics || !base.has_folded_ascii_ext(ext_s);
+                let ids_decide = diac_safe
+                    && branch.kind == KindFilter::FilesOnly
+                    && !include_hidden
+                    && branch.hidden_filter != Some(true);
                 if let Some(id) = base.lookup_ext_id(ext_s) {
                     extf.suffix_ext_hint = Some(id);
-                    if branch.kind == KindFilter::FilesOnly && !include_hidden {
+                    extf.suffix_ext_allow_zero = !diac_safe;
+                    if ids_decide {
                         extf.inc_ids.push(id);
-                        let idx = id as usize;
-                        if idx < 8192 {
-                            extf.inc_bits[idx >> 6] |= 1u64 << (idx & 63);
-                        }
+                        set_ext_bit(&mut extf.inc_bits, id);
                     }
-                } else if branch.kind == KindFilter::FilesOnly && !include_hidden {
+                } else if ids_decide {
                     return None;
                 }
             }
         }
         let n = base.entry_count() as u32;
         for d in &branch.in_dir_not {
+            let inside = base.resolve_scope_ranges(d);
+            extf.excluded_ranges
+                .extend(inside.iter().map(|&(_, lo, hi)| (lo, hi)));
+        }
+        for d in &branch.skip_dirs {
             if let Some(did) = base.resolve_dir_id(d) {
                 extf.excluded_ranges
                     .push((did, base.subtree_end_of(did).min(n)));
@@ -153,18 +247,11 @@ impl<'a> ExtFilter<'a> {
         }
         for ext in &branch.exts_exclude {
             if let Some(id) = base.lookup_ext_id(ext) {
-                let idx = id as usize;
-                if idx < 8192 {
-                    extf.exc_bits[idx >> 6] |= 1u64 << (idx & 63);
+                if set_ext_bit(&mut extf.exc_bits, id) {
                     extf.has_exc = true;
                 }
-            } else {
-                let indexable = !ext.is_empty()
-                    && ext.len() <= 16
-                    && ext.bytes().all(|b| b.is_ascii_alphanumeric());
-                if saturated || !indexable {
-                    extf.exc_fallback.push(ext.as_str());
-                }
+            } else if saturated || !is_indexable_ext(ext.as_bytes()) {
+                extf.exc_fallback.push(ext.as_str());
             }
         }
         Some(extf)
@@ -192,23 +279,6 @@ impl<'a> ExtFilter<'a> {
     }
 }
 
-/// Heavy dependency / build / VCS directories skipped by default in `zfd` / `zf tree` / `zf find`.
-macro_rules! ignored_dirs {
-    ($($name:literal)*) => {
-        pub const IGNORED_DIR_NAMES: &[&[u8]] = &[$($name),*];
-
-        #[inline]
-        pub fn is_ignored_dir_name(name: &[u8]) -> bool {
-            matches!(name, $($name)|*)
-        }
-    };
-}
-ignored_dirs! {
-    b".git" b"node_modules" b"target" b".venv" b"venv" b"__pycache__" b".next" b".nuxt"
-    b".svelte-kit" b".turbo" b".cache" b".pytest_cache" b".mypy_cache" b".ruff_cache" b".tox"
-    b".gradle" b".idea" b".cargo" b".terraform" b"Pods"
-}
-
 /// If `id` (or any ancestor strictly below `stop_id`) is an ignored or hidden directory,
 /// return the highest matching ancestor's `subtree_end` so DFS scans skip the entire subtree in O(1).
 #[inline]
@@ -224,6 +294,11 @@ pub(crate) fn enclosing_skip_end(
     }
     let entries = base.entries();
     let n = entries.len() as u32;
+    let ignored_ids = if skip_ignored {
+        base.ignored_dir_name_ids()
+    } else {
+        &[]
+    };
     let mut best_end: Option<u32> = None;
     loop {
         if id == stop_id || id >= n {
@@ -231,7 +306,7 @@ pub(crate) fn enclosing_skip_end(
         }
         let rec = &entries[id as usize];
         let matched = (skip_hidden && rec.is_hidden())
-            || (skip_ignored && rec.is_dir() && is_ignored_dir_name(base.name_bytes(id)));
+            || (skip_ignored && rec.is_dir() && ignored_ids.contains(&rec.name_id));
         if matched {
             let end = base.subtree_end_of(id).min(n);
             best_end = Some(best_end.map_or(end, |b| b.max(end)));
@@ -271,7 +346,7 @@ impl ParentSkipCache {
         let entries = base.entries();
         let rec = &entries[id as usize];
         if (skip_hidden && rec.is_hidden())
-            || (skip_ignored && rec.is_dir() && is_ignored_dir_name(base.name_bytes(id)))
+            || (skip_ignored && rec.is_dir() && base.is_ignored_dir_name_id(rec.name_id))
         {
             return Some(base.subtree_end_of(id));
         }
@@ -288,38 +363,49 @@ impl ParentSkipCache {
 }
 
 #[inline]
-pub fn path_has_ignored_component(path: &str, scope: Option<&str>) -> bool {
-    let rel = match scope {
+fn rel_after_scope<'a>(path: &'a str, scope: Option<&str>) -> &'a str {
+    match scope {
         Some(sc) => path.strip_prefix(sc.trim_end_matches('/')).unwrap_or(path),
         None => path,
-    };
-    rel.split('/')
+    }
+}
+
+#[inline]
+pub fn path_has_ignored_component(path: &str, scope: Option<&str>) -> bool {
+    rel_after_scope(path, scope)
+        .split('/')
         .any(|seg| is_ignored_dir_name(seg.as_bytes()))
 }
 
 #[inline]
 pub fn path_has_hidden_component(path: &str, scope: Option<&str>) -> bool {
-    let rel = match scope {
-        Some(sc) => path.strip_prefix(sc.trim_end_matches('/')).unwrap_or(path),
-        None => path,
-    };
-    rel.split('/')
+    rel_after_scope(path, scope)
+        .split('/')
         .any(|seg| seg.starts_with('.') && seg.len() > 1)
 }
 
 #[inline]
-fn ext_matches_fallback(nb: &[u8], list: &[&str]) -> bool {
-    nb.iter()
-        .rposition(|&b| b == b'.')
-        .filter(|&dot| dot > 0 && dot + 1 < nb.len())
-        .is_some_and(|dot| {
-            list.iter()
-                .any(|fb| eq_ascii_casefold(&nb[dot + 1..], fb.as_bytes()))
-        })
+pub(crate) fn ext_matches_one(nb: &[u8], ext: &str) -> bool {
+    if ext.as_bytes().contains(&b'.') {
+        // Multi-dot extension (`ext:tar.gz`): match `.tar.gz` suffix with non-empty stem before `.`.
+        nb.len() > ext.len() + 1
+            && nb[nb.len() - ext.len() - 1] == b'.'
+            && eq_ascii_casefold(&nb[nb.len() - ext.len()..], ext.as_bytes())
+    } else {
+        nb.iter()
+            .rposition(|&b| b == b'.')
+            .filter(|&dot| dot > 0 && dot + 1 < nb.len())
+            .is_some_and(|dot| eq_ascii_casefold(&nb[dot + 1..], ext.as_bytes()))
+    }
 }
 
 #[inline]
-fn matchers_pass(
+pub(crate) fn ext_matches_fallback(nb: &[u8], list: &[&str]) -> bool {
+    list.iter().any(|&fb| ext_matches_one(nb, fb))
+}
+
+#[inline]
+pub(crate) fn matchers_pass(
     bytes: &[u8],
     must: &[crate::query::NameMatcher],
     must_not: &[crate::query::NameMatcher],
@@ -327,6 +413,26 @@ fn matchers_pass(
 ) -> bool {
     must.iter().all(|m| m.matches_mode(bytes, diac))
         && !must_not.iter().any(|m| m.matches_mode(bytes, diac))
+}
+
+#[inline]
+fn check_regular_filter(
+    want_regular: Option<bool>,
+    is_dir: bool,
+    is_symlink: bool,
+    size_nonzero: bool,
+    stat_is_file: impl FnOnce() -> bool,
+) -> bool {
+    want_regular.is_none_or(|want| {
+        let is_regular = if is_dir || is_symlink {
+            false
+        } else if size_nonzero {
+            true
+        } else {
+            stat_is_file()
+        };
+        is_regular == want
+    })
 }
 
 #[inline]
@@ -342,7 +448,7 @@ pub(crate) fn verify_entry(
     if extf.excluded_end(id).is_some() {
         return false;
     }
-    if delta.has_deletions() && delta.is_base_deleted(id) {
+    if !flags.skip_deletion_check && delta.has_deletions() && delta.is_base_deleted(id) {
         return false;
     }
     let rec = &base.entries()[id as usize];
@@ -395,31 +501,22 @@ pub(crate) fn verify_entry(
             }
         }
     }
-    match branch.kind {
-        KindFilter::Any => {}
-        KindFilter::FilesOnly if rec.is_dir() => return false,
-        KindFilter::DirsOnly if !rec.is_dir() => return false,
-        _ => {}
-    }
-
-    if let Some(ref dr) = branch.depth_range
-        && !dr.matches(rec.depth)
-    {
-        return false;
-    }
-    if let Some(ref lr) = branch.len_range
-        && !lr.matches(base.name_len_of(id))
+    if !kind_matches(branch.kind, rec.is_dir())
+        || branch.depth_range.is_some_and(|r| !r.matches(rec.depth))
+        || branch
+            .len_range
+            .is_some_and(|r| !r.matches(base.name_len_of(id)))
     {
         return false;
     }
     if let Some(want_empty) = branch.empty_filter {
         let is_empty = if rec.is_dir() {
             if !delta.has_deletions() && delta.alive_count == 0 {
-                base.subtree_end_of(id) == id + 1
+                base.subtree_end_of(id) == id + 1 && !base.dir_has_live_nested_root(delta, id)
+            } else if delta.alive_count > 0 && delta.live_nonempty(base).contains(&id) {
+                false
             } else {
-                base.reconstruct_path(id, path_buf);
-                let (fc, dc) = merged_dir_child_counts(base, delta, Some(id), path_buf);
-                fc == 0 && dc == 0
+                base_dir_has_no_surviving_children(base, delta, id)
             }
         } else {
             base.size_u32_of(id) == 0
@@ -467,17 +564,19 @@ pub(crate) fn verify_entry(
     ) {
         return false;
     }
-    if !branch.child_must.is_empty() || !branch.child_must_not.is_empty() {
+    if !flags.skip_child_must
+        && (!branch.child_must.is_empty() || !branch.child_must_not.is_empty())
+    {
         if !rec.is_dir() {
             return false;
         }
-        let dir_path = if delta.alive_count > 0 {
+        let dir_path = if delta.alive_count > 0 && delta.live_nonempty(base).contains(&id) {
             base.reconstruct_path(id, path_buf);
             path_buf.as_str()
         } else {
             ""
         };
-        if !check_child_matchers(base, delta, Some(id), dir_path, branch) {
+        if !check_child_matchers(base, delta, Some(id), dir_path, branch, None) {
             return false;
         }
     }
@@ -485,6 +584,7 @@ pub(crate) fn verify_entry(
     if let Some(hid) = extf.suffix_ext_hint
         && !rec.is_dir()
         && rec.ext_id() != hid
+        && !(extf.suffix_ext_allow_zero && rec.ext_id() == 0)
         && !rec.is_hidden()
     {
         return false;
@@ -502,41 +602,80 @@ pub(crate) fn verify_entry(
         return false;
     }
 
+    for x in &branch.kind_must_not {
+        if !kind_matches(x.kind, rec.is_dir()) {
+            continue;
+        }
+        let text = if x.on_path {
+            base.reconstruct_path(id, path_buf);
+            path_buf.as_bytes()
+        } else {
+            base.name_bytes(id)
+        };
+        if x.matcher.matches_mode(text, branch.match_diacritics) {
+            return false;
+        }
+    }
+    for (sub, sub_extf) in branch.kind_branch_must_not.iter().zip(&extf.kind_sub_extfs) {
+        if !kind_matches(sub.kind, rec.is_dir()) {
+            continue;
+        }
+        let Some(se) = sub_extf else {
+            continue;
+        };
+        if sub.in_dir.is_some() || sub.parent_dir.is_some() {
+            base.reconstruct_path(id, path_buf);
+            if let Some(ref sc) = sub.in_dir
+                && !crate::paths::str_is_strictly_under(path_buf, sc)
+            {
+                continue;
+            }
+            if let Some(ref pd) = sub.parent_dir {
+                let p = path_buf
+                    .rsplit_once('/')
+                    .map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
+                if p != pd {
+                    continue;
+                }
+            }
+        }
+        let mut sub_flags = VerifyFlags::unrestricted();
+        sub_flags.skip_deletion_check = true;
+        if verify_entry(base, id, sub, delta, sub_flags, se, path_buf) {
+            return false;
+        }
+    }
+
     let need_path_must = !flags.skip_path_must && !branch.path_must.is_empty();
-    if need_path_must || !branch.path_must_not.is_empty() {
+    let need_path_must_not = !flags.skip_path_must_not && !branch.path_must_not.is_empty();
+    if need_path_must || need_path_must_not {
         base.reconstruct_path(id, path_buf);
         let must = if need_path_must {
             branch.path_must.as_slice()
         } else {
             &[]
         };
-        if !matchers_pass(
-            path_buf.as_bytes(),
-            must,
-            &branch.path_must_not,
-            branch.match_diacritics,
-        ) {
+        let must_not = if need_path_must_not {
+            branch.path_must_not.as_slice()
+        } else {
+            &[]
+        };
+        if !matchers_pass(path_buf.as_bytes(), must, must_not, branch.match_diacritics) {
             return false;
         }
     }
 
-    if let Some(want_regular) = branch.regular_filter {
-        let is_regular = if rec.is_dir() || rec.is_symlink() {
-            false
-        } else if base.size_u32_of(id) > 0 {
-            true
-        } else {
+    check_regular_filter(
+        branch.regular_filter,
+        rec.is_dir(),
+        rec.is_symlink(),
+        base.size_u32_of(id) > 0,
+        || {
             let mut raw_buf = Vec::new();
             base.reconstruct_path_bytes(id, &mut raw_buf);
-            let p = Path::new(std::ffi::OsStr::from_bytes(&raw_buf));
-            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file())
-        };
-        if is_regular != want_regular {
-            return false;
-        }
-    }
-
-    true
+            std::fs::symlink_metadata(Path::new(&os_str(&raw_buf))).is_ok_and(|m| m.is_file())
+        },
+    )
 }
 
 #[inline(always)]
@@ -606,14 +745,14 @@ fn check_negated_and_child_ranges(
     true
 }
 
-/// Extract a pure literal trailing basename suffix (no `/`, `*`, `?`, `[`, `]`, `\`) from a wildcard pattern.
+/// Extract a pure literal trailing basename suffix (no `/`, `*`, `?`, `[`, `]`, `{`, `}`, `\`) from a wildcard pattern.
 #[inline]
 pub(crate) fn extract_wildcard_trailing_basename_suffix(raw: &str) -> Option<&str> {
     let bytes = raw.as_bytes();
     let mut i = bytes.len();
     while i > 0 {
         let b = bytes[i - 1];
-        if matches!(b, b'/' | b'*' | b'?' | b'[' | b']' | b'\\') {
+        if matches!(b, b'/' | b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\') {
             break;
         }
         i -= 1;
@@ -626,14 +765,42 @@ pub(crate) fn extract_wildcard_trailing_basename_suffix(raw: &str) -> Option<&st
 }
 
 #[inline]
+fn str_is_self_or_under(path: &str, dir: &str) -> bool {
+    path == dir
+        || path
+            .strip_prefix(dir.trim_end_matches('/'))
+            .is_some_and(|r| r.starts_with('/'))
+}
+
+/// Sorted base parent folders for each `child:` / `!child:` matcher of a `QueryBranch` (`None` when no
+/// trigram narrows it), looked up once and shared by the live rows and the base planner.
+pub(crate) struct BranchLivePrep {
+    pub child_must_sets: Vec<Option<Vec<u32>>>,
+    pub child_must_not_sets: Vec<Option<Vec<u32>>>,
+}
+
+#[inline]
 fn check_child_matchers(
     base: &MmapIndex,
     delta: &DeltaOverlay,
     base_dir_id: Option<u32>,
     dir_path: &str,
     branch: &QueryBranch,
+    prep: Option<&BranchLivePrep>,
 ) -> bool {
-    if !branch.child_must.iter().all(|cm| {
+    let has_idx = |cm: &NameMatcher, cached_base: Option<&Vec<u32>>| {
+        if let Some(set) = cached_base {
+            if delta.alive_count > 0 && !dir_path.is_empty() {
+                for child in delta.live_children(dir_path) {
+                    if cm.matches_mode(child.name().as_bytes(), branch.match_diacritics) {
+                        return true;
+                    }
+                }
+            }
+            return base_dir_id.is_some_and(|bid| {
+                !delta.is_subtree_deleted(bid) && set.binary_search(&bid).is_ok()
+            });
+        }
         merged_dir_has_child(
             base,
             delta,
@@ -642,27 +809,33 @@ fn check_child_matchers(
             cm,
             branch.match_diacritics,
         )
-    }) {
-        return false;
+    };
+    for (idx, cm) in branch.child_must.iter().enumerate() {
+        let cached = prep
+            .and_then(|p| p.child_must_sets.get(idx))
+            .and_then(Option::as_ref);
+        if !has_idx(cm, cached) {
+            return false;
+        }
     }
-    !branch.child_must_not.iter().any(|cm| {
-        merged_dir_has_child(
-            base,
-            delta,
-            base_dir_id,
-            dir_path,
-            cm,
-            branch.match_diacritics,
-        )
-    })
+    for (idx, cm) in branch.child_must_not.iter().enumerate() {
+        let cached = prep
+            .and_then(|p| p.child_must_not_sets.get(idx))
+            .and_then(Option::as_ref);
+        if has_idx(cm, cached) {
+            return false;
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn matches_live(
+pub(crate) fn matches_live_prepared(
     base: &MmapIndex,
     delta: &DeltaOverlay,
     le: &LiveEntry,
     branch: &QueryBranch,
+    prep: Option<&BranchLivePrep>,
     scope_norm: Option<&str>,
     parent_norm: Option<&str>,
     include_hidden: bool,
@@ -677,44 +850,86 @@ pub(crate) fn matches_live(
     {
         return false;
     }
-    if let Some(norm) = scope_norm {
-        if norm.is_empty() {
-            return false;
-        }
-        if norm != "/" {
-            let trimmed = norm.trim_end_matches('/');
-            if !le
-                .full_path
-                .strip_prefix(trimmed)
-                .is_some_and(|rest| rest.starts_with('/'))
-            {
-                return false;
-            }
-        }
-    }
-    match branch.kind {
-        KindFilter::Any => {}
-        KindFilter::FilesOnly if le.is_dir => return false,
-        KindFilter::DirsOnly if !le.is_dir => return false,
-        _ => {}
-    }
-    if !branch.exts_include.is_empty()
-        && (le.is_dir || !branch.exts_include.iter().any(|e| le.ext_eq(e)))
+    if let Some(norm) = scope_norm
+        && (norm.is_empty() || !crate::paths::str_is_strictly_under(&le.full_path, norm))
     {
         return false;
     }
-    if !branch.exts_exclude.is_empty() && branch.exts_exclude.iter().any(|e| le.ext_eq(e)) {
+    let live_ext_eq = |ext: &str| -> bool {
+        if ext.as_bytes().contains(&b'.') {
+            ext_matches_one(le.name().as_bytes(), ext)
+        } else {
+            le.ext_eq(ext)
+        }
+    };
+    if !kind_matches(branch.kind, le.is_dir)
+        || (!branch.exts_include.is_empty()
+            && (le.is_dir || !branch.exts_include.iter().any(|e| live_ext_eq(e))))
+        || (!branch.exts_exclude.is_empty()
+            && !le.is_dir
+            && branch.exts_exclude.iter().any(|e| live_ext_eq(e)))
+        || branch.hidden_filter.is_some_and(|w| le.is_hidden != w)
+        || branch.symlink_filter.is_some_and(|w| le.is_symlink != w)
+        || branch.depth_range.is_some_and(|r| !r.matches(le.depth))
+        || branch
+            .len_range
+            .is_some_and(|r| !r.matches(le.name().len()))
+        || branch
+            .size_range
+            .is_some_and(|r| le.is_dir || !r.matches(le.size))
+        || branch.mtime_range.is_some_and(|r| !r.matches(le.mtime_sec))
+    {
+        return false;
+    }
+    if !matchers_pass(
+        le.name().as_bytes(),
+        &branch.name_must,
+        &branch.name_must_not,
+        branch.match_diacritics,
+    ) || !matchers_pass(
+        le.full_path.as_bytes(),
+        &branch.path_must,
+        &branch.path_must_not,
+        branch.match_diacritics,
+    ) {
+        return false;
+    }
+    if branch.kind_must_not.iter().any(|x| {
+        let text = if x.on_path {
+            le.full_path.as_ref()
+        } else {
+            le.name()
+        };
+        kind_matches(x.kind, le.is_dir)
+            && x.matcher
+                .matches_mode(text.as_bytes(), branch.match_diacritics)
+    }) || branch.kind_branch_must_not.iter().any(|sub| {
+        kind_matches(sub.kind, le.is_dir)
+            && matches_live_prepared(
+                base,
+                delta,
+                le,
+                sub,
+                None,
+                sub.in_dir.as_deref(),
+                sub.parent_dir.as_deref(),
+                true,
+                false,
+            )
+    }) {
         return false;
     }
     // Like base entries: folders above the indexed root or the scope never hide what is inside.
     let above = if include_hidden && !skip_ignored {
         None
     } else {
-        let roots = base.roots.iter().map(|r| r.path.as_str());
-        roots
+        let fp = le.full_path.as_ref();
+        base.roots
+            .iter()
+            .map(|r| r.path.as_str())
             .chain(scope_norm)
             .chain(parent_norm)
-            .filter(|r| Path::new(le.full_path.as_ref()).starts_with(r))
+            .filter(|&r| r == "/" || str_is_self_or_under(fp, r))
             .max_by_key(|r| r.len())
     };
     if !include_hidden
@@ -733,30 +948,15 @@ pub(crate) fn matches_live(
             return false;
         }
     }
-    if let Some(want_hidden) = branch.hidden_filter
-        && le.is_hidden != want_hidden
-    {
-        return false;
-    }
-    if let Some(want_sym) = branch.symlink_filter
-        && le.is_symlink != want_sym
-    {
-        return false;
-    }
     if let Some(want_root) = branch.root_filter {
         let is_root = base.roots.iter().any(|r| r.path == le.full_path.as_ref());
         if is_root != want_root {
             return false;
         }
     }
-    if !branch.in_dir_not.is_empty()
-        && branch.in_dir_not.iter().any(|d| {
-            le.full_path.as_ref() == d
-                || le
-                    .full_path
-                    .strip_prefix(d.trim_end_matches('/'))
-                    .is_some_and(|r| r.starts_with('/'))
-        })
+    let path = le.full_path.as_ref();
+    if (branch.in_dir_not.iter()).any(|d| crate::paths::str_is_strictly_under(path, d))
+        || (branch.skip_dirs.iter()).any(|d| str_is_self_or_under(path, d))
     {
         return false;
     }
@@ -765,20 +965,12 @@ pub(crate) fn matches_live(
     {
         return false;
     }
-    if let Some(ref dr) = branch.depth_range
-        && !dr.matches(le.depth)
-    {
-        return false;
-    }
-    if let Some(ref lr) = branch.len_range
-        && !lr.matches(le.name().len())
-    {
-        return false;
-    }
     if let Some(want_empty) = branch.empty_filter {
         let is_empty = if le.is_dir {
-            let (fc, dc) = merged_dir_child_counts(base, delta, le.base_dir_id(), &le.full_path);
-            fc == 0 && dc == 0
+            delta.live_children(&le.full_path).next().is_none()
+                && le
+                    .base_dir_id()
+                    .is_none_or(|bid| base_dir_has_no_surviving_children(base, delta, bid))
         } else {
             le.size == 0
         };
@@ -786,19 +978,9 @@ pub(crate) fn matches_live(
             return false;
         }
     }
-    if let Some(ref sr) = branch.size_range
-        && (le.is_dir || !sr.matches(le.size))
-    {
-        return false;
-    }
-    if let Some(ref mr) = branch.mtime_range
-        && !mr.matches(le.mtime_sec)
-    {
-        return false;
-    }
     if (!branch.child_must.is_empty() || !branch.child_must_not.is_empty())
         && (!le.is_dir
-            || !check_child_matchers(base, delta, le.base_dir_id(), &le.full_path, branch))
+            || !check_child_matchers(base, delta, le.base_dir_id(), &le.full_path, branch, prep))
     {
         return false;
     }
@@ -813,26 +995,37 @@ pub(crate) fn matches_live(
     ) {
         return false;
     }
-    matchers_pass(
-        le.name().as_bytes(),
-        &branch.name_must,
-        &branch.name_must_not,
-        branch.match_diacritics,
-    ) && matchers_pass(
-        le.full_path.as_bytes(),
-        &branch.path_must,
-        &branch.path_must_not,
-        branch.match_diacritics,
-    ) && branch.regular_filter.is_none_or(|want_regular| {
-        let is_regular = if le.is_dir || le.is_symlink {
-            false
-        } else if le.size > 0 {
-            true
-        } else {
-            std::fs::symlink_metadata(le.full_path.as_ref()).is_ok_and(|m| m.is_file())
-        };
-        is_regular == want_regular
-    })
+    check_regular_filter(
+        branch.regular_filter,
+        le.is_dir,
+        le.is_symlink,
+        le.size > 0,
+        || std::fs::symlink_metadata(le.full_path.as_ref()).is_ok_and(|m| m.is_file()),
+    )
+}
+
+#[inline]
+fn base_dir_has_no_surviving_children(base: &MmapIndex, delta: &DeltaOverlay, id: u32) -> bool {
+    let entries = base.entries();
+    let n = entries.len() as u32;
+    if (id as usize) >= entries.len() || delta.is_subtree_deleted(id) {
+        return true;
+    }
+    let end = base.subtree_end_of(id).min(n);
+    // `id + 1` is always a direct child of `id` in DFS preorder; checking it first avoids binary
+    // searching `deleted_singles` / `deleted_ranges` on the 99.99% of folders whose first child is alive!
+    let mut child = id + 1;
+    while child < end {
+        if !delta.is_base_deleted(child) {
+            return false;
+        }
+        let next = base.subtree_end_of(child).min(n);
+        if next <= child {
+            break;
+        }
+        child = next;
+    }
+    !base.dir_has_live_nested_root(delta, id)
 }
 
 #[inline]
@@ -842,16 +1035,82 @@ fn base_dir_child_counts_live(
     id: u32,
     path_buf: &mut String,
 ) -> (u32, u32) {
-    if !delta.has_deletions() && delta.alive_count == 0 {
-        return base.direct_child_counts(id);
+    let has_live_kids = delta.alive_count > 0 && delta.live_nonempty(base).contains(&id);
+    if !has_live_kids {
+        let end = base.subtree_end_of(id);
+        if !delta.has_deletions_in_range(id.saturating_add(1), end) {
+            return base.direct_child_counts(id);
+        }
+        return merged_dir_child_counts(base, delta, Some(id), "");
     }
-    let dir_path = if delta.alive_count > 0 {
-        base.reconstruct_path(id, path_buf);
-        path_buf.as_str()
-    } else {
-        ""
-    };
-    merged_dir_child_counts(base, delta, Some(id), dir_path)
+    base.reconstruct_path(id, path_buf);
+    merged_dir_child_counts(base, delta, Some(id), path_buf.as_str())
+}
+
+/// Names of the separately mounted roots directly inside base folder `bid` that are still there and that
+/// no live child of `dir_path` stands for already.
+fn nested_root_names<'a>(
+    base: &'a MmapIndex,
+    delta: &'a DeltaOverlay,
+    bid: u32,
+    dir_path: &'a str,
+) -> impl Iterator<Item = &'a [u8]> {
+    base.nested_roots()
+        .iter()
+        .filter(move |&&(pid, root_id)| pid == bid && !delta.is_base_deleted(root_id))
+        .map(move |&(_, root_id)| base.root_leaf_name(root_id))
+        .filter(move |&leaf| {
+            delta.alive_count == 0
+                || dir_path.is_empty()
+                || !delta
+                    .live_children(dir_path)
+                    .any(|le| le.name().as_bytes() == leaf)
+        })
+}
+
+/// Visit every non-deleted direct child `(name_bytes, is_dir)` of a directory across base + live delta,
+/// short-circuiting early if `visit` returns `true`.
+fn walk_merged_direct_children(
+    base: &MmapIndex,
+    delta: &DeltaOverlay,
+    base_dir_id: Option<u32>,
+    dir_path: &str,
+    mut visit: impl FnMut(&[u8], bool) -> bool,
+) -> bool {
+    if delta.alive_count > 0 && !dir_path.is_empty() {
+        for le in delta.live_children(dir_path) {
+            if visit(le.name().as_bytes(), le.is_dir) {
+                return true;
+            }
+        }
+    }
+    if let Some(bid) = base_dir_id {
+        let entries = base.entries();
+        let n = entries.len() as u32;
+        if (bid as usize) < entries.len() && !delta.is_subtree_deleted(bid) {
+            let end = base.subtree_end_of(bid).min(n);
+            let mut del_cur = delta.cursor_for_range(bid.saturating_add(1), end);
+            let has_del = del_cur.has_any();
+            let mut child = bid + 1;
+            while child < end {
+                let rec = &entries[child as usize];
+                if !(has_del && del_cur.is_deleted_asc(child))
+                    && visit(base.name_bytes(child), rec.is_dir())
+                {
+                    return true;
+                }
+                let next = base.subtree_end_of(child).min(n);
+                if next <= child {
+                    break;
+                }
+                child = next;
+            }
+            if nested_root_names(base, delta, bid, dir_path).any(|leaf| visit(leaf, true)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Exact direct `(file_count, folder_count)` for a directory combining base index + live delta.
@@ -861,40 +1120,38 @@ fn merged_dir_child_counts(
     base_dir_id: Option<u32>,
     dir_path: &str,
 ) -> (u32, u32) {
-    let mut files = 0u32;
-    let mut dirs = 0u32;
     if let Some(bid) = base_dir_id {
-        let entries = base.entries();
-        let n = entries.len() as u32;
-        if (bid as usize) < entries.len() && !delta.is_subtree_deleted(bid) {
+        let n = base.entries().len() as u32;
+        if bid < n && !delta.is_subtree_deleted(bid) {
             let end = base.subtree_end_of(bid).min(n);
-            let mut child = bid + 1;
-            while child < end {
-                let rec = &entries[child as usize];
-                if !delta.is_base_deleted(child) {
-                    if rec.is_dir() {
-                        dirs += 1;
-                    } else {
-                        files += 1;
+            if !delta.has_deletions_in_range(bid.saturating_add(1), end) {
+                let (mut files, mut dirs) = base.direct_child_counts(bid);
+                // That counts every nested root, including removed ones and ones with a live entry.
+                let all = base.nested_roots().iter().filter(|r| r.0 == bid).count();
+                dirs -= (all - nested_root_names(base, delta, bid, dir_path).count()) as u32;
+                if delta.alive_count > 0 && !dir_path.is_empty() {
+                    for le in delta.live_children(dir_path) {
+                        if le.is_dir {
+                            dirs += 1;
+                        } else {
+                            files += 1;
+                        }
                     }
                 }
-                let next = base.subtree_end_of(child).min(n);
-                if next <= child {
-                    break;
-                }
-                child = next;
+                return (files, dirs);
             }
         }
     }
-    if delta.alive_count > 0 && !dir_path.is_empty() {
-        for le in delta.live_children(dir_path) {
-            if le.is_dir {
-                dirs += 1;
-            } else {
-                files += 1;
-            }
+    let mut files = 0u32;
+    let mut dirs = 0u32;
+    walk_merged_direct_children(base, delta, base_dir_id, dir_path, |_, is_dir| {
+        if is_dir {
+            dirs += 1;
+        } else {
+            files += 1;
         }
-    }
+        false
+    });
     (files, dirs)
 }
 
@@ -907,14 +1164,101 @@ fn merged_dir_has_child(
     cm: &crate::query::NameMatcher,
     match_diacritics: bool,
 ) -> bool {
+    if delta.alive_count > 0 && !dir_path.is_empty() {
+        for le in delta.live_children(dir_path) {
+            if cm.matches_mode(le.name().as_bytes(), match_diacritics) {
+                return true;
+            }
+        }
+    }
     if let Some(bid) = base_dir_id {
         let entries = base.entries();
         let n = entries.len() as u32;
         if (bid as usize) < entries.len() && !delta.is_subtree_deleted(bid) {
+            if nested_root_names(base, delta, bid, dir_path)
+                .any(|leaf| cm.matches_mode(leaf, match_diacritics))
+            {
+                return true;
+            }
             let end = base.subtree_end_of(bid).min(n);
+            // For huge base folders (e.g. 760k-file browser caches), use trigram postings scoped to
+            // `[bid + 1, end)` instead of walking hundreds of thousands of non-matching children!
+            let tris = cm.trigrams();
+            if end.saturating_sub(bid) > 512 && !tris.is_empty() {
+                let unc = base.unique_name_count() as usize;
+                let num_blocks = unc.div_ceil(crate::format::NAME_BLOCK_SIZE) as u32;
+                let extra_sk = if cm.regex_literals_miss_unicode_sk() {
+                    base.unicode_sk_name_ids()
+                } else {
+                    &[]
+                };
+                let mut slots = Vec::new();
+                let mut missing = false;
+                for &t in &tris {
+                    match base.lookup_trigram(t) {
+                        None => {
+                            missing = true;
+                            break;
+                        }
+                        Some(s) if (s.key_and_flags & crate::format::TRIGRAM_FLAG_ELIDED) == 0 => {
+                            slots.push(s);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if missing && extra_sk.is_empty() {
+                    return false;
+                }
+                let use_trigrams = (missing && !extra_sk.is_empty())
+                    || (!slots.is_empty() && num_blocks > 0 && {
+                        slots.sort_unstable_by_key(|s| s.doc_freq);
+                        (slots[0].doc_freq as usize) * 64 + extra_sk.len() < (end - bid) as usize
+                    });
+                if use_trigrams {
+                    let blocks = if missing {
+                        Vec::new()
+                    } else {
+                        base.decode_and_intersect_trigrams(&slots, 5, 32, 0)
+                    };
+                    let mut ids = Vec::new();
+                    let mut check_nid = |nid: u32| -> bool {
+                        if cm.matches_mode(base.name_bytes_by_id(nid), match_diacritics) {
+                            ids.clear();
+                            base.expand_name_id_range(nid, bid + 1, end, &mut ids);
+                            for &cid in &ids {
+                                if base.parent_id_of(cid) == bid && !delta.is_base_deleted(cid) {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    };
+                    for &b in &blocks {
+                        let n_lo = (b as usize) << crate::format::NAME_BLOCK_SHIFT;
+                        let n_hi = (n_lo + crate::format::NAME_BLOCK_SIZE).min(unc);
+                        for nid in n_lo..n_hi {
+                            if check_nid(nid as u32) {
+                                return true;
+                            }
+                        }
+                    }
+                    for &nid in extra_sk {
+                        if blocks
+                            .binary_search(&(nid >> crate::format::NAME_BLOCK_SHIFT))
+                            .is_err()
+                            && check_nid(nid)
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+            }
+            let mut del_cur = delta.cursor_for_range(bid.saturating_add(1), end);
+            let has_del = del_cur.has_any();
             let mut child = bid + 1;
             while child < end {
-                if !delta.is_base_deleted(child)
+                if !(has_del && del_cur.is_deleted_asc(child))
                     && cm.matches_mode(base.name_bytes(child), match_diacritics)
                 {
                     return true;
@@ -924,13 +1268,6 @@ fn merged_dir_has_child(
                     break;
                 }
                 child = next;
-            }
-        }
-    }
-    if delta.alive_count > 0 && !dir_path.is_empty() {
-        for le in delta.live_children(dir_path) {
-            if cm.matches_mode(le.name().as_bytes(), match_diacritics) {
-                return true;
             }
         }
     }

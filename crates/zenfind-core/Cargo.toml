@@ -1,6 +1,6 @@
 [package]
 name = "zenfind-core"
-description = "Core index format, parallel Btrfs/POSIX scanner, live fanotify/inotify delta overlay, and sub-millisecond search engine for ZenFind."
+description = "Core index format, parallel Btrfs/POSIX/Windows scanner, live fanotify/inotify/FSEvents/ReadDirectoryChangesW delta overlay, and sub-millisecond search engine for ZenFind."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

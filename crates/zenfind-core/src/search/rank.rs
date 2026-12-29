@@ -28,10 +28,10 @@ pub(crate) fn cand_make_live(idx: usize) -> u32 {
 
 #[inline(always)]
 pub(crate) fn cand_is_dir(base: &MmapIndex, live: &[LiveEntry], c: u32) -> bool {
-    if !cand_is_live(c) {
-        base.entries()[c as usize].is_dir()
-    } else {
+    if cand_is_live(c) {
         live[cand_live_idx(c)].is_dir
+    } else {
+        base.entries()[c as usize].is_dir()
     }
 }
 
@@ -65,11 +65,10 @@ pub(crate) fn cand_name<'a>(base: &'a MmapIndex, live: &'a [LiveEntry], c: u32) 
 pub use crate::simd::cmp_ascii_ci as cmp_bytes_ci;
 
 #[inline(always)]
-pub(crate) fn has_substring_boost(branch: &QueryBranch) -> bool {
-    matches!(
-        branch.name_must.first(),
-        Some(NameMatcher::Substring { .. })
-    )
+pub(crate) fn has_any_substring_boost(branches: &[QueryBranch]) -> bool {
+    branches.iter().any(|b| {
+        !b.unsatisfiable && matches!(b.name_must.first(), Some(NameMatcher::Substring { .. }))
+    })
 }
 
 #[inline(always)]
@@ -80,28 +79,46 @@ pub(crate) fn score_entry_rec(base: &MmapIndex, id: u32, rec: &crate::format::En
 }
 
 #[inline]
-pub(crate) fn score_fields(name: &[u8], depth: u8, is_hidden: bool, branch: &QueryBranch) -> i32 {
-    let mut score = 0i32;
-    if let Some(NameMatcher::Substring { needle, .. }) = branch.name_must.first() {
-        if eq_ascii_casefold(name, &needle.lower) {
-            score += 1000;
-        } else if starts_with_ascii_casefold(name, &needle.lower) {
-            score += 500;
+fn max_branch_boost(name: &[u8], branches: &[QueryBranch]) -> i32 {
+    let mut best = 0i32;
+    for b in branches {
+        if b.unsatisfiable {
+            continue;
+        }
+        if let Some(NameMatcher::Substring { needle, .. }) = b.name_must.first() {
+            if eq_ascii_casefold(name, &needle.lower) {
+                return 1000;
+            } else if best < 500 && starts_with_ascii_casefold(name, &needle.lower) {
+                best = 500;
+            }
         }
     }
-    score -= (name.len().min(200) as i32) * 2;
-    score -= (depth as i32) * 18;
-    if is_hidden {
-        score -= 40;
-    }
-    score
+    best
+}
+
+#[inline]
+pub(crate) fn score_fields_branches(
+    name: &[u8],
+    depth: u8,
+    is_hidden: bool,
+    branches: &[QueryBranch],
+) -> i32 {
+    max_branch_boost(name, branches)
+        - (name.len().min(200) as i32) * 2
+        - (depth as i32) * 18
+        - if is_hidden { 40 } else { 0 }
 }
 
 #[inline(always)]
-fn score_base_id(base: &MmapIndex, id: u32, branch: &QueryBranch, sub_boost: bool) -> i32 {
+fn score_base_id_branches(
+    base: &MmapIndex,
+    id: u32,
+    branches: &[QueryBranch],
+    sub_boost: bool,
+) -> i32 {
     let rec = &base.entries()[id as usize];
     if sub_boost {
-        score_fields(base.name_bytes(id), rec.depth, rec.is_hidden(), branch)
+        score_fields_branches(base.name_bytes(id), rec.depth, rec.is_hidden(), branches)
     } else {
         score_entry_rec(base, id, rec)
     }
@@ -114,6 +131,44 @@ fn pack_relevance_key(score: i32, mtime_u32: u32) -> u64 {
     (s << 32) | (mtime_u32 as u64)
 }
 
+#[inline(always)]
+fn flip_ord(ord: Ordering, desc: bool) -> Ordering {
+    if desc { ord.reverse() } else { ord }
+}
+
+#[inline]
+pub(crate) fn cmp_base_branches(
+    base: &MmapIndex,
+    a: u32,
+    b: u32,
+    sort: SortBy,
+    branches: &[QueryBranch],
+) -> Ordering {
+    match sort {
+        SortBy::Relevance => {
+            let sub_boost = has_any_substring_boost(branches);
+            score_base_id_branches(base, b, branches, sub_boost)
+                .cmp(&score_base_id_branches(base, a, branches, sub_boost))
+                .then_with(|| base.mtime_u32_of(b).cmp(&base.mtime_u32_of(a)))
+                .then_with(|| a.cmp(&b))
+        }
+        SortBy::NameAsc | SortBy::NameDesc => {
+            let ord = cmp_bytes_ci(base.name_bytes(a), base.name_bytes(b));
+            flip_ord(ord, matches!(sort, SortBy::NameDesc)).then_with(|| a.cmp(&b))
+        }
+        SortBy::SizeAsc | SortBy::SizeDesc => {
+            let ord = base.size_of(a).cmp(&base.size_of(b));
+            flip_ord(ord, matches!(sort, SortBy::SizeDesc)).then_with(|| a.cmp(&b))
+        }
+        SortBy::ModifiedAsc | SortBy::ModifiedDesc => {
+            let ord = base.mtime_u32_of(a).cmp(&base.mtime_u32_of(b));
+            flip_ord(ord, matches!(sort, SortBy::ModifiedDesc)).then_with(|| a.cmp(&b))
+        }
+        SortBy::PathAsc => a.cmp(&b),
+        SortBy::PathDesc => b.cmp(&a),
+    }
+}
+
 #[inline]
 pub(crate) fn cmp_base(
     base: &MmapIndex,
@@ -122,40 +177,7 @@ pub(crate) fn cmp_base(
     sort: SortBy,
     branch: &QueryBranch,
 ) -> Ordering {
-    match sort {
-        SortBy::Relevance => {
-            let sub_boost = has_substring_boost(branch);
-            let sa = score_base_id(base, a, branch, sub_boost);
-            let sb = score_base_id(base, b, branch, sub_boost);
-            sb.cmp(&sa)
-                .then_with(|| base.mtime_u32_of(b).cmp(&base.mtime_u32_of(a)))
-                .then_with(|| a.cmp(&b))
-        }
-        SortBy::NameAsc => {
-            cmp_bytes_ci(base.name_bytes(a), base.name_bytes(b)).then_with(|| a.cmp(&b))
-        }
-        SortBy::NameDesc => {
-            cmp_bytes_ci(base.name_bytes(b), base.name_bytes(a)).then_with(|| a.cmp(&b))
-        }
-        SortBy::SizeDesc => base
-            .size_of(b)
-            .cmp(&base.size_of(a))
-            .then_with(|| a.cmp(&b)),
-        SortBy::SizeAsc => base
-            .size_of(a)
-            .cmp(&base.size_of(b))
-            .then_with(|| a.cmp(&b)),
-        SortBy::ModifiedDesc => base
-            .mtime_u32_of(b)
-            .cmp(&base.mtime_u32_of(a))
-            .then_with(|| a.cmp(&b)),
-        SortBy::ModifiedAsc => base
-            .mtime_u32_of(a)
-            .cmp(&base.mtime_u32_of(b))
-            .then_with(|| a.cmp(&b)),
-        SortBy::PathAsc => a.cmp(&b),
-        SortBy::PathDesc => b.cmp(&a),
-    }
+    cmp_base_branches(base, a, b, sort, std::slice::from_ref(branch))
 }
 
 /// Split `path` into `(root_idx, relative_suffix)` matching `base.roots` ordering.
@@ -226,6 +248,22 @@ fn cmp_dfs_paths(
     }
 }
 
+#[inline(always)]
+fn cand_path_and_dir<'a>(
+    base: &MmapIndex,
+    live: &'a [LiveEntry],
+    c: u32,
+    buf: &'a mut Vec<u8>,
+) -> (&'a [u8], bool) {
+    if !cand_is_live(c) {
+        base.reconstruct_path_bytes(c, buf);
+        (buf.as_slice(), base.entries()[c as usize].is_dir())
+    } else {
+        let le = &live[cand_live_idx(c)];
+        (le.full_path.as_bytes(), le.is_dir)
+    }
+}
+
 #[inline]
 pub(crate) fn cmp_cand(
     base: &MmapIndex,
@@ -233,46 +271,41 @@ pub(crate) fn cmp_cand(
     a: u32,
     b: u32,
     sort: SortBy,
-    branch: &QueryBranch,
-    _mixed_live: bool,
+    branches: &[QueryBranch],
 ) -> Ordering {
     if !cand_is_live(a) && !cand_is_live(b) {
-        return cmp_base(base, a, b, sort, branch);
+        return cmp_base_branches(base, a, b, sort, branches);
     }
     match sort {
         SortBy::Relevance => {
             let score = |c: u32| {
                 if !cand_is_live(c) {
                     let e = &base.entries()[c as usize];
-                    score_fields(base.name_bytes(c), e.depth, e.is_hidden(), branch)
+                    score_fields_branches(base.name_bytes(c), e.depth, e.is_hidden(), branches)
                 } else {
                     let le = &live[cand_live_idx(c)];
-                    score_fields(le.name().as_bytes(), le.depth, le.is_hidden, branch)
+                    score_fields_branches(le.name().as_bytes(), le.depth, le.is_hidden, branches)
                 }
             };
+            // Times as `pack_relevance_key` sees them, so short and long lists sort alike.
+            let time = |c: u32| cand_mtime(base, live, c).clamp(0, u32::MAX as i64);
             score(b)
                 .cmp(&score(a))
-                .then_with(|| cand_mtime(base, live, b).cmp(&cand_mtime(base, live, a)))
+                .then_with(|| time(b).cmp(&time(a)))
                 .then_with(|| a.cmp(&b))
         }
-        SortBy::NameAsc => {
-            cmp_bytes_ci(cand_name(base, live, a), cand_name(base, live, b)).then_with(|| a.cmp(&b))
+        SortBy::NameAsc | SortBy::NameDesc => {
+            let ord = cmp_bytes_ci(cand_name(base, live, a), cand_name(base, live, b));
+            flip_ord(ord, matches!(sort, SortBy::NameDesc)).then_with(|| a.cmp(&b))
         }
-        SortBy::NameDesc => {
-            cmp_bytes_ci(cand_name(base, live, b), cand_name(base, live, a)).then_with(|| a.cmp(&b))
+        SortBy::SizeAsc | SortBy::SizeDesc => {
+            let ord = cand_size(base, live, a).cmp(&cand_size(base, live, b));
+            flip_ord(ord, matches!(sort, SortBy::SizeDesc)).then_with(|| a.cmp(&b))
         }
-        SortBy::SizeDesc => cand_size(base, live, b)
-            .cmp(&cand_size(base, live, a))
-            .then_with(|| a.cmp(&b)),
-        SortBy::SizeAsc => cand_size(base, live, a)
-            .cmp(&cand_size(base, live, b))
-            .then_with(|| a.cmp(&b)),
-        SortBy::ModifiedDesc => cand_mtime(base, live, b)
-            .cmp(&cand_mtime(base, live, a))
-            .then_with(|| a.cmp(&b)),
-        SortBy::ModifiedAsc => cand_mtime(base, live, a)
-            .cmp(&cand_mtime(base, live, b))
-            .then_with(|| a.cmp(&b)),
+        SortBy::ModifiedAsc | SortBy::ModifiedDesc => {
+            let ord = cand_mtime(base, live, a).cmp(&cand_mtime(base, live, b));
+            flip_ord(ord, matches!(sort, SortBy::ModifiedDesc)).then_with(|| a.cmp(&b))
+        }
         SortBy::PathAsc | SortBy::PathDesc => {
             thread_local! {
                 static PATH_BUFS: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
@@ -280,26 +313,10 @@ pub(crate) fn cmp_cand(
             }
             PATH_BUFS.with(|cell| {
                 let (pa, pb) = &mut *cell.borrow_mut();
-                let (sa, a_dir) = if !cand_is_live(a) {
-                    base.reconstruct_path_bytes(a, pa);
-                    (pa.as_slice(), base.entries()[a as usize].is_dir())
-                } else {
-                    let le = &live[cand_live_idx(a)];
-                    (le.full_path.as_bytes(), le.is_dir)
-                };
-                let (sb, b_dir) = if !cand_is_live(b) {
-                    base.reconstruct_path_bytes(b, pb);
-                    (pb.as_slice(), base.entries()[b as usize].is_dir())
-                } else {
-                    let le = &live[cand_live_idx(b)];
-                    (le.full_path.as_bytes(), le.is_dir)
-                };
-                let ord = if matches!(sort, SortBy::PathAsc) {
-                    cmp_dfs_paths(base, sa, a_dir, sb, b_dir)
-                } else {
-                    cmp_dfs_paths(base, sb, b_dir, sa, a_dir)
-                };
-                ord.then_with(|| a.cmp(&b))
+                let (sa, a_dir) = cand_path_and_dir(base, live, a, pa);
+                let (sb, b_dir) = cand_path_and_dir(base, live, b, pb);
+                let ord = cmp_dfs_paths(base, sa, a_dir, sb, b_dir);
+                flip_ord(ord, matches!(sort, SortBy::PathDesc)).then_with(|| a.cmp(&b))
             })
         }
     }
@@ -312,7 +329,7 @@ pub(crate) fn sort_cands(
     live: &[LiveEntry],
     cands: &mut Vec<u32>,
     sort: SortBy,
-    branch: &QueryBranch,
+    branches: &[QueryBranch],
     mixed_live: bool,
 ) {
     if cands.len() < 2 {
@@ -342,14 +359,13 @@ pub(crate) fn sort_cands(
             } else {
                 base_ids.sort_unstable_by(|a, b| b.cmp(a));
             }
-            live_ids.sort_unstable_by(|a, b| cmp_cand(base, live, *a, *b, sort, branch, true));
+            live_ids.sort_unstable_by(|a, b| cmp_cand(base, live, *a, *b, sort, branches));
             cands.clear();
             let mut b_cur = 0usize;
             for lid in live_ids {
                 let ins = b_cur
                     + base_ids[b_cur..].partition_point(|&bid| {
-                        cmp_cand(base, live, bid, lid, sort, branch, true)
-                            == std::cmp::Ordering::Less
+                        cmp_cand(base, live, bid, lid, sort, branches) == std::cmp::Ordering::Less
                     });
                 cands.extend_from_slice(&base_ids[b_cur..ins]);
                 cands.push(lid);
@@ -375,19 +391,24 @@ pub(crate) fn sort_cands(
             cands.extend(keyed.into_iter().map(|(_, c)| c));
         }
 
-        let sub_boost = has_substring_boost(branch);
+        let sub_boost = has_any_substring_boost(branches);
         match sort {
             SortBy::Relevance => {
                 par_sort_keyed(cands, true, |c| {
                     let (sc, mt) = if !cand_is_live(c) {
                         (
-                            score_base_id(base, c, branch, sub_boost),
+                            score_base_id_branches(base, c, branches, sub_boost),
                             base.mtime_u32_of(c),
                         )
                     } else {
                         let le = &live[cand_live_idx(c)];
                         (
-                            score_fields(le.name().as_bytes(), le.depth, le.is_hidden, branch),
+                            score_fields_branches(
+                                le.name().as_bytes(),
+                                le.depth,
+                                le.is_hidden,
+                                branches,
+                            ),
                             le.mtime_sec.clamp(0, u32::MAX as i64) as u32,
                         )
                     };
@@ -416,32 +437,134 @@ pub(crate) fn sort_cands(
                 return;
             }
             _ => {
-                cands.par_sort_unstable_by(|a, b| {
-                    cmp_cand(base, live, *a, *b, sort, branch, mixed_live)
-                });
+                cands.par_sort_unstable_by(|a, b| cmp_cand(base, live, *a, *b, sort, branches));
                 return;
             }
         }
     }
-    cands.sort_unstable_by(|a, b| cmp_cand(base, live, *a, *b, sort, branch, mixed_live));
+    cands.sort_unstable_by(|a, b| cmp_cand(base, live, *a, *b, sort, branches));
 }
 
-/// Bounded per-chunk top-K accumulator with cutoff pruning for `ModifiedDesc`, `SizeDesc`, and `Relevance`
-/// (including queries with substring boosts!).
+pub(crate) const CHUNK_BOUND_MAX: usize = 65_536;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RankerSeed {
+    has_cutoff: bool,
+    cutoff_id: u32,
+    col_cutoff: u64,
+    min_rel_key: u64,
+}
+
+/// Whether `sort` lists the largest column values first.
+#[inline(always)]
+fn col_descending(sort: SortBy) -> bool {
+    matches!(sort, SortBy::SizeDesc | SortBy::ModifiedDesc)
+}
+
+/// Sort position of an entry with column value `val`, smaller = listed earlier: the value (flipped when
+/// descending), then the id that breaks ties.
+#[inline(always)]
+fn col_rank(desc: bool, val: u32, id: u32) -> u64 {
+    ((if desc { !val } else { val } as u64) << 32) | id as u64
+}
+
+/// Tightest known bound on the last listed size or date, shared by every chunk of one ranked scan.
+///
+/// Each chunk publishes the [`col_rank`] of its own `k`-th best entry: `k` matches at least that good
+/// exist, so an entry ranked after it can never be listed.
+pub(crate) struct SharedCutoff {
+    /// `u64::MAX` rules nothing out.
+    rank: std::sync::atomic::AtomicU64,
+    sort: SortBy,
+}
+
+impl SharedCutoff {
+    /// `None` when `sort` has no column zone map or the result is not bounded.
+    pub fn new(sort: SortBy, take_cap: usize) -> Option<Self> {
+        let has_column = matches!(
+            sort,
+            SortBy::SizeDesc | SortBy::SizeAsc | SortBy::ModifiedDesc | SortBy::ModifiedAsc
+        );
+        (has_column && take_cap > 0 && take_cap <= CHUNK_BOUND_MAX).then(|| Self {
+            rank: std::sync::atomic::AtomicU64::new(u64::MAX),
+            sort,
+        })
+    }
+
+    #[inline(always)]
+    pub fn descending(&self) -> bool {
+        col_descending(self.sort)
+    }
+
+    #[inline(always)]
+    fn load(&self) -> u64 {
+        self.rank.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn tighten(&self, rank: u64) {
+        self.rank
+            .fetch_min(rank, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Zone map of the ranked column.
+    #[inline(always)]
+    pub fn blocks<'b>(&self, base: &'b MmapIndex) -> &'b [crate::format::ColBlock] {
+        match self.sort {
+            SortBy::SizeDesc | SortBy::SizeAsc => base.size_blocks(),
+            _ => base.mtime_blocks(),
+        }
+    }
+
+    /// Lanes of column block `bi` that can still be listed. A block whose best value cannot be is
+    /// answered from its header alone, and one past the bound's id loses every tie too.
+    #[inline(always)]
+    pub fn contenders(&self, base: &MmapIndex, bi: usize, count: usize) -> u128 {
+        let bound = self.load();
+        if bound == u64::MAX {
+            return u128::MAX;
+        }
+        let (mut key, id) = ((bound >> 32) as u32, bound as u32);
+        if (bi << crate::format::COL_BLOCK_SHIFT) as u32 > id {
+            let Some(better) = key.checked_sub(1) else {
+                return 0;
+            };
+            key = better;
+        }
+        let (lo, hi) = if self.descending() {
+            (!key, u32::MAX)
+        } else {
+            (0, key)
+        };
+        match self.sort {
+            SortBy::SizeDesc | SortBy::SizeAsc => base.size_block_range_mask(bi, count, lo, hi),
+            _ => base.mtime_block_range_mask(bi, count, lo, hi),
+        }
+    }
+}
+
+/// Bounded per-chunk top-K accumulator with cutoff pruning across all sort modes
+/// (`Relevance` rejects deep entries from the 8-byte `EntryRec` BEFORE touching `name_offs` or `mtime`!).
 pub(crate) struct ChunkRanker<'a> {
     base: &'a MmapIndex,
-    branch: &'a QueryBranch,
+    entries: &'a [crate::format::EntryRec],
+    size_blocks: &'a [crate::format::ColBlock],
+    size_data: &'a [u8],
+    mtime_blocks: &'a [crate::format::ColBlock],
+    mtime_data: &'a [u8],
+    branches: &'a [QueryBranch],
     sort: SortBy,
     bound_k: Option<usize>,
     prune_at: usize,
-    count_only: bool,
+    pub(crate) count_only: bool,
     sub_boost: bool,
-    use_mtime_cutoff: bool,
-    use_size_cutoff: bool,
-    use_score_cutoff: bool,
-    min_mtime: u32,
-    min_size: u32,
+    /// Worst kept entry, for the name and path sorts.
+    cutoff_id: u32,
+    /// [`col_rank`] of the worst kept entry, for the size and date sorts.
+    col_cutoff: u64,
     min_rel_key: u64,
+    has_cutoff: bool,
+    shared: Option<&'a SharedCutoff>,
     count: u64,
     local: Vec<u32>,
 }
@@ -454,24 +577,67 @@ impl<'a> ChunkRanker<'a> {
         sort: SortBy,
         take_cap: usize,
     ) -> Self {
-        let bound_k = (take_cap > 0 && take_cap <= 8_192).then_some(take_cap);
+        Self::new_branches(base, std::slice::from_ref(branch), sort, take_cap)
+    }
+
+    #[inline]
+    pub fn new_branches(
+        base: &'a MmapIndex,
+        branches: &'a [QueryBranch],
+        sort: SortBy,
+        take_cap: usize,
+    ) -> Self {
+        let bound_k = (take_cap > 0 && take_cap <= CHUNK_BOUND_MAX).then_some(take_cap);
         Self {
             base,
-            branch,
+            entries: base.entries(),
+            size_blocks: base.size_blocks(),
+            size_data: base.size_data(),
+            mtime_blocks: base.mtime_blocks(),
+            mtime_data: base.mtime_data(),
+            branches,
             sort,
             bound_k,
-            prune_at: bound_k.map(|k| (k * 4).max(2_048)).unwrap_or(usize::MAX),
+            prune_at: bound_k
+                .map(|k| k.saturating_mul(4).clamp(2_048, 131_072))
+                .unwrap_or(usize::MAX),
             count_only: take_cap == 0,
-            sub_boost: has_substring_boost(branch),
-            use_mtime_cutoff: matches!(sort, SortBy::ModifiedDesc),
-            use_size_cutoff: matches!(sort, SortBy::SizeDesc),
-            use_score_cutoff: matches!(sort, SortBy::Relevance),
-            min_mtime: 0,
-            min_size: 0,
+            sub_boost: has_any_substring_boost(branches),
+            cutoff_id: 0,
+            col_cutoff: u64::MAX,
             min_rel_key: 0,
+            has_cutoff: false,
+            shared: None,
             count: 0,
             local: Vec::new(),
         }
+    }
+
+    /// Exchange cutoffs with the other chunks of the same scan. `shared` must be for the same sort.
+    #[inline]
+    pub fn share_cutoff(&mut self, shared: Option<&'a SharedCutoff>) {
+        self.shared = shared;
+    }
+
+    #[inline]
+    pub fn apply_seed(&mut self, seed: RankerSeed) {
+        if seed.has_cutoff && self.bound_k.is_some() {
+            self.has_cutoff = true;
+            self.cutoff_id = seed.cutoff_id;
+            self.col_cutoff = seed.col_cutoff;
+            self.min_rel_key = seed.min_rel_key;
+        }
+    }
+
+    #[inline]
+    pub fn shared_cutoff(&self) -> Option<&'a SharedCutoff> {
+        self.shared
+    }
+
+    #[inline(always)]
+    pub fn min_rel_score(&self) -> Option<i32> {
+        self.has_cutoff
+            .then(|| ((self.min_rel_key >> 32) as i64 + i32::MIN as i64) as i32)
     }
 
     #[inline(always)]
@@ -482,110 +648,235 @@ impl<'a> ChunkRanker<'a> {
     #[inline(always)]
     pub fn push(&mut self, id: u32) {
         self.count += 1;
-        if self.count_only {
-            return;
+        if !self.count_only {
+            self.push_kept(id);
         }
-        if self.use_mtime_cutoff
-            && self.min_mtime > 0
-            && self.base.mtime_u32_of(id) < self.min_mtime
-        {
-            return;
+    }
+
+    #[inline(always)]
+    fn push_kept(&mut self, id: u32) {
+        if let Some(shared) = self.shared {
+            // Never looser than this chunk's own cutoff, which `prune_to_k` publishes.
+            self.has_cutoff = true;
+            self.col_cutoff = shared.load();
         }
-        if self.use_size_cutoff && self.min_size > 0 && self.base.size_u32_of(id) < self.min_size {
-            return;
-        }
-        if self.use_score_cutoff && self.min_rel_key > 0 {
-            let rec = &self.base.entries()[id as usize];
-            let min_score = ((self.min_rel_key >> 32) as i64 + i32::MIN as i64) as i32;
-            let min_mt = self.min_rel_key as u32;
-            // Reject on score BEFORE unpacking bit-packed `mtime` or touching `name_arena`!
-            let base_sc = score_entry_rec(self.base, id, rec);
-            if self.sub_boost {
-                if base_sc + 1000 < min_score {
-                    return;
-                }
-                let exact_sc = score_fields(
-                    self.base.name_bytes(id),
-                    rec.depth,
-                    rec.is_hidden(),
-                    self.branch,
-                );
-                if exact_sc < min_score
-                    || (exact_sc == min_score && self.base.mtime_u32_of(id) < min_mt)
+        if self.has_cutoff {
+            match self.sort {
+                SortBy::ModifiedDesc | SortBy::ModifiedAsc
+                    if self.misses_col_cutoff(self.mtime_blocks, self.mtime_data, id) =>
                 {
                     return;
                 }
-            } else if base_sc < min_score
-                || (base_sc == min_score && self.base.mtime_u32_of(id) < min_mt)
-            {
-                return;
+                SortBy::SizeDesc | SortBy::SizeAsc
+                    if self.misses_col_cutoff(self.size_blocks, self.size_data, id) =>
+                {
+                    return;
+                }
+                SortBy::Relevance => {
+                    let rec = &self.entries[id as usize];
+                    let min_score = ((self.min_rel_key >> 32) as i64 + i32::MIN as i64) as i32;
+                    // Reject deep/hidden hits from the 8-byte `EntryRec` BEFORE touching `name_offs` or `mtime`!
+                    let max_possible = -(rec.depth as i32) * 18
+                        - if rec.is_hidden() { 40 } else { 0 }
+                        + if self.sub_boost { 1000 } else { 0 };
+                    if max_possible < min_score {
+                        return;
+                    }
+                    let min_mt = self.min_rel_key as u32;
+                    let base_sc = score_entry_rec(self.base, id, rec);
+                    let sc = if self.sub_boost {
+                        if base_sc + 1000 < min_score {
+                            return;
+                        }
+                        score_fields_branches(
+                            self.base.name_bytes(id),
+                            rec.depth,
+                            rec.is_hidden(),
+                            self.branches,
+                        )
+                    } else {
+                        base_sc
+                    };
+                    if sc < min_score
+                        || (sc == min_score
+                            && crate::format::packed_col_get(
+                                self.mtime_blocks,
+                                self.mtime_data,
+                                id,
+                            ) < min_mt)
+                    {
+                        return;
+                    }
+                }
+                SortBy::NameAsc | SortBy::NameDesc
+                    if cmp_base_branches(
+                        self.base,
+                        id,
+                        self.cutoff_id,
+                        self.sort,
+                        self.branches,
+                    ) == Ordering::Greater =>
+                {
+                    return;
+                }
+                SortBy::PathAsc if id > self.cutoff_id => return,
+                SortBy::PathDesc if id < self.cutoff_id => return,
+                _ => {}
             }
         }
         self.local.push(id);
         if let Some(k) = self.bound_k
             && self.local.len() >= self.prune_at
         {
-            let cmp = |a: &u32, b: &u32| cmp_base(self.base, *a, *b, self.sort, self.branch);
-            self.local.select_nth_unstable_by(k, cmp);
-            self.local.truncate(k);
-            if self.use_mtime_cutoff {
-                self.min_mtime = self
-                    .local
-                    .iter()
-                    .map(|&x| self.base.mtime_u32_of(x))
-                    .min()
-                    .unwrap_or(0);
-            } else if self.use_size_cutoff {
-                self.min_size = self
-                    .local
-                    .iter()
-                    .map(|&x| self.base.size_u32_of(x))
-                    .min()
-                    .unwrap_or(0);
-            } else if self.use_score_cutoff {
-                let mut min_k = u64::MAX;
-                for &x in &self.local {
-                    let sc = score_base_id(self.base, x, self.branch, self.sub_boost);
-                    let rk = pack_relevance_key(sc, self.base.mtime_u32_of(x));
-                    if rk < min_k {
-                        min_k = rk;
-                    }
-                }
-                self.min_rel_key = if min_k == u64::MAX { 0 } else { min_k };
+            self.prune_to_k(k);
+        }
+    }
+
+    /// Fold another worker's `ChunkRanker` into `self` without retaining unbounded task buffers.
+    pub fn merge(&mut self, mut other: Self) {
+        self.count += other.count;
+        if self.count_only || other.local.is_empty() {
+            return;
+        }
+        if self.local.is_empty() {
+            self.local = other.local;
+            self.has_cutoff = other.has_cutoff;
+            self.cutoff_id = other.cutoff_id;
+            self.col_cutoff = other.col_cutoff;
+            self.min_rel_key = other.min_rel_key;
+            return;
+        }
+        for id in other.local.drain(..) {
+            self.push_kept(id);
+        }
+        if let Some(k) = self.bound_k
+            && self.local.len() > k
+        {
+            self.prune_to_k(k);
+        }
+    }
+
+    /// Whether `id` ranks after the worst kept entry, judged from its block header where that settles it.
+    #[inline(always)]
+    fn misses_col_cutoff(&self, blocks: &[crate::format::ColBlock], data: &[u8], id: u32) -> bool {
+        let desc = col_descending(self.sort);
+        let b = &blocks[(id as usize) >> crate::format::COL_BLOCK_SHIFT];
+        let (best, worst) = if desc {
+            (b.max_val, b.min_val)
+        } else {
+            (b.min_val, b.max_val)
+        };
+        col_rank(desc, best, id) > self.col_cutoff
+            || (col_rank(desc, worst, id) > self.col_cutoff
+                && col_rank(desc, crate::format::packed_col_get(blocks, data, id), id)
+                    > self.col_cutoff)
+    }
+
+    fn prune_to_k(&mut self, k: usize) {
+        if self.local.len() < k || k == 0 {
+            return;
+        }
+        if matches!(self.sort, SortBy::Relevance) {
+            let mut keyed: Vec<(u64, u32)> = self
+                .local
+                .iter()
+                .map(|&x| {
+                    let sc = score_base_id_branches(self.base, x, self.branches, self.sub_boost);
+                    let mt = crate::format::packed_col_get(self.mtime_blocks, self.mtime_data, x);
+                    (pack_relevance_key(sc, mt), x)
+                })
+                .collect();
+            if keyed.len() > k {
+                keyed.select_nth_unstable_by(k - 1, |a, b| {
+                    b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+            } else {
+                keyed.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             }
+            self.min_rel_key = keyed[k - 1].0;
+            self.local.clear();
+            self.local.extend(keyed[..k].iter().map(|&(_, id)| id));
+            self.has_cutoff = true;
+            return;
+        }
+        let cmp = |a: &u32, b: &u32| cmp_base_branches(self.base, *a, *b, self.sort, self.branches);
+        if self.local.len() > k {
+            self.local.select_nth_unstable_by(k - 1, cmp);
+            self.local.truncate(k);
+        } else {
+            self.local.sort_unstable_by(cmp);
+        }
+        let worst = self.local[k - 1];
+        self.has_cutoff = true;
+        self.cutoff_id = worst;
+        let desc = col_descending(self.sort);
+        self.col_cutoff = match self.sort {
+            SortBy::ModifiedDesc | SortBy::ModifiedAsc => {
+                let val = crate::format::packed_col_get(self.mtime_blocks, self.mtime_data, worst);
+                col_rank(desc, val, worst)
+            }
+            SortBy::SizeDesc | SortBy::SizeAsc => {
+                let val = crate::format::packed_col_get(self.size_blocks, self.size_data, worst);
+                // `u32::MAX` stands for any size from 4 GiB up, so there the id does not break the tie.
+                col_rank(desc, val, if val == u32::MAX { u32::MAX } else { worst })
+            }
+            _ => return,
+        };
+        if let Some(shared) = self.shared {
+            shared.tighten(self.col_cutoff);
         }
     }
 
     #[inline]
-    pub fn finish(mut self) -> (u64, Vec<u32>) {
+    pub fn finish_with_seed(mut self) -> ((u64, Vec<u32>), RankerSeed) {
         if let Some(k) = self.bound_k
-            && self.local.len() > k
+            && self.local.len() >= k
+            && (!self.has_cutoff || self.shared.is_some() || self.local.len() > k)
         {
-            let cmp = |a: &u32, b: &u32| cmp_base(self.base, *a, *b, self.sort, self.branch);
-            self.local.select_nth_unstable_by(k, cmp);
-            self.local.truncate(k);
+            self.prune_to_k(k);
         }
-        (self.count, self.local)
+        let seed = RankerSeed {
+            has_cutoff: self.has_cutoff,
+            cutoff_id: self.cutoff_id,
+            col_cutoff: self.col_cutoff,
+            min_rel_key: self.min_rel_key,
+        };
+        ((self.count, self.local), seed)
+    }
+
+    #[inline]
+    pub fn finish(self) -> (u64, Vec<u32>) {
+        self.finish_with_seed().0
     }
 }
 
 // ---------- Everything `dupe:`, `sizedupe:`, & `dmdupe:` (collision-safe parallel sort) ----------
 
 #[inline]
-fn hash_bytes_mode(bytes: &[u8], match_case: bool) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+fn cmp_bytes_mode(a: &[u8], b: &[u8], match_case: bool) -> Ordering {
     if match_case {
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        }
+        a.cmp(b)
     } else {
-        for &b in bytes {
-            h ^= b.to_ascii_lowercase() as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01B3);
-        }
+        cmp_bytes_ci(a, b)
     }
-    h ^ ((bytes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+#[inline]
+fn eq_bytes_mode(a: &[u8], b: &[u8], match_case: bool) -> bool {
+    if match_case {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
+}
+
+#[inline]
+fn sort_u64_pairs(keyed: &mut [(u64, u32)]) {
+    if keyed.len() >= 8_192 {
+        keyed.par_sort_unstable_by_key(|&(k, _)| k);
+    } else {
+        keyed.sort_unstable_by_key(|&(k, _)| k);
+    }
 }
 
 fn filter_dupes_by_key<F>(cands: &mut Vec<u32>, key_fn: F)
@@ -611,20 +902,702 @@ where
         cands.clear();
         return;
     }
-    if keyed.len() >= 8_192 {
-        keyed.par_sort_unstable_by_key(|&(k, _)| k);
-    } else {
-        keyed.sort_unstable_by_key(|&(k, _)| k);
-    }
+    sort_u64_pairs(&mut keyed);
     cands.clear();
     let n = keyed.len();
     for i in 0..n {
         let k = keyed[i].0;
-        let has_prev = i > 0 && keyed[i - 1].0 == k;
-        let has_next = i + 1 < n && keyed[i + 1].0 == k;
-        if has_prev || has_next {
+        if (i > 0 && keyed[i - 1].0 == k) || (i + 1 < n && keyed[i + 1].0 == k) {
             cands.push(keyed[i].1);
         }
+    }
+}
+
+/// The column whose repeated values `sizedupe:` or `dmdupe:` lists. A value of 0 never counts: that is
+/// every folder and empty file by size, and an unknown date.
+pub(crate) trait DupeColumn: Copy + Sync {
+    /// Values below this are looked up in bitmaps, the few others are sorted.
+    const BITMAP_CAP: u64;
+    /// log2 of the values covered by each top-level directory slot (`>= PAGE_SHIFT`).
+    const L1_SHIFT: u32;
+    /// log2 of the values per leaf bitmap page (`>= 6`).
+    const PAGE_SHIFT: u32;
+    /// Values below this are first gathered per task. Must fit [`LOCAL_DUPE_WORDS`].
+    const LOCAL_CAP: u64;
+    const LARGEST_FIRST: SortBy;
+
+    fn blocks(self, base: &MmapIndex) -> &[crate::format::ColBlock];
+    fn unpack(self, base: &MmapIndex, bi: usize, out: &mut [u32; crate::format::COL_BLOCK_SIZE]);
+    /// Column value of `id` as stored, for [`Self::exact`].
+    fn stored(self, base: &MmapIndex, id: u32) -> u32;
+    /// Full value of `id`, whose column holds `stored`.
+    fn exact(self, base: &MmapIndex, id: u32, stored: u32) -> u64;
+    fn of_live(self, le: &LiveEntry) -> u64;
+
+    #[inline(always)]
+    fn of_cand(self, base: &MmapIndex, live: &[LiveEntry], c: u32) -> u64 {
+        if cand_is_live(c) {
+            self.of_live(&live[cand_live_idx(c)])
+        } else {
+            self.exact(base, c, self.stored(base, c))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SizeColumn;
+
+impl DupeColumn for SizeColumn {
+    const BITMAP_CAP: u64 = 1 << 24; // 16 MiB covers >99.9% of files
+    const L1_SHIFT: u32 = 24;
+    const PAGE_SHIFT: u32 = 24; // all in one: sizes are spread too widely for smaller ones to pay
+    const LOCAL_CAP: u64 = (LOCAL_DUPE_WORDS * 64) as u64;
+    const LARGEST_FIRST: SortBy = SortBy::SizeDesc;
+
+    #[inline(always)]
+    fn blocks(self, base: &MmapIndex) -> &[crate::format::ColBlock] {
+        base.size_blocks()
+    }
+    #[inline(always)]
+    fn unpack(self, base: &MmapIndex, bi: usize, out: &mut [u32; crate::format::COL_BLOCK_SIZE]) {
+        base.unpack_size_block(bi, out);
+    }
+    #[inline(always)]
+    fn stored(self, base: &MmapIndex, id: u32) -> u32 {
+        base.size_u32_of(id)
+    }
+    #[inline(always)]
+    fn exact(self, base: &MmapIndex, id: u32, stored: u32) -> u64 {
+        if stored == u32::MAX {
+            base.size_of(id)
+        } else {
+            stored as u64
+        }
+    }
+    #[inline(always)]
+    fn of_live(self, le: &LiveEntry) -> u64 {
+        if le.is_dir { 0 } else { le.size }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MtimeColumn;
+
+impl DupeColumn for MtimeColumn {
+    const BITMAP_CAP: u64 = 1 << 32; // only a live entry can be dated past 2106
+    const L1_SHIFT: u32 = 16; // 18-hour top buckets; decades without files stay unallocated
+    const PAGE_SHIFT: u32 = 10; // 17-minute 256-byte leaves (~4x leaner across sparse 20-year archives)
+    const LOCAL_CAP: u64 = 0; // neighbours share dates, so tasks rarely collide
+    const LARGEST_FIRST: SortBy = SortBy::ModifiedDesc;
+
+    #[inline(always)]
+    fn blocks(self, base: &MmapIndex) -> &[crate::format::ColBlock] {
+        base.mtime_blocks()
+    }
+    #[inline(always)]
+    fn unpack(self, base: &MmapIndex, bi: usize, out: &mut [u32; crate::format::COL_BLOCK_SIZE]) {
+        base.unpack_mtime_block(bi, out);
+    }
+    #[inline(always)]
+    fn stored(self, base: &MmapIndex, id: u32) -> u32 {
+        base.mtime_u32_of(id)
+    }
+    #[inline(always)]
+    fn exact(self, _base: &MmapIndex, _id: u32, stored: u32) -> u64 {
+        stored as u64
+    }
+    #[inline(always)]
+    fn of_live(self, le: &LiveEntry) -> u64 {
+        le.mtime_sec.max(0) as u64
+    }
+}
+
+/// Sizes below 256 KiB, in 64 KiB of memory (fits L2).
+const LOCAL_DUPE_WORDS: usize = 4_096;
+type AtomicBits = std::sync::atomic::AtomicU64;
+/// `(seen once, seen twice)` bits of 64 values, side by side so one value touches one cache line.
+type DupePage = Box<[(AtomicBits, AtomicBits)]>;
+type DupeL2 = Box<[std::sync::OnceLock<DupePage>]>;
+
+/// Which values occur once and which more often, stored in a 2-level sparse radix bitmap so sparse
+/// timestamp archives allocate 256-byte leaves only where files actually exist.
+pub(crate) struct ValueDupes<C> {
+    column: std::marker::PhantomData<C>,
+    l1: Vec<std::sync::OnceLock<DupeL2>>,
+    /// Repeated values from [`DupeColumn::BITMAP_CAP`] up, once finished.
+    big: rustc_hash::FxHashSet<u64>,
+}
+
+/// Per-task accumulator, flushed once into [`ValueDupes`] to avoid cross-CCD atomic contention. On the
+/// heap: Rayon workers have 512 KiB stacks.
+pub(crate) struct ValueDupesLocal<C> {
+    column: std::marker::PhantomData<C>,
+    seen: Option<Box<[(u64, u64); LOCAL_DUPE_WORDS]>>,
+    big: Vec<(u64, u32)>,
+    small_count: u64,
+}
+
+impl<C: DupeColumn> ValueDupesLocal<C> {
+    #[inline]
+    pub fn new(_column: C) -> Self {
+        let seen = (C::LOCAL_CAP > 0).then(|| {
+            vec![(0u64, 0u64); LOCAL_DUPE_WORDS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact length")
+        });
+        Self {
+            column: std::marker::PhantomData,
+            seen,
+            big: Vec::new(),
+            small_count: 0,
+        }
+    }
+
+    #[inline(always)]
+    pub fn observe(&mut self, shared: &ValueDupes<C>, val: u64, cand_id: u32) {
+        if val == 0 {
+            return;
+        }
+        if let Some(seen) = self.seen.as_deref_mut()
+            && val < C::LOCAL_CAP
+        {
+            let bit = 1u64 << (val & 63);
+            let (once, twice) = &mut seen[(val >> 6) as usize % LOCAL_DUPE_WORDS];
+            *twice |= *once & bit;
+            *once |= bit;
+            self.small_count += 1;
+        } else if val < C::BITMAP_CAP {
+            shared.observe_small(val);
+            self.small_count += 1;
+        } else {
+            self.big.push((val, cand_id));
+        }
+    }
+
+    /// Everything seen from the bitmap cap up, and how many entries were below it.
+    pub fn flush_into(self, shared: &ValueDupes<C>) -> (Vec<(u64, u32)>, u64) {
+        if let Some(seen) = self.seen.as_deref() {
+            for (wi, &(l1, l2)) in seen.iter().enumerate() {
+                if l1 == 0 {
+                    continue;
+                }
+                let (seen1, seen2) = shared.word((wi as u64) << 6);
+                let prev_s1 = seen1.fetch_or(l1, std::sync::atomic::Ordering::Relaxed);
+                let dup_bits = (prev_s1 & l1) | l2;
+                if dup_bits != 0 {
+                    seen2.fetch_or(dup_bits, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        (self.big, self.small_count)
+    }
+}
+
+impl<C: DupeColumn> ValueDupes<C> {
+    pub fn new(_column: C) -> Self {
+        let l1_len = (C::BITMAP_CAP >> C::L1_SHIFT) as usize;
+        Self {
+            column: std::marker::PhantomData,
+            l1: std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(l1_len)
+                .collect(),
+            big: Default::default(),
+        }
+    }
+
+    #[inline(always)]
+    fn l2_idx(val: u64) -> usize {
+        ((val >> C::PAGE_SHIFT) & ((1u64 << (C::L1_SHIFT - C::PAGE_SHIFT)) - 1)) as usize
+    }
+
+    #[inline(always)]
+    fn word(&self, val: u64) -> &(AtomicBits, AtomicBits) {
+        let l2 = self.l1[(val >> C::L1_SHIFT) as usize].get_or_init(|| {
+            std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(1 << (C::L1_SHIFT - C::PAGE_SHIFT))
+                .collect()
+        });
+        let page = l2[Self::l2_idx(val)].get_or_init(|| {
+            std::iter::repeat_with(Default::default)
+                .take(1 << (C::PAGE_SHIFT - 6))
+                .collect()
+        });
+        &page[Self::word_in_page(val)]
+    }
+
+    #[inline(always)]
+    fn word_in_page(val: u64) -> usize {
+        ((val & ((1 << C::PAGE_SHIFT) - 1)) >> 6) as usize
+    }
+
+    #[inline(always)]
+    fn observe_small(&self, val: u64) {
+        let (seen1, seen2) = self.word(val);
+        let bit = 1u64 << (val & 63);
+        if (seen2.load(std::sync::atomic::Ordering::Relaxed) & bit) != 0 {
+            return;
+        }
+        if (seen1.load(std::sync::atomic::Ordering::Relaxed) & bit) != 0 {
+            seen2.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let prev = seen1.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        if (prev & bit) != 0 {
+            seen2.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Learn the repeated `big` values and return the exact number of entries with a repeated value.
+    /// When `take_top_desc > 0` (largest first) and the repeated `big` values already fill the top
+    /// `take_top_desc` entries, or are all there is, those entries come back in that order too, so the
+    /// caller can skip its second pass.
+    pub fn finish(
+        &mut self,
+        mut big: Vec<(u64, u32)>,
+        total_small: u64,
+        take_top_desc: usize,
+    ) -> (u64, Option<Vec<u32>>) {
+        let singletons_small: u64 = self
+            .l1
+            .par_iter_mut()
+            .with_min_len(256)
+            .filter_map(|b| b.get_mut())
+            .map(|l2| {
+                l2.iter_mut()
+                    .filter_map(|p| p.get_mut())
+                    .map(|page| {
+                        page.iter_mut()
+                            .map(|(s1, s2)| (*s1.get_mut() & !*s2.get_mut()).count_ones() as u64)
+                            .sum::<u64>()
+                    })
+                    .sum::<u64>()
+            })
+            .sum();
+        let mut exact_big_dups = 0u64;
+        let mut top_big: Vec<u32> = Vec::new();
+        // Largest value first, then lowest id: exactly the order `cmp_cand` gives.
+        let cmp_big = |a: &(u64, u32), b: &(u64, u32)| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1));
+        if big.len() >= 8_192 {
+            big.par_sort_unstable_by(cmp_big);
+        } else {
+            big.sort_unstable_by(cmp_big);
+        }
+        for run in big.chunk_by(|a, b| a.0 == b.0).filter(|r| r.len() >= 2) {
+            exact_big_dups += run.len() as u64;
+            self.big.insert(run[0].0);
+            let need = take_top_desc.saturating_sub(top_big.len()).min(run.len());
+            top_big.extend(run[..need].iter().map(|&(_, id)| id));
+        }
+        let exact_total = total_small.saturating_sub(singletons_small) + exact_big_dups;
+        let fast_top = (take_top_desc > 0
+            && (top_big.len() >= take_top_desc || exact_big_dups == exact_total))
+            .then_some(top_big);
+        (exact_total, fast_top)
+    }
+
+    /// Whether more than one entry has this value, once [finished](Self::finish).
+    #[inline(always)]
+    pub fn is_dup(&self, val: u64) -> bool {
+        if val >= C::BITMAP_CAP {
+            return self.big.contains(&val);
+        }
+        self.l1[(val >> C::L1_SHIFT) as usize]
+            .get()
+            .and_then(|l2| l2[Self::l2_idx(val)].get())
+            .is_some_and(|page| {
+                let (_, seen2) = &page[Self::word_in_page(val)];
+                (seen2.load(std::sync::atomic::Ordering::Relaxed) >> (val & 63)) & 1 != 0
+            })
+    }
+}
+
+pub(crate) struct NameDupeBuilder<'a> {
+    base: &'a MmapIndex,
+    aliases: Option<&'a crate::index::CaseFoldAliases>,
+    match_case: bool,
+    seen1: Vec<std::sync::atomic::AtomicU64>,
+    seen2: Vec<std::sync::atomic::AtomicU64>,
+}
+
+pub(crate) struct NameDupeOracle<'a> {
+    aliases: Option<&'a crate::index::CaseFoldAliases>,
+    dup_canon_bits: Vec<u64>,
+    keep_live_bits: Vec<u64>,
+}
+
+#[inline(always)]
+fn set_live_bit(bits: &mut [u64], lc: u32) {
+    let idx = cand_live_idx(lc);
+    bits[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+/// Group `live_cands` by exact or ASCII case-folded filename, resolve each distinct filename
+/// against `base`'s unique-name table (reading & populating `LiveEntry`'s `AtomicNameId` cache),
+/// and invoke `on_group(matched_base_canon_nid, group_live_cands)` once per distinct filename group.
+pub(crate) fn for_each_live_name_group(
+    base: &MmapIndex,
+    live: &[LiveEntry],
+    live_cands: &[u32],
+    aliases: Option<&crate::index::CaseFoldAliases>,
+    match_case: bool,
+    mut on_group: impl FnMut(Option<u32>, &[u32]),
+) {
+    if live_cands.is_empty() {
+        return;
+    }
+    let canon_of = |nid: u32| match aliases {
+        Some(a) => a.canonical_of(nid),
+        None => nid,
+    };
+
+    let mut keyed_l: Vec<(u64, u32)> = if live_cands.len() >= 2_048 {
+        live_cands
+            .par_iter()
+            .map(|&lc| {
+                (
+                    crate::simd::hash_name(cand_name(base, live, lc), match_case),
+                    lc,
+                )
+            })
+            .collect()
+    } else {
+        live_cands
+            .iter()
+            .map(|&lc| {
+                (
+                    crate::simd::hash_name(cand_name(base, live, lc), match_case),
+                    lc,
+                )
+            })
+            .collect()
+    };
+    sort_u64_pairs(&mut keyed_l);
+
+    // Partition hash runs in-place into contiguous byte-equal slices `[lo, hi)` of `group_members`
+    // so 100k+ singletons make ZERO per-group heap allocations!
+    let mut group_members: Vec<u32> = Vec::with_capacity(keyed_l.len());
+    // `(lname, hash, members_lo, members_hi)`
+    let mut unresolved: Vec<(&[u8], u64, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < keyed_l.len() {
+        let h = keyed_l[i].0;
+        let start = i;
+        while i < keyed_l.len() && keyed_l[i].0 == h {
+            i += 1;
+        }
+        let run = &mut keyed_l[start..i];
+        if run.len() == 1 {
+            let lc = run[0].1;
+            if let Some(le) = live.get(cand_live_idx(lc))
+                && let Some(res) = le.base_name_lookup(aliases, match_case)
+            {
+                let matched = match res {
+                    crate::index::LiveNameLookup::Matched(c) => Some(c),
+                    crate::index::LiveNameLookup::Absent
+                    | crate::index::LiveNameLookup::NeedsFallback => None,
+                };
+                on_group(matched, &[lc]);
+                continue;
+            }
+            let lo = group_members.len();
+            group_members.push(lc);
+            unresolved.push((cand_name(base, live, lc), h, lo, lo + 1));
+            continue;
+        }
+
+        // O(run log run) in-place sort + linear group (zero allocation, immune to hash collisions).
+        run.sort_unstable_by(|a, b| {
+            cmp_bytes_mode(
+                cand_name(base, live, a.1),
+                cand_name(base, live, b.1),
+                match_case,
+            )
+        });
+        let mut g = 0usize;
+        while g < run.len() {
+            let la = run[g].1;
+            let ba = cand_name(base, live, la);
+            let lo = group_members.len();
+            group_members.push(la);
+            g += 1;
+            while g < run.len() && eq_bytes_mode(ba, cand_name(base, live, run[g].1), match_case) {
+                group_members.push(run[g].1);
+                g += 1;
+            }
+            let hi = group_members.len();
+            let slice = &group_members[lo..hi];
+            let cached = slice.iter().find_map(|&lc| {
+                let le = live.get(cand_live_idx(lc))?;
+                let res = le.base_name_lookup(aliases, match_case)?;
+                Some((le.base_name_encoding(), res))
+            });
+            if let Some((_, res)) = cached {
+                let matched = match res {
+                    crate::index::LiveNameLookup::Matched(c) => Some(c),
+                    crate::index::LiveNameLookup::Absent
+                    | crate::index::LiveNameLookup::NeedsFallback => None,
+                };
+                on_group(matched, slice);
+            } else {
+                unresolved.push((ba, h, lo, hi));
+            }
+        }
+    }
+
+    if unresolved.is_empty() {
+        return;
+    }
+
+    let mut apply_enc = |enc: u32, slice: &[u32]| {
+        let resolved = cand_name(base, live, slice[0]);
+        for &lc in slice {
+            // The encoding also answers case-sensitive queries: never share it across spellings.
+            if cand_name(base, live, lc) == resolved
+                && let Some(le) = live.get(cand_live_idx(lc))
+            {
+                le.set_base_name_encoding(enc);
+            }
+        }
+        let matched_c = if enc == crate::index::LIVE_NAME_ABSENT_ALL {
+            None
+        } else if (enc & crate::index::LIVE_NAME_CI_ONLY_BIT) == 0 {
+            Some(canon_of(enc))
+        } else if match_case {
+            None
+        } else {
+            Some(enc & !crate::index::LIVE_NAME_CI_ONLY_BIT)
+        };
+        on_group(matched_c, slice);
+    };
+
+    // Each trigram lookup costs as much as scanning about 2,000 unique names, so for many names one scan wins.
+    let scan_all_from = (base.unique_name_count() as usize / 2_048).max(64);
+    let resolved_encs: Vec<Option<u32>> = if unresolved.len() >= scan_all_from {
+        vec![None; unresolved.len()]
+    } else if unresolved.len() >= 16 {
+        // Every task may need these, and none of them should be the one to build them.
+        base.case_fold_aliases();
+        unresolved
+            .par_iter()
+            .map(|&(lname, _, _, _)| base.resolve_live_name_encoding(lname))
+            .collect()
+    } else {
+        unresolved
+            .iter()
+            .map(|&(lname, _, _, _)| base.resolve_live_name_encoding(lname))
+            .collect()
+    };
+
+    let mut unindexed: Vec<(&[u8], usize, usize)> = Vec::new();
+    for ((lname, _, lo, hi), enc_opt) in unresolved.into_iter().zip(resolved_encs) {
+        match enc_opt {
+            Some(enc) => apply_enc(enc, &group_members[lo..hi]),
+            None => unindexed.push((lname, lo, hi)),
+        }
+    }
+    if unindexed.is_empty() {
+        return;
+    }
+    let names: Vec<&[u8]> = unindexed.iter().map(|&(lname, _, _)| lname).collect();
+    for ((_, lo, hi), enc) in unindexed.iter().zip(scan_name_encodings(base, &names)) {
+        apply_enc(enc, &group_members[*lo..*hi]);
+    }
+}
+
+/// `resolve_live_name_encoding` for many names at once, by one parallel pass over all unique names. Also
+/// covers names the trigram index cannot look up. `names` must be distinct.
+fn scan_name_encodings(base: &MmapIndex, names: &[&[u8]]) -> Vec<u32> {
+    use crate::index::{LIVE_NAME_ABSENT_ALL, LIVE_NAME_CI_ONLY_BIT};
+
+    // Most unique names match nothing: lengths, then one bit per hash, rule them out cheaply.
+    let bloom_bits = (names.len() * 32).next_power_of_two().max(4_096);
+    let shift = 64 - bloom_bits.trailing_zeros();
+    let mut bloom = vec![0u64; bloom_bits / 64];
+    let mut by_ci_hash: rustc_hash::FxHashMap<u64, Vec<u32>> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(names.len(), Default::default());
+    let mut len_mask = 0u128;
+    for (i, name) in names.iter().enumerate() {
+        len_mask |= 1u128 << name.len().min(127);
+        let h = crate::simd::hash_name(name, false);
+        let bit = (h >> shift) as usize;
+        bloom[bit >> 6] |= 1u64 << (bit & 63);
+        by_ci_hash.entry(h).or_default().push(i as u32);
+    }
+
+    let unc = base.unique_name_count() as usize;
+    let hits: Vec<(u32, u32, bool)> = (0..unc.div_ceil(4_096))
+        .into_par_iter()
+        .flat_map_iter(|bi| {
+            let n0 = bi * 4_096;
+            let mut local = Vec::new();
+            for nid in n0 as u32..(n0 + 4_096).min(unc) as u32 {
+                if (len_mask >> base.name_len_by_id(nid).min(127)) & 1 == 0 {
+                    continue;
+                }
+                let nb = base.name_bytes_by_id(nid);
+                let h = crate::simd::hash_name(nb, false);
+                let bit = (h >> shift) as usize;
+                if (bloom[bit >> 6] >> (bit & 63)) & 1 == 0 {
+                    continue;
+                }
+                for &i in by_ci_hash.get(&h).into_iter().flatten() {
+                    let target = names[i as usize];
+                    if crate::simd::eq_ascii_casefold(nb, target) {
+                        local.push((i, nid, nb == target));
+                    }
+                }
+            }
+            local
+        })
+        .collect();
+
+    let mut exact: Vec<Option<u32>> = vec![None; names.len()];
+    let mut other_case: Vec<Option<u32>> = vec![None; names.len()];
+    for (i, nid, is_exact) in hits {
+        let slot = if is_exact {
+            &mut exact[i as usize]
+        } else {
+            &mut other_case[i as usize]
+        };
+        slot.get_or_insert(nid);
+    }
+    let aliases = base.case_fold_aliases();
+    exact
+        .into_iter()
+        .zip(other_case)
+        .map(|(exact, other)| {
+            exact
+                .filter(|&nid| nid < LIVE_NAME_CI_ONLY_BIT)
+                .or_else(|| {
+                    let canon = aliases.canonical_of(other?);
+                    (canon < LIVE_NAME_CI_ONLY_BIT).then_some(LIVE_NAME_CI_ONLY_BIT | canon)
+                })
+                .unwrap_or(LIVE_NAME_ABSENT_ALL)
+        })
+        .collect()
+}
+
+impl<'a> NameDupeBuilder<'a> {
+    pub fn new(base: &'a MmapIndex, match_case: bool) -> Self {
+        let words = (base.unique_name_count() as usize).div_ceil(64).max(1);
+        let aliases = (!match_case).then(|| base.case_fold_aliases());
+        Self {
+            base,
+            aliases,
+            match_case,
+            seen1: (0..words)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            seen2: (0..words)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn canon_nid(&self, nid: u32) -> u32 {
+        match self.aliases {
+            Some(a) => a.canonical_of(nid),
+            None => nid,
+        }
+    }
+
+    #[inline(always)]
+    pub fn observe_nid(&self, nid: u32) {
+        let c = self.canon_nid(nid) as usize;
+        // A corrupt index may hold a name id past the end: it names nothing, so it has no duplicate.
+        let (Some(seen1), Some(seen2)) = (self.seen1.get(c >> 6), self.seen2.get(c >> 6)) else {
+            return;
+        };
+        let bit = 1u64 << (c & 63);
+        if (seen2.load(std::sync::atomic::Ordering::Relaxed) & bit) != 0 {
+            return;
+        }
+        if (seen1.load(std::sync::atomic::Ordering::Relaxed) & bit) != 0 {
+            seen2.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let prev = seen1.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        if (prev & bit) != 0 {
+            seen2.fetch_or(bit, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn finish(self, live: &[LiveEntry], live_cands: &[u32]) -> NameDupeOracle<'a> {
+        let seen1_words: Vec<u64> = self
+            .seen1
+            .into_iter()
+            .map(std::sync::atomic::AtomicU64::into_inner)
+            .collect();
+        let mut dup_canon_bits: Vec<u64> = self
+            .seen2
+            .into_iter()
+            .map(std::sync::atomic::AtomicU64::into_inner)
+            .collect();
+        let mut keep_live_bits = if live_cands.is_empty() {
+            Vec::new()
+        } else {
+            vec![0u64; live.len().div_ceil(64)]
+        };
+
+        if !live_cands.is_empty() {
+            let seen1_has = |c: u32| -> bool {
+                let u = c as usize;
+                seen1_words
+                    .get(u >> 6)
+                    .is_some_and(|&w| ((w >> (u & 63)) & 1) != 0)
+            };
+            for_each_live_name_group(
+                self.base,
+                live,
+                live_cands,
+                self.aliases,
+                self.match_case,
+                |matched_c, slice| {
+                    if slice.len() >= 2 {
+                        for &lc in slice {
+                            set_live_bit(&mut keep_live_bits, lc);
+                        }
+                    }
+                    if let Some(c) = matched_c
+                        && seen1_has(c)
+                    {
+                        dup_canon_bits[(c as usize) >> 6] |= 1u64 << (c & 63);
+                        for &lc in slice {
+                            set_live_bit(&mut keep_live_bits, lc);
+                        }
+                    }
+                },
+            );
+        }
+
+        NameDupeOracle {
+            aliases: self.aliases,
+            dup_canon_bits,
+            keep_live_bits,
+        }
+    }
+}
+
+impl NameDupeOracle<'_> {
+    #[inline(always)]
+    pub fn is_dup_base_nid(&self, nid: u32) -> bool {
+        let c = match self.aliases {
+            Some(a) => a.canonical_of(nid),
+            None => nid,
+        } as usize;
+        self.dup_canon_bits
+            .get(c >> 6)
+            .is_some_and(|&w| ((w >> (c & 63)) & 1) != 0)
+    }
+
+    #[inline(always)]
+    pub fn is_dup_live(&self, lc: u32) -> bool {
+        let idx = cand_live_idx(lc);
+        self.keep_live_bits
+            .get(idx >> 6)
+            .is_some_and(|&w| ((w >> (idx & 63)) & 1) != 0)
     }
 }
 
@@ -639,23 +1612,81 @@ pub(crate) fn filter_dupes_by_name(
         cands.clear();
         return;
     }
+    let entries = base.entries();
+    // Exact-case base-only fast path for smaller sets: `name_entry_meta` rejects ~75% singleton names in O(1)!
+    if match_case && live.is_empty() && cands.len() < 65_536 {
+        let meta = base.name_entry_meta();
+        filter_dupes_by_key(cands, |c| {
+            let nid = entries[c as usize].name_id;
+            let m = *meta.get(nid as usize)?;
+            ((m & crate::format::NAME_META_MULTI_BIT) != 0).then_some(nid as u64)
+        });
+        return;
+    }
+    let unc = base.unique_name_count() as usize;
+    if cands.len() >= 16_384 && unc > 0 {
+        let builder = NameDupeBuilder::new(base, match_case);
+        let live_cands: Vec<u32> = cands
+            .par_chunks(16_384)
+            .flat_map_iter(|chunk| {
+                let mut l_local = Vec::new();
+                for &c in chunk {
+                    if cand_is_live(c) {
+                        l_local.push(c);
+                    } else {
+                        builder.observe_nid(entries[c as usize].name_id);
+                    }
+                }
+                l_local
+            })
+            .collect();
+        let oracle = builder.finish(live, &live_cands);
+        cands.retain(|&c| {
+            if cand_is_live(c) {
+                oracle.is_dup_live(c)
+            } else {
+                oracle.is_dup_base_nid(entries[c as usize].name_id)
+            }
+        });
+        return;
+    }
+
     let mut keyed: Vec<(u64, u32)> = if cands.len() >= 8_192 {
         cands
             .par_iter()
-            .map(|&c| (hash_bytes_mode(cand_name(base, live, c), match_case), c))
+            .map(|&c| {
+                (
+                    crate::simd::hash_name(cand_name(base, live, c), match_case),
+                    c,
+                )
+            })
             .collect()
     } else {
         cands
             .iter()
-            .map(|&c| (hash_bytes_mode(cand_name(base, live, c), match_case), c))
+            .map(|&c| {
+                (
+                    crate::simd::hash_name(cand_name(base, live, c), match_case),
+                    c,
+                )
+            })
             .collect()
     };
-    if keyed.len() >= 8_192 {
-        keyed.par_sort_unstable_by_key(|&(k, _)| k);
-    } else {
-        keyed.sort_unstable_by_key(|&(k, _)| k);
-    }
+    sort_u64_pairs(&mut keyed);
     cands.clear();
+    let same_base_name_id = |a: u32, b: u32| -> bool {
+        !cand_is_live(a)
+            && !cand_is_live(b)
+            && entries[a as usize].name_id == entries[b as usize].name_id
+    };
+    let same_name = |a: u32, b: u32| -> bool {
+        same_base_name_id(a, b)
+            || eq_bytes_mode(
+                cand_name(base, live, a),
+                cand_name(base, live, b),
+                match_case,
+            )
+    };
     let mut i = 0;
     while i < keyed.len() {
         let k = keyed[i].0;
@@ -663,63 +1694,69 @@ pub(crate) fn filter_dupes_by_name(
         while i < keyed.len() && keyed[i].0 == k {
             i += 1;
         }
-        let run = &keyed[start..i];
+        let run = &mut keyed[start..i];
         if run.len() < 2 {
             continue;
         }
-        // Verify exact name equality inside each equal-hash run (zero false positives on 64-bit hash collisions).
-        let eq = |a: &[u8], b: &[u8]| {
-            if match_case {
-                a == b
-            } else {
-                a.eq_ignore_ascii_case(b)
-            }
-        };
+        let c0 = run[0].1;
         if run.len() == 2 {
-            let na = cand_name(base, live, run[0].1);
-            let nb = cand_name(base, live, run[1].1);
-            if eq(na, nb) {
-                cands.push(run[0].1);
+            if same_name(c0, run[1].1) {
+                cands.push(c0);
                 cands.push(run[1].1);
             }
+        } else if run[1..].iter().all(|&(_, c)| same_name(c0, c)) {
+            cands.extend(run.iter().map(|&(_, c)| c));
         } else {
-            let first = cand_name(base, live, run[0].1);
-            if run[1..]
-                .iter()
-                .all(|&(_, c)| eq(first, cand_name(base, live, c)))
-            {
-                cands.extend(run.iter().map(|&(_, c)| c));
-            } else {
-                for (ai, &(_, ca)) in run.iter().enumerate() {
-                    let na = cand_name(base, live, ca);
-                    if run
-                        .iter()
-                        .enumerate()
-                        .any(|(bi, &(_, cb))| ai != bi && eq(na, cand_name(base, live, cb)))
-                    {
-                        cands.push(ca);
-                    }
+            run.sort_unstable_by(|a, b| {
+                cmp_bytes_mode(
+                    cand_name(base, live, a.1),
+                    cand_name(base, live, b.1),
+                    match_case,
+                )
+            });
+            let mut g = 0usize;
+            while g < run.len() {
+                let g0 = g;
+                let ca = run[g].1;
+                g += 1;
+                while g < run.len() && same_name(ca, run[g].1) {
+                    g += 1;
+                }
+                if g - g0 >= 2 {
+                    cands.extend(run[g0..g].iter().map(|&(_, c)| c));
                 }
             }
         }
     }
 }
 
-pub(crate) fn filter_dupes_by_size(base: &MmapIndex, live: &[LiveEntry], cands: &mut Vec<u32>) {
-    filter_dupes_by_key(cands, |c| {
-        if cand_is_dir(base, live, c) {
-            return None;
-        }
-        let sz = cand_size(base, live, c);
-        (sz > 0).then_some(sz)
-    });
-}
-
-pub(crate) fn filter_dupes_by_mtime(base: &MmapIndex, live: &[LiveEntry], cands: &mut Vec<u32>) {
-    filter_dupes_by_key(cands, |c| {
-        let mt = cand_mtime(base, live, c);
-        (mt > 0).then_some(mt as u64)
-    });
+/// Keep the candidates that share their non-zero `column` value with another one.
+pub(crate) fn filter_dupes_by_column(
+    base: &MmapIndex,
+    live: &[LiveEntry],
+    cands: &mut Vec<u32>,
+    column: impl DupeColumn,
+) {
+    if cands.len() < 16_384 {
+        filter_dupes_by_key(cands, |c| {
+            let val = column.of_cand(base, live, c);
+            (val > 0).then_some(val)
+        });
+        return;
+    }
+    let mut dupes = ValueDupes::new(column);
+    let big_all: Vec<(u64, u32)> = cands
+        .par_chunks(16_384)
+        .flat_map_iter(|chunk| {
+            let mut local = ValueDupesLocal::new(column);
+            for &c in chunk {
+                local.observe(&dupes, column.of_cand(base, live, c), c);
+            }
+            local.flush_into(&dupes).0
+        })
+        .collect();
+    dupes.finish(big_all, 0, 0);
+    cands.retain(|&c| dupes.is_dup(column.of_cand(base, live, c)));
 }
 
 pub(crate) fn first_highlight_any(
@@ -734,4 +1771,668 @@ pub(crate) fn first_highlight_any(
         }
     }
     (None, None)
+}
+
+use crate::format::{COL_BLOCK_SHIFT, COL_BLOCK_SIZE, COL_DUPE_TOP, COL_DUPE_TOPS};
+use crate::name_tables::ColDupeTables;
+
+#[inline(always)]
+fn col_bit_is_set(bits: &[u64], id: u32) -> bool {
+    let wi = (id >> 6) as usize;
+    wi < bits.len() && ((bits[wi] >> (id & 63)) & 1) != 0
+}
+
+type AtomicBits3 = (
+    std::sync::atomic::AtomicU64,
+    std::sync::atomic::AtomicU64,
+    std::sync::atomic::AtomicU64,
+);
+type CountsPage = Box<[AtomicBits3]>;
+type CountsL2 = Box<[std::sync::OnceLock<CountsPage>]>;
+
+struct ValueCounts<C> {
+    column: std::marker::PhantomData<C>,
+    l1: Vec<std::sync::OnceLock<CountsL2>>,
+    big_dup: rustc_hash::FxHashSet<u64>,
+    big_pair: rustc_hash::FxHashSet<u64>,
+}
+
+impl<C: DupeColumn> ValueCounts<C> {
+    fn new(_column: C) -> Self {
+        let l1_len = (C::BITMAP_CAP >> C::L1_SHIFT) as usize;
+        Self {
+            column: std::marker::PhantomData,
+            l1: std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(l1_len)
+                .collect(),
+            big_dup: Default::default(),
+            big_pair: Default::default(),
+        }
+    }
+
+    #[inline(always)]
+    fn l2_idx(val: u64) -> usize {
+        ((val >> C::PAGE_SHIFT) & ((1u64 << (C::L1_SHIFT - C::PAGE_SHIFT)) - 1)) as usize
+    }
+
+    #[inline(always)]
+    fn word_in_page(val: u64) -> usize {
+        ((val & ((1 << C::PAGE_SHIFT) - 1)) >> 6) as usize
+    }
+
+    #[inline(always)]
+    fn word(&self, val: u64) -> &AtomicBits3 {
+        let l2 = self.l1[(val >> C::L1_SHIFT) as usize].get_or_init(|| {
+            std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(1 << (C::L1_SHIFT - C::PAGE_SHIFT))
+                .collect()
+        });
+        let page = l2[Self::l2_idx(val)].get_or_init(|| {
+            std::iter::repeat_with(Default::default)
+                .take(1 << (C::PAGE_SHIFT - 6))
+                .collect()
+        });
+        &page[Self::word_in_page(val)]
+    }
+
+    #[inline(always)]
+    fn observe_small(&self, val: u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (s1, s2, s3) = self.word(val);
+        let bit = 1u64 << (val & 63);
+        if (s3.load(Relaxed) & bit) != 0 {
+            return;
+        }
+        let prev1 = s1.fetch_or(bit, Relaxed);
+        if (prev1 & bit) != 0 {
+            let prev2 = s2.fetch_or(bit, Relaxed);
+            if (prev2 & bit) != 0 {
+                s3.fetch_or(bit, Relaxed);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn is_dup(&self, val: u64) -> bool {
+        if val >= C::BITMAP_CAP {
+            return self.big_dup.contains(&val);
+        }
+        self.l1[(val >> C::L1_SHIFT) as usize]
+            .get()
+            .and_then(|l2| l2[Self::l2_idx(val)].get())
+            .is_some_and(|page| {
+                let (_, s2, _) = &page[Self::word_in_page(val)];
+                (s2.load(std::sync::atomic::Ordering::Relaxed) >> (val & 63)) & 1 != 0
+            })
+    }
+
+    #[inline(always)]
+    fn is_pair(&self, val: u64) -> bool {
+        if val >= C::BITMAP_CAP {
+            return self.big_pair.contains(&val);
+        }
+        self.l1[(val >> C::L1_SHIFT) as usize]
+            .get()
+            .and_then(|l2| l2[Self::l2_idx(val)].get())
+            .is_some_and(|page| {
+                let (_, s2, s3) = &page[Self::word_in_page(val)];
+                let b2 = s2.load(std::sync::atomic::Ordering::Relaxed);
+                let b3 = s3.load(std::sync::atomic::Ordering::Relaxed);
+                ((b2 & !b3) >> (val & 63)) & 1 != 0
+            })
+    }
+}
+
+fn build_col_bitmaps<C: DupeColumn>(base: &MmapIndex, column: C) -> (u32, Vec<u64>, Vec<u64>) {
+    const LOCAL_WORDS: usize = 4_096;
+    const BLOCKS_PER_TASK: usize = 512;
+    let ec = base.entry_count();
+    if ec == 0 {
+        return (0, Vec::new(), Vec::new());
+    }
+    let blocks = column.blocks(base);
+    let mut counts = ValueCounts::new(column);
+
+    // Fold 96 KiB per-worker bitmaps via `fold` + `reduce` (~768 KiB across 8 workers)
+    // instead of collecting 741 × 96 KiB (~73 MB) per-task buffers!
+    type WorkerLocal = Option<Box<[(u64, u64, u64); LOCAL_WORDS]>>;
+    let new_worker_local = || -> WorkerLocal {
+        (C::LOCAL_CAP > 0).then(|| {
+            vec![(0u64, 0u64, 0u64); LOCAL_WORDS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact length")
+        })
+    };
+    let (folded_local, mut big_all) = (0..blocks.len().div_ceil(BLOCKS_PER_TASK))
+        .into_par_iter()
+        .fold(
+            || (new_worker_local(), Vec::<u64>::new()),
+            |(mut local, mut big), task| {
+                let b_lo = task * BLOCKS_PER_TASK;
+                let b_hi = (b_lo + BLOCKS_PER_TASK).min(blocks.len());
+                let mut buf = [0u32; COL_BLOCK_SIZE];
+                for (bi, blk) in (b_lo..b_hi).zip(&blocks[b_lo..b_hi]) {
+                    if blk.max_val == 0 {
+                        continue;
+                    }
+                    let first = (bi << COL_BLOCK_SHIFT) as u32;
+                    let count = (ec - first as usize).min(COL_BLOCK_SIZE);
+                    if blk.min_val == blk.max_val {
+                        buf[..count].fill(blk.min_val);
+                    } else {
+                        column.unpack(base, bi, &mut buf);
+                    }
+                    for (lane, &stored) in buf[..count].iter().enumerate() {
+                        if stored == 0 {
+                            continue;
+                        }
+                        let val = column.exact(base, first + lane as u32, stored);
+                        if val == 0 {
+                            continue;
+                        }
+                        if let Some(seen) = local.as_deref_mut()
+                            && val < C::LOCAL_CAP
+                        {
+                            let bit = 1u64 << (val & 63);
+                            let (l1, l2, l3) = &mut seen[(val >> 6) as usize];
+                            *l3 |= *l2 & bit;
+                            *l2 |= *l1 & bit;
+                            *l1 |= bit;
+                        } else if val < C::BITMAP_CAP {
+                            counts.observe_small(val);
+                        } else {
+                            big.push(val);
+                        }
+                    }
+                }
+                (local, big)
+            },
+        )
+        .reduce(
+            || (None, Vec::new()),
+            |(la, mut ba), (lb, mut bb)| {
+                let merged = match (la, lb) {
+                    (Some(mut a), Some(b)) => {
+                        for ((a1, a2, a3), &(b1, b2, b3)) in a.iter_mut().zip(b.iter()) {
+                            if b1 != 0 {
+                                let n3 = *a3 | b3 | (*a2 & b1) | (*a1 & b2);
+                                let n2 = *a2 | b2 | (*a1 & b1);
+                                *a1 |= b1;
+                                *a2 = n2;
+                                *a3 = n3;
+                            }
+                        }
+                        Some(a)
+                    }
+                    (a, b) => a.or(b),
+                };
+                if ba.len() < bb.len() {
+                    std::mem::swap(&mut ba, &mut bb);
+                }
+                ba.extend_from_slice(&bb);
+                (merged, ba)
+            },
+        );
+
+    if let Some(seen) = folded_local.as_deref() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for (wi, &(l1, l2, l3)) in seen.iter().enumerate() {
+            if l1 == 0 {
+                continue;
+            }
+            let (a1, a2, a3) = counts.word((wi as u64) << 6);
+            let s1 = a1.load(Relaxed);
+            let s2 = a2.load(Relaxed);
+            let s3 = a3.load(Relaxed);
+            let n3 = s3 | l3 | (s2 & l1) | (s1 & l2);
+            let n2 = s2 | l2 | (s1 & l1);
+            let n1 = s1 | l1;
+            a1.store(n1, Relaxed);
+            if n2 != s2 {
+                a2.store(n2, Relaxed);
+            }
+            if n3 != s3 {
+                a3.store(n3, Relaxed);
+            }
+        }
+    }
+    drop(folded_local);
+    if big_all.len() >= 8_192 {
+        big_all.par_sort_unstable();
+    } else {
+        big_all.sort_unstable();
+    }
+    for run in big_all.chunk_by(|a, b| a == b).filter(|r| r.len() >= 2) {
+        counts.big_dup.insert(run[0]);
+        if run.len() == 2 {
+            counts.big_pair.insert(run[0]);
+        }
+    }
+    drop(big_all);
+
+    let words = ec.div_ceil(64);
+    let mut dupe_bits = vec![0u64; words];
+    let mut pair_bits = vec![0u64; words];
+    let total: u64 = dupe_bits
+        .par_chunks_mut(1_024)
+        .zip(pair_bits.par_chunks_mut(1_024))
+        .enumerate()
+        .map(|(ci, (d_words, p_words))| {
+            let b_lo = ci * 512;
+            let b_hi = (b_lo + 512).min(blocks.len());
+            let mut buf = [0u32; COL_BLOCK_SIZE];
+            let mut sub_total = 0u64;
+            for (bi, blk) in (b_lo..b_hi).zip(&blocks[b_lo..b_hi]) {
+                if blk.max_val == 0 {
+                    continue;
+                }
+                let first = (bi << COL_BLOCK_SHIFT) as u32;
+                let count = (ec - first as usize).min(COL_BLOCK_SIZE);
+                if blk.min_val == blk.max_val {
+                    buf[..count].fill(blk.min_val);
+                } else {
+                    column.unpack(base, bi, &mut buf);
+                }
+                let w_rel = (bi - b_lo) * 2;
+                for (lane, &stored) in buf[..count].iter().enumerate() {
+                    if stored == 0 {
+                        continue;
+                    }
+                    let val = column.exact(base, first + lane as u32, stored);
+                    if val != 0 && counts.is_dup(val) {
+                        let w = w_rel + (lane >> 6);
+                        let bit = 1u64 << (lane & 63);
+                        d_words[w] |= bit;
+                        sub_total += 1;
+                        if counts.is_pair(val) {
+                            p_words[w] |= bit;
+                        }
+                    }
+                }
+            }
+            sub_total
+        })
+        .sum();
+    (total as u32, dupe_bits, pair_bits)
+}
+
+#[inline]
+fn prefix8_ci(nb: &[u8]) -> u64 {
+    let mut p = [0u8; 8];
+    let n = nb.len().min(8);
+    for i in 0..n {
+        p[i] = nb[i].to_ascii_lowercase();
+    }
+    u64::from_be_bytes(p)
+}
+
+#[inline]
+fn block128_mask(bits: &[u64], bi: usize, count: usize) -> u128 {
+    let w0 = bi << 1;
+    let lo = bits.get(w0).copied().unwrap_or(0) as u128;
+    let hi = bits.get(w0 + 1).copied().unwrap_or(0) as u128;
+    (lo | (hi << 64)) & (u128::MAX >> (COL_BLOCK_SIZE - count))
+}
+
+fn finish_top_k(base: &MmapIndex, mut v: Vec<u32>, sort: SortBy, cap: usize) -> Vec<u32> {
+    let everything = QueryBranch::default();
+    let cmp = |a: &u32, b: &u32| cmp_base(base, *a, *b, sort, &everything);
+    if v.len() > cap {
+        v.select_nth_unstable_by(cap - 1, cmp);
+        v.truncate(cap);
+    }
+    v.sort_unstable_by(cmp);
+    v
+}
+
+fn rank_bits_by_col(
+    base: &MmapIndex,
+    bits: &[u64],
+    total_dups: u32,
+    sort: SortBy,
+    cap: usize,
+) -> Vec<u32> {
+    if total_dups == 0 || cap == 0 || base.entry_count() == 0 {
+        return Vec::new();
+    }
+    let everything = QueryBranch::default();
+    let total = base.entry_count() as u32;
+    let cutoff = SharedCutoff::new(sort, cap).expect("column sort");
+    let push_blocks = |ranker: &mut ChunkRanker<'_>, blocks: &mut dyn Iterator<Item = u32>| {
+        for bi in blocks {
+            let lo = bi << COL_BLOCK_SHIFT;
+            let count = (total - lo).min(COL_BLOCK_SIZE as u32) as usize;
+            let dup_m = block128_mask(bits, bi as usize, count);
+            if dup_m == 0 {
+                continue;
+            }
+            let mut mask = dup_m & cutoff.contenders(base, bi as usize, count);
+            while mask != 0 {
+                let id = lo + mask.trailing_zeros();
+                mask &= mask - 1;
+                ranker.push(id);
+            }
+        }
+    };
+    let best = super::scan::best_col_blocks(cutoff.blocks(base), 0, total, &cutoff);
+    {
+        let mut seed_ranker = ChunkRanker::new(base, &everything, sort, cap);
+        seed_ranker.share_cutoff(Some(&cutoff));
+        push_blocks(&mut seed_ranker, &mut best.into_iter());
+        let _ = seed_ranker.finish();
+    }
+    let nblocks = total.div_ceil(COL_BLOCK_SIZE as u32);
+    let per_task = 512u32;
+    let new_ranker = || {
+        let mut r = ChunkRanker::new(base, &everything, sort, cap);
+        r.share_cutoff(Some(&cutoff));
+        r
+    };
+    let cands = (0..nblocks.div_ceil(per_task))
+        .into_par_iter()
+        .fold(new_ranker, |mut ranker, t| {
+            push_blocks(
+                &mut ranker,
+                &mut (t * per_task..nblocks.min((t + 1) * per_task)),
+            );
+            ranker
+        })
+        .reduce(new_ranker, |mut a, b| {
+            a.merge(b);
+            a
+        })
+        .finish()
+        .1;
+    finish_top_k(base, cands, sort, cap)
+}
+
+fn seed_name_bounds(base: &MmapIndex, bits: &[u64], cap: usize) -> (u64, u64) {
+    if cap == 0 {
+        return (0, u64::MAX);
+    }
+    let mut prefs = Vec::with_capacity(cap * 2);
+    for (wi, &w0) in bits.iter().enumerate() {
+        let mut w = w0;
+        while w != 0 {
+            let tz = w.trailing_zeros();
+            w &= w - 1;
+            let id = (wi as u32) * 64 + tz;
+            prefs.push(prefix8_ci(base.name_bytes(id)));
+            if prefs.len() >= cap * 4 {
+                break;
+            }
+        }
+        if prefs.len() >= cap * 4 {
+            break;
+        }
+    }
+    if prefs.len() < cap {
+        return (u64::MAX, 0);
+    }
+    let mut asc = prefs.clone();
+    let (_, &mut p_asc, _) = asc.select_nth_unstable(cap - 1);
+    let (_, &mut p_desc, _) = prefs.select_nth_unstable_by(cap - 1, |a, b| b.cmp(a));
+    (p_asc, p_desc)
+}
+
+fn build_both_name_tops(
+    base: &MmapIndex,
+    s_bits: &[u64],
+    s_total: u32,
+    m_bits: &[u64],
+    m_total: u32,
+    cap: usize,
+) -> ([Vec<u32>; 2], [Vec<u32>; 2]) {
+    let unc = base.unique_name_count() as usize;
+    if unc == 0 || cap == 0 || (s_total == 0 && m_total == 0) {
+        return ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
+    }
+    let (s_asc_b, s_desc_b) = if s_total > 0 {
+        seed_name_bounds(base, s_bits, cap)
+    } else {
+        (0, u64::MAX)
+    };
+    let (m_asc_b, m_desc_b) = if m_total > 0 {
+        seed_name_bounds(base, m_bits, cap)
+    } else {
+        (0, u64::MAX)
+    };
+    const NAMES_PER_TASK: usize = 32_768;
+    let ([sa_all, sd_all], [ma_all, md_all]) = (0..unc.div_ceil(NAMES_PER_TASK))
+        .into_par_iter()
+        .fold(
+            || ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]),
+            |([mut sa, mut sd], [mut ma, mut md]), task| {
+                let lo = task * NAMES_PER_TASK;
+                let hi = (lo + NAMES_PER_TASK).min(unc);
+                for nid in lo..hi {
+                    let p = prefix8_ci(base.name_bytes_by_id(nid as u32));
+                    let want_sa = s_total > 0 && p <= s_asc_b;
+                    let want_sd = s_total > 0 && p >= s_desc_b;
+                    let want_ma = m_total > 0 && p <= m_asc_b;
+                    let want_md = m_total > 0 && p >= m_desc_b;
+                    if !(want_sa || want_sd || want_ma || want_md) {
+                        continue;
+                    }
+                    let (mut s_cnt, mut m_cnt) = (0usize, 0usize);
+                    let need_s = want_sa || want_sd;
+                    let need_m = want_ma || want_md;
+                    base.for_each_entry_of_name_until(nid as u32, |id| {
+                        if need_s && s_cnt < cap && col_bit_is_set(s_bits, id) {
+                            if want_sa {
+                                sa.push(id);
+                            }
+                            if want_sd {
+                                sd.push(id);
+                            }
+                            s_cnt += 1;
+                        }
+                        if need_m && m_cnt < cap && col_bit_is_set(m_bits, id) {
+                            if want_ma {
+                                ma.push(id);
+                            }
+                            if want_md {
+                                md.push(id);
+                            }
+                            m_cnt += 1;
+                        }
+                        (need_s && s_cnt < cap) || (need_m && m_cnt < cap)
+                    });
+                }
+                ([sa, sd], [ma, md])
+            },
+        )
+        .reduce(
+            || ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]),
+            |([mut sa1, mut sd1], [mut ma1, mut md1]), ([sa2, sd2], [ma2, md2])| {
+                sa1.extend_from_slice(&sa2);
+                sd1.extend_from_slice(&sd2);
+                ma1.extend_from_slice(&ma2);
+                md1.extend_from_slice(&md2);
+                ([sa1, sd1], [ma1, md1])
+            },
+        );
+    (
+        [
+            finish_top_k(base, sa_all, SortBy::NameAsc, cap),
+            finish_top_k(base, sd_all, SortBy::NameDesc, cap),
+        ],
+        [
+            finish_top_k(base, ma_all, SortBy::NameAsc, cap),
+            finish_top_k(base, md_all, SortBy::NameDesc, cap),
+        ],
+    )
+}
+
+fn rank_neg_relevance(
+    base: &MmapIndex,
+    dupe_bits: &[u64],
+    total_dups: u32,
+    cap: usize,
+) -> Vec<u32> {
+    let ec = base.entry_count();
+    if ec == 0 || cap == 0 || total_dups as usize >= ec {
+        return Vec::new();
+    }
+    let everything = QueryBranch::default();
+    let entries = base.entries();
+    let walk_span_into = |ranker: &mut ChunkRanker<'_>, lo: u32, hi: u32| {
+        let mut id = lo;
+        while id < hi {
+            let rec = &entries[id as usize];
+            if !col_bit_is_set(dupe_bits, id) {
+                ranker.push(id);
+            }
+            if rec.is_dir()
+                && let Some(min_sc) = ranker.min_rel_score()
+                && -(rec.depth.saturating_add(1) as i32) * 18 < min_sc
+            {
+                id = base.subtree_end_of(id).max(id + 1).min(hi);
+                continue;
+            }
+            id += 1;
+        }
+    };
+
+    let mut seed_ranker = ChunkRanker::new(base, &everything, SortBy::Relevance, cap);
+    for r in &base.roots {
+        let lo = r.entry_id;
+        let hi = lo.saturating_add(16_384).min(ec as u32);
+        let mut id = lo;
+        while id < hi {
+            let rec = &entries[id as usize];
+            if !col_bit_is_set(dupe_bits, id) {
+                seed_ranker.push(id);
+            }
+            if rec.is_dir() && rec.depth >= 3 {
+                id = base.subtree_end_of(id).max(id + 1).min(hi);
+                continue;
+            }
+            id += 1;
+        }
+    }
+    let (_, seed) = seed_ranker.finish_with_seed();
+
+    const CHUNK: u32 = 262_144;
+    let nchunks = (ec as u32).div_ceil(CHUNK);
+    let new_ranker = || {
+        let mut r = ChunkRanker::new(base, &everything, SortBy::Relevance, cap);
+        r.apply_seed(seed);
+        r
+    };
+    let cands = (0..nchunks)
+        .into_par_iter()
+        .fold(new_ranker, |mut ranker, c| {
+            let lo = c * CHUNK;
+            let hi = (lo + CHUNK).min(ec as u32);
+            walk_span_into(&mut ranker, lo, hi);
+            ranker
+        })
+        .reduce(new_ranker, |mut a, b| {
+            a.merge(b);
+            a
+        })
+        .finish()
+        .1;
+    finish_top_k(base, cands, SortBy::Relevance, cap)
+}
+
+pub(crate) fn build_all_col_dupe_tables(base: &MmapIndex) -> [ColDupeTables; 2] {
+    let cap = COL_DUPE_TOP;
+    let (s_total, s_dupe, s_pair) = build_col_bitmaps(base, SizeColumn);
+    base.release_cold_pages();
+    crate::trim_allocator();
+    let (m_total, m_dupe, m_pair) = build_col_bitmaps(base, MtimeColumn);
+    base.release_cold_pages();
+    crate::trim_allocator();
+
+    let ([s_na, s_nd], [m_na, m_nd]) =
+        build_both_name_tops(base, &s_dupe, s_total, &m_dupe, m_total, cap);
+    base.release_cold_pages();
+
+    let s_sd = rank_bits_by_col(base, &s_dupe, s_total, SortBy::SizeDesc, cap);
+    let s_sa = rank_bits_by_col(base, &s_dupe, s_total, SortBy::SizeAsc, cap);
+    let m_sd = rank_bits_by_col(base, &m_dupe, m_total, SortBy::SizeDesc, cap);
+    let m_sa = rank_bits_by_col(base, &m_dupe, m_total, SortBy::SizeAsc, cap);
+    base.release_cold_pages();
+
+    let s_md = rank_bits_by_col(base, &s_dupe, s_total, SortBy::ModifiedDesc, cap);
+    let s_ma = rank_bits_by_col(base, &s_dupe, s_total, SortBy::ModifiedAsc, cap);
+    let m_md = rank_bits_by_col(base, &m_dupe, m_total, SortBy::ModifiedDesc, cap);
+    let m_ma = rank_bits_by_col(base, &m_dupe, m_total, SortBy::ModifiedAsc, cap);
+    base.release_cold_pages();
+
+    let s_cols = [s_sd, s_sa, s_md, s_ma];
+    let m_cols = [m_sd, m_sa, m_md, m_ma];
+
+    let s_neg_rel = rank_neg_relevance(base, &s_dupe, s_total, cap);
+    let m_neg_rel = rank_neg_relevance(base, &m_dupe, m_total, cap);
+    base.release_cold_pages();
+
+    let pack_tops = |na: Vec<u32>,
+                     nd: Vec<u32>,
+                     cols: [Vec<u32>; 4],
+                     neg_rel: Vec<u32>|
+     -> [crate::name_tables::Table<u32>; COL_DUPE_TOPS] {
+        let [sd, sa, md, ma] = cols;
+        [
+            na.into(),
+            nd.into(),
+            sd.into(),
+            sa.into(),
+            md.into(),
+            ma.into(),
+            neg_rel.into(),
+        ]
+    };
+
+    [
+        ColDupeTables {
+            total: s_total,
+            dupe_bits: s_dupe.into(),
+            pair_bits: s_pair.into(),
+            tops: pack_tops(s_na, s_nd, s_cols, s_neg_rel),
+        },
+        ColDupeTables {
+            total: m_total,
+            dupe_bits: m_dupe.into(),
+            pair_bits: m_pair.into(),
+            tops: pack_tops(m_na, m_nd, m_cols, m_neg_rel),
+        },
+    ]
+}
+
+pub(super) fn build_single_col_dupe_tables(base: &MmapIndex, is_mtime: bool) -> ColDupeTables {
+    let cap = COL_DUPE_TOP;
+    let (total, dupe, pair) = if is_mtime {
+        build_col_bitmaps(base, MtimeColumn)
+    } else {
+        build_col_bitmaps(base, SizeColumn)
+    };
+    base.release_cold_pages();
+    let ([na, nd], _) = build_both_name_tops(base, &dupe, total, &[], 0, cap);
+    base.release_cold_pages();
+    let sd = rank_bits_by_col(base, &dupe, total, SortBy::SizeDesc, cap);
+    let sa = rank_bits_by_col(base, &dupe, total, SortBy::SizeAsc, cap);
+    base.release_cold_pages();
+    let md = rank_bits_by_col(base, &dupe, total, SortBy::ModifiedDesc, cap);
+    let ma = rank_bits_by_col(base, &dupe, total, SortBy::ModifiedAsc, cap);
+    base.release_cold_pages();
+    let neg_rel = rank_neg_relevance(base, &dupe, total, cap);
+    base.release_cold_pages();
+    ColDupeTables {
+        total,
+        dupe_bits: dupe.into(),
+        pair_bits: pair.into(),
+        tops: [
+            na.into(),
+            nd.into(),
+            sd.into(),
+            sa.into(),
+            md.into(),
+            ma.into(),
+            neg_rel.into(),
+        ],
+    }
 }

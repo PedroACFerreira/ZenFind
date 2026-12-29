@@ -184,6 +184,7 @@ impl ThreadAcc {
         chunk_hi: u32,
         include_hidden: bool,
         skip_ignored: bool,
+        ignored_bits: &[u64],
         top_n: usize,
     ) -> (u64, u64, u64) {
         let entries = base.entries();
@@ -218,8 +219,12 @@ impl ThreadAcc {
 
         let (mut s_files, mut s_dirs, mut s_bytes) = (0u64, 0u64, 0u64);
         let mut sz_blk_id = usize::MAX;
+        let mtime_blocks = base.mtime_blocks();
+        let mut mt_unpacked = false;
         let mut sz_buf = [0u32; crate::format::COL_BLOCK_SIZE];
         let mut mt_buf = [0u32; crate::format::COL_BLOCK_SIZE];
+        let mut del_cur = delta.cursor_for_range(id, end_id);
+        let chunk_has_del = del_cur.has_any();
         while id < end_id {
             let rec = &entries[id as usize];
             if !include_hidden && rec.is_hidden() {
@@ -228,21 +233,25 @@ impl ThreadAcc {
             }
             if rec.is_dir() {
                 // Only skip a directory subtree when the subtree was ACTUALLY deleted, never when merely touched!
-                if has_del && delta.is_subtree_deleted(id) {
+                if chunk_has_del && del_cur.is_subtree_deleted_asc(id) {
                     id = base.subtree_end_of(id).max(id + 1);
                     continue;
                 }
-                if skip_ignored && is_ignored_dir_name(base.name_bytes(id)) {
+                if skip_ignored
+                    && ignored_bits
+                        .get((rec.name_id as usize) >> 6)
+                        .is_some_and(|&w| ((w >> (rec.name_id & 63)) & 1) != 0)
+                {
                     id = base.subtree_end_of(id).max(id + 1);
                     continue;
                 }
                 // If the base dir's metadata row was superseded by a live entry, avoid double-counting the dir itself
                 // (it will be counted in the live-added fold below), while STILL descending its base children!
-                if !(has_del && delta.is_base_deleted(id)) {
+                if !(chunk_has_del && del_cur.is_deleted_asc(id)) {
                     s_dirs += 1;
                 }
             } else {
-                if has_del && delta.is_base_deleted(id) {
+                if chunk_has_del && del_cur.is_deleted_asc(id) {
                     id += 1;
                     continue;
                 }
@@ -250,7 +259,14 @@ impl ThreadAcc {
                 if blk != sz_blk_id {
                     sz_blk_id = blk;
                     base.unpack_size_block(blk, &mut sz_buf);
-                    base.unpack_mtime_block(blk, &mut mt_buf);
+                    // Few blocks hold a file newer than all those already listed.
+                    mt_unpacked = self.newest.len() < top_n
+                        || mtime_blocks
+                            .get(blk)
+                            .is_none_or(|b| b.max_val as i64 > self.min_new);
+                    if mt_unpacked {
+                        base.unpack_mtime_block(blk, &mut mt_buf);
+                    }
                 }
                 let lane = (id as usize) & (crate::format::COL_BLOCK_SIZE - 1);
                 let raw_sz = sz_buf[lane];
@@ -259,7 +275,13 @@ impl ThreadAcc {
                 } else {
                     base.size_of(id)
                 };
-                let mt = mt_buf[lane] as i64;
+                let mt = if mt_unpacked {
+                    mt_buf[lane] as i64
+                } else if sz > self.min_large || self.largest.len() < top_n {
+                    base.mtime_of(id)
+                } else {
+                    0 // Neither list takes this file.
+                };
                 s_files += 1;
                 s_bytes = s_bytes.saturating_add(sz);
                 self.record_file(id, rec.ext_id() as usize, sz, mt, top_n, cap);
@@ -273,7 +295,8 @@ impl ThreadAcc {
     }
 }
 
-fn compute_stats_with_delta(
+/// [`compute_live_dir_stats`] of a snapshot the caller took.
+pub fn compute_stats_with_delta(
     base: &MmapIndex,
     delta: &DeltaOverlay,
     root_dir: &str,
@@ -290,7 +313,7 @@ fn compute_stats_with_delta(
     let ext_slots = base.ext_names.len() + 1;
     let has_del = delta.has_deletions();
 
-    let primary_dir_id = match base.resolve_dir_id(&norm) {
+    let primary_dir_id = match base.resolve_dir_id_bytes(norm.as_bytes()) {
         Some(id) if !delta.is_subtree_deleted(id) => Some(id),
         _ => None,
     };
@@ -301,18 +324,12 @@ fn compute_stats_with_delta(
         .is_some_and(|le| le.alive && le.is_dir);
 
     // Also include separately mounted indexed roots underneath `norm` (e.g. `zf stats /` covers `/home` & drives!).
-    let sub_mounts: Vec<(String, u32)> = base
+    let mut sub_mounts: Vec<(String, u32)> = base
         .roots
         .iter()
         .filter(|r| {
-            let is_under = if norm == "/" {
-                r.path != "/"
-            } else {
-                r.path
-                    .strip_prefix(&norm)
-                    .is_some_and(|rest| rest.starts_with('/'))
-            };
-            is_under && !delta.is_subtree_deleted(r.entry_id)
+            crate::paths::str_is_strictly_under(&r.path, &norm)
+                && !delta.is_subtree_deleted(r.entry_id)
         })
         .map(|r| {
             let rel = if norm == "/" {
@@ -331,6 +348,11 @@ fn compute_stats_with_delta(
     if primary_dir_id.is_none() && !live_dir_exists && sub_mounts.is_empty() {
         return Err(format!("directory not in index: {root_dir}"));
     }
+    // Same visibility rules as live entries and `tree` (after the check above: hidden is not missing).
+    sub_mounts.retain(|(rel, _)| {
+        (include_hidden || !path_has_hidden_component(rel, None))
+            && (!skip_ignored || !path_has_ignored_component(rel, None))
+    });
 
     let root_path = if let Some(id) = primary_dir_id {
         let mut s = String::new();
@@ -391,8 +413,8 @@ fn compute_stats_with_delta(
         work_items.push((label, rid, rid + 1, rend, count_self));
     }
 
-    // Split huge subtrees into 131k-entry chunks so even a single massive drive uses ALL CPU cores!
-    const STATS_CHUNK: u32 = 131_072;
+    // Split huge subtrees into 64k-entry chunks so a 10M-entry tree splits into 64–128 tasks across all CPU cores!
+    const STATS_CHUNK: u32 = 65_536;
     let mut chunk_jobs: Vec<(usize, u32, u32, u32)> = Vec::with_capacity(work_items.len() + 32);
     for (idx, &(_, stop_id, lo, hi, count_self)) in work_items.iter().enumerate() {
         if count_self {
@@ -409,10 +431,25 @@ fn compute_stats_with_delta(
         }
     }
 
-    // Parallel fold/reduce: at most O(threads) `ThreadAcc` (~1.6 MiB total even for 50k subfolders!).
+    let ignored_bits: Vec<u64> = if skip_ignored && !chunk_jobs.is_empty() {
+        let mut bits = vec![0u64; (base.unique_name_count() as usize).div_ceil(64)];
+        for &nid in base.ignored_dir_name_ids() {
+            if let Some(slot) = bits.get_mut((nid as usize) >> 6) {
+                *slot |= 1u64 << (nid & 63);
+            }
+        }
+        bits
+    } else {
+        Vec::new()
+    };
+
+    // Parallel fold/reduce: 64–128 tasks across all cores while capping `ThreadAcc` count on 50k-subfolder trees.
     let mut acc = if span_total >= 65_536 && chunk_jobs.len() >= 2 {
+        let target_tasks = (rayon::current_num_threads().max(1) * 8).clamp(64, 128);
+        let min_batch = (chunk_jobs.len() / target_tasks).max(1);
         let folded = chunk_jobs
             .into_par_iter()
+            .with_min_len(min_batch)
             .fold(
                 || ThreadAcc::new(ext_slots, top_n),
                 |mut acc, (idx, stop_id, lo, hi)| {
@@ -424,6 +461,7 @@ fn compute_stats_with_delta(
                         hi,
                         include_hidden,
                         skip_ignored,
+                        &ignored_bits,
                         top_n,
                     );
                     acc.subdirs.push((idx as u32, sb, sf, sd));
@@ -445,6 +483,7 @@ fn compute_stats_with_delta(
                 hi,
                 include_hidden,
                 skip_ignored,
+                &ignored_bits,
                 top_n,
             );
             top_acc.subdirs.push((idx as u32, sb, sf, sd));
@@ -468,30 +507,34 @@ fn compute_stats_with_delta(
     }
 
     let mut live_ext_extra: FxHashMap<String, (u64, u64)> = FxHashMap::default();
-    let mut largest_files: Vec<FileStat> = Vec::with_capacity(top_n + 4);
-    let mut newest_files: Vec<FileStat> = Vec::with_capacity(top_n + 4);
-
     let mut path_buf = String::with_capacity(256);
+    let mut to_file_stats = |mut items: Vec<(u64, u32, i64, bool)>| -> Vec<FileStat> {
+        items.truncate(top_n);
+        let mut out = Vec::with_capacity(top_n + 4);
+        for (sz, fid, mt, _) in items {
+            base.reconstruct_path(fid, &mut path_buf);
+            out.push(FileStat {
+                path: path_buf.clone(),
+                size: sz,
+                mtime_sec: mt,
+            });
+        }
+        out
+    };
     acc.largest.sort_unstable_by_key(|a| Reverse(a.0));
-    acc.largest.truncate(top_n);
-    for (sz, fid, mt) in acc.largest {
-        base.reconstruct_path(fid, &mut path_buf);
-        largest_files.push(FileStat {
-            path: path_buf.clone(),
-            size: sz,
-            mtime_sec: mt,
-        });
-    }
+    let mut largest_files = to_file_stats(
+        acc.largest
+            .into_iter()
+            .map(|(sz, fid, mt)| (sz, fid, mt, false))
+            .collect(),
+    );
     acc.newest.sort_unstable_by_key(|a| Reverse(a.0));
-    acc.newest.truncate(top_n);
-    for (mt, fid, sz) in acc.newest {
-        base.reconstruct_path(fid, &mut path_buf);
-        newest_files.push(FileStat {
-            path: path_buf.clone(),
-            size: sz,
-            mtime_sec: mt,
-        });
-    }
+    let mut newest_files = to_file_stats(
+        acc.newest
+            .into_iter()
+            .map(|(mt, fid, sz)| (sz, fid, mt, false))
+            .collect(),
+    );
 
     // Fold live-added entries into totals, extensions, top files, AND top_subdirs via O(log L + K) BTreeMap range!
     let mut live_iter = delta.live_in_subtree(&root_path).peekable();
@@ -501,6 +544,12 @@ fn compute_stats_with_delta(
         } else {
             root_path.trim_end_matches('/')
         };
+        let mut multi_seg_keys: Vec<String> = subdir_map
+            .keys()
+            .filter(|k| k.contains('/'))
+            .cloned()
+            .collect();
+        multi_seg_keys.sort_unstable_by_key(|k| Reverse(k.len()));
         let (mut min_large, mut min_new) = (0u64, 0i64);
         for lidx in live_iter {
             let le = &delta.added[lidx as usize];
@@ -527,25 +576,37 @@ fn compute_stats_with_delta(
                     continue;
                 }
             }
-            let top_seg = rel
-                .split('/')
-                .next()
-                .filter(|_| rel.contains('/') || le.is_dir);
+            let mnt_match: Option<&str> = multi_seg_keys
+                .iter()
+                .find(|k| {
+                    rel.strip_prefix(k.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                })
+                .map(String::as_str);
+            let top_seg: Option<&str> = mnt_match.or_else(|| {
+                rel.split('/')
+                    .next()
+                    .filter(|_| rel.contains('/') || le.is_dir)
+            });
+            let mut add_sub = |seg: &str, db: u64, df: u64, dd: u64| {
+                if let Some(e) = subdir_map.get_mut(seg) {
+                    e.0 = e.0.saturating_add(db);
+                    e.1 += df;
+                    e.2 += dd;
+                } else {
+                    subdir_map.insert(seg.to_string(), (db, df, dd));
+                }
+            };
             if le.is_dir {
                 acc.dirs += 1;
                 if let Some(seg) = top_seg {
-                    let e = subdir_map.entry(seg.to_string()).or_insert((0, 0, 0));
-                    if rel.contains('/') {
-                        e.2 += 1;
-                    }
+                    add_sub(seg, 0, 0, u64::from(rel != seg));
                 }
             } else {
                 acc.files += 1;
                 acc.bytes = acc.bytes.saturating_add(le.size);
                 if let Some(seg) = top_seg {
-                    let e = subdir_map.entry(seg.to_string()).or_insert((0, 0, 0));
-                    e.0 = e.0.saturating_add(le.size);
-                    e.1 += 1;
+                    add_sub(seg, le.size, 1, 0);
                 }
                 let ext = le.ext_lower();
                 let ext_ref: &str = if ext.is_empty() { "(no ext)" } else { &ext };
@@ -558,58 +619,39 @@ fn compute_stats_with_delta(
                 // Check top-K thresholds BEFORE allocating `String`!
                 let qualifies_large = largest_files.len() < top_n || le.size > min_large;
                 let qualifies_new = newest_files.len() < top_n || le.mtime_sec > min_new;
-                if qualifies_large && qualifies_new {
-                    let fs_item = FileStat {
+                if qualifies_large || qualifies_new {
+                    let mut item = Some(FileStat {
                         path: le.full_path.to_string(),
                         size: le.size,
                         mtime_sec: le.mtime_sec,
-                    };
-                    push_top_k(
-                        &mut largest_files,
-                        &mut min_large,
-                        fs_item.clone(),
-                        |x| x.size,
-                        top_n,
-                        top_cap,
-                        0,
-                    );
-                    push_top_k(
-                        &mut newest_files,
-                        &mut min_new,
-                        fs_item,
-                        |x| x.mtime_sec,
-                        top_n,
-                        top_cap,
-                        0,
-                    );
-                } else if qualifies_large {
-                    push_top_k(
-                        &mut largest_files,
-                        &mut min_large,
-                        FileStat {
-                            path: le.full_path.to_string(),
-                            size: le.size,
-                            mtime_sec: le.mtime_sec,
-                        },
-                        |x| x.size,
-                        top_n,
-                        top_cap,
-                        0,
-                    );
-                } else if qualifies_new {
-                    push_top_k(
-                        &mut newest_files,
-                        &mut min_new,
-                        FileStat {
-                            path: le.full_path.to_string(),
-                            size: le.size,
-                            mtime_sec: le.mtime_sec,
-                        },
-                        |x| x.mtime_sec,
-                        top_n,
-                        top_cap,
-                        0,
-                    );
+                    });
+                    if qualifies_large {
+                        let fs_item = if qualifies_new {
+                            item.clone().unwrap()
+                        } else {
+                            item.take().unwrap()
+                        };
+                        push_top_k(
+                            &mut largest_files,
+                            &mut min_large,
+                            fs_item,
+                            |x| x.size,
+                            top_n,
+                            top_cap,
+                            0,
+                        );
+                    }
+                    if qualifies_new {
+                        push_top_k(
+                            &mut newest_files,
+                            &mut min_new,
+                            item.unwrap(),
+                            |x| x.mtime_sec,
+                            top_n,
+                            top_cap,
+                            0,
+                        );
+                    }
                 }
             }
         }

@@ -21,7 +21,8 @@ CacheDirectoryMode=0700
 PrivateTmp=true
 PrivateNetwork=true
 RestrictAddressFamilies=AF_UNIX
-ProtectControlGroups=true
+# zenfindd returns page cache after an index build by writing `memory.reclaim` in its own cgroup.
+ProtectControlGroups=false
 ProtectKernelModules=true
 ProtectKernelTunables=true
 ProtectClock=true

@@ -2,23 +2,17 @@
 
 use std::env;
 use std::ffi::OsString;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::common::{
-    escape_query_quotes, is_trivial_pattern, normalize_changed_before, normalize_changed_within,
-    normalize_size_spec, resolve_abs_from, write_line_safe, write_raw_paths, write_rich_hits,
+    check_existing_dir, depth_term, dir_slash_prefix, exact_depth_term, is_trivial_pattern,
+    next_str, normalize_changed_before, normalize_changed_within, normalize_fd_size_spec,
+    note_capped, one_of, os_args_to_str, quoted, resolve_abs_from, resolve_guarded_limit,
+    take_short_str, warn_if_unindexed, write_line_safe, write_raw_paths, write_rich_hits,
 };
-use zenfind_core::format_count;
-use zenfind_core::index::MmapIndex;
-use zenfind_core::paths::{
-    bytes_is_under_root, is_umbrella_canon_root, preferred_index_path, preferred_socket_path,
-    slash_depth,
-};
-use zenfind_core::protocol::{
-    Request, Response, query_daemon_or_local, query_raw_paths_or_local, send_request,
-};
-use zenfind_core::query::{QueryModes, SortBy};
+use zenfind_core::paths::{is_umbrella_canon_root, slash_depth};
+use zenfind_core::protocol::{query_raw_hits_or_local, query_raw_paths_or_local};
+use zenfind_core::query::{QueryModes, SortBy, expand_brace_globs, has_brace_alternation};
 use zenfind_core::search::SearchOptions;
 use zenfind_core::telemetry::record_event;
 
@@ -45,12 +39,36 @@ pub enum FdPatKind {
     Fixed,
 }
 
+/// The query terms for the file types in `mask`.
+pub fn type_terms(mask: u8) -> Vec<&'static str> {
+    [
+        (TYPE_FILE, "regular:"),
+        (TYPE_DIR, "folder:"),
+        (TYPE_SYMLINK, "symlink:"),
+    ]
+    .into_iter()
+    .filter_map(|(bit, term)| (mask & bit != 0).then_some(term))
+    .collect()
+}
+
+/// `$pfx` plus the first name of the alternative `$flag` is in, or plus `other`.
+macro_rules! flag_reason {
+    ($pfx:literal, $flag:expr, $($name:literal $(| $alias:literal)*),+ $(,)?) => {
+        match $flag {
+            $($name $(| $alias)* => concat!($pfx, $name),)+
+            _ => concat!($pfx, "other"),
+        }
+    };
+}
+pub(crate) use flag_reason;
+
 /// Command line of `zfd` or `fd`, before either decides what it means for the search.
 #[derive(Default)]
 pub struct FdFlags {
     pub pat_kind: FdPatKind,
     pub case_sensitive: Option<bool>,
     pub full_path: bool,
+    pub strip_cwd_prefix: bool,
     pub include_hidden: bool,
     pub skip_ignored: bool,
     pub absolute_path: bool,
@@ -66,7 +84,7 @@ pub struct FdFlags {
     pub max_results: Option<usize>,
     pub max_depth: Option<usize>,
     pub min_depth: Option<usize>,
-    pub size_spec: Option<String>,
+    pub size_specs: Vec<String>,
     pub changed_within: Option<String>,
     pub changed_before: Option<String>,
     pub base_dir: Option<String>,
@@ -97,38 +115,79 @@ fn parse_type_token(val: &str, mode: FdMode, mask: &mut u8) -> Result<(), &'stat
     Ok(())
 }
 
-fn take_short_val<'a>(
-    cur: &'a str,
-    byte_idx: usize,
-    args: &'a [&'a str],
-    i: &mut usize,
-) -> Result<&'a str, &'static str> {
-    let tail = &cur[byte_idx + 1..];
-    if !tail.is_empty() {
-        Ok(if let Some(stripped) = tail.strip_prefix('=') {
-            stripped
-        } else {
-            tail
-        })
-    } else {
-        *i += 1;
-        args.get(*i).copied().ok_or("missing_opt_val")
-    }
-}
-
 /// `fd` rejects an unknown value even when a later flag overrides it.
 fn strict_color(val: &str, mode: FdMode) -> Result<&str, &'static str> {
-    let known = matches!(val, "auto" | "always" | "never");
-    (known || mode == FdMode::StandaloneZfd)
+    (matches!(val, "auto" | "always" | "never") || mode == FdMode::StandaloneZfd)
         .then_some(val)
         .ok_or("bad_color")
 }
 
+/// `1M` reads as a month but would be lowercased to one minute; `fd` rejects it too. `zf` keeps its
+/// case-insensitive units.
+fn reject_upper_m_unit(spec: &str) -> Result<&str, &'static str> {
+    let b = spec.as_bytes();
+    let ambiguous = (1..b.len()).any(|i| {
+        b[i] == b'M'
+            && b[..i]
+                .trim_ascii_end()
+                .last()
+                .is_some_and(u8::is_ascii_digit)
+            && !b.get(i + 1).is_some_and(u8::is_ascii_alphabetic)
+    });
+    if ambiguous {
+        Err("time unit `M` is ambiguous: use `min` or `month`")
+    } else {
+        Ok(spec)
+    }
+}
+
+/// True when `reason` came from `-x`, `-X`, `--exec`, or `--exec-batch`.
+pub fn is_fd_exec_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "exec_flag"
+            | "unsupported_short:-x"
+            | "unsupported_short:-X"
+            | "unsupported_long:--exec"
+            | "unsupported_long:--exec-batch"
+    )
+}
+
+fn unsupported_fd_short_reason(ch: u8) -> &'static str {
+    match ch {
+        b'x' => "unsupported_short:-x",
+        b'X' => "unsupported_short:-X",
+        b'l' => "unsupported_short:-l",
+        b'L' => "unsupported_short:-L",
+        b'S' => "unsupported_short:-S",
+        b'o' => "unsupported_short:-o",
+        b'C' => "unsupported_short:-C",
+        b'n' => "unsupported_short:-n",
+        _ => "unsupported_short:other",
+    }
+}
+
+#[rustfmt::skip]
+fn unsupported_fd_long_reason(flag: &str) -> &'static str {
+    flag_reason!(
+        "unsupported_long:", flag,
+        "--exec", "--exec-batch", "--batch-size", "--exact", "--and", "--relative-path",
+        "--list-details", "--prune", "--size", "--owner", "--format", "--ignore-file", "--hyperlink",
+        "--ignore-contain", "--show-errors", "--path-separator", "--strip-cwd-prefix",
+        "--gen-completions",
+        "--no-ignore-vcs" | "--ignore-vcs",
+        "--no-require-git" | "--require-git",
+        "--no-ignore-parent" | "--ignore-parent",
+        "--no-hidden" | "--ignore",
+        "--follow" | "--no-follow",
+        "--changed-within" | "--change-newer-than" | "--newer" | "--changed-after",
+        "--changed-before" | "--change-older-than" | "--older",
+        "--one-file-system" | "--mount" | "--xdev",
+    )
+}
+
 pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'static str> {
-    let args: Vec<&str> = raw_args
-        .iter()
-        .map(|os| os.to_str().ok_or("non_utf8"))
-        .collect::<Result<_, _>>()?;
+    let args = os_args_to_str(raw_args)?;
     let standalone = mode == FdMode::StandaloneZfd;
     let mut f = FdFlags {
         pat_kind: if standalone {
@@ -136,17 +195,21 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
         } else {
             FdPatKind::Regex
         },
-        case_sensitive: None,
         skip_ignored: true,
         color: "auto".into(),
         ..Default::default()
     };
-    let (mut globbed, mut fixed) = (false, false);
-    let (mut exact_depth, mut ranged) = (false, false);
+    let (mut globbed, mut fixed, mut exact_depth, mut ranged) = (false, false, false, false);
     let parse_depth = |v: &str| v.parse::<usize>().map_err(|_| "bad_depth");
+    let parse_lim = |v: &str| v.parse::<usize>().map_err(|_| "bad_limit");
+    let push_ext = |exts: &mut Vec<String>, v: &str| {
+        let e = v.trim_start_matches('.').to_ascii_lowercase();
+        if !e.is_empty() || !standalone {
+            exts.push(e);
+        }
+    };
 
-    let mut i = 0usize;
-    let mut pos_only = false;
+    let (mut i, mut pos_only) = (0usize, false);
     while i < args.len() {
         let a = args[i];
         if !pos_only && a == "--" {
@@ -155,104 +218,75 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
             continue;
         }
         if !pos_only && a.starts_with("--") {
-            let (flag, eq_val) = match a.split_once('=') {
-                Some((fl, v)) => (fl, Some(v)),
-                None => (a, None),
-            };
-            if eq_val.is_none() {
-                let mut matched = true;
-                match flag {
-                    "--help" => return Err("help"),
-                    "--version" => return Err("version"),
-                    "--exec" | "--exec-batch" => return Err("exec_flag"),
-                    "--hidden" => f.include_hidden = true,
-                    "--no-ignore" => f.skip_ignored = false,
-                    "--no-ignore-vcs" | "--no-ignore-parent" if standalone => {
-                        f.skip_ignored = false
-                    }
-                    "--unrestricted" => (f.include_hidden, f.skip_ignored) = (true, false),
-                    "--case-sensitive" => f.case_sensitive = Some(true),
-                    "--ignore-case" => f.case_sensitive = Some(false),
-                    "--glob" => (f.pat_kind, globbed) = (FdPatKind::Glob, true),
-                    "--fixed-strings" | "--literal" => {
-                        (f.pat_kind, fixed) = (FdPatKind::Fixed, true)
-                    }
-                    "--regex" if standalone => f.pat_kind = FdPatKind::Regex,
-                    "--absolute-path" => f.absolute_path = true,
-                    "--full-path" if standalone => f.full_path = true,
-                    "--print0" => f.print0 = true,
-                    "--quiet" | "--has-results" => f.quiet = true,
-                    "--list-details" if standalone => f.list_details = true,
-                    "--count" if standalone => f.count_only = true,
-                    "--json" if standalone => f.json = true,
-                    "--jsonl" if standalone => f.jsonl = true,
-                    "--allow-root" if standalone => f.allow_root = true,
-                    "--strip-cwd-prefix" | "--show-errors" if standalone => {}
-                    _ => matched = false,
+            let (flag, eq_val) = a.split_once('=').map_or((a, None), |(fl, v)| (fl, Some(v)));
+            match (flag, eq_val) {
+                ("--help", None) => return Err("help"),
+                ("--version", None) => return Err("version"),
+                ("--exec" | "--exec-batch", _) => return Err(unsupported_fd_long_reason(flag)),
+                ("--hidden", None) => f.include_hidden = true,
+                ("--no-ignore", None) => f.skip_ignored = false,
+                ("--no-ignore-vcs", None) if standalone => f.skip_ignored = false,
+                ("--unrestricted", None) => (f.include_hidden, f.skip_ignored) = (true, false),
+                ("--case-sensitive", None) => f.case_sensitive = Some(true),
+                ("--ignore-case", None) => f.case_sensitive = Some(false),
+                ("--glob", None) => (f.pat_kind, globbed) = (FdPatKind::Glob, true),
+                ("--fixed-strings" | "--literal", None) => {
+                    (f.pat_kind, fixed) = (FdPatKind::Fixed, true);
                 }
-                if matched {
-                    i += 1;
-                    continue;
-                }
-            }
-            let known_val = matches!(
-                flag,
-                "--color"
-                    | "--max-depth"
-                    | "--min-depth"
-                    | "--exact-depth"
-                    | "--max-results"
-                    | "--extension"
-                    | "--type"
-                    | "--exclude"
-                    | "--search-path"
-            ) || (standalone
-                && matches!(
-                    flag,
-                    "--limit"
-                        | "--base-directory"
-                        | "--size"
-                        | "--changed-within"
-                        | "--changed-before"
-                        | "--gen-completions"
-                        | "--completions"
-                ));
-            if !known_val {
-                return Err("unsupported_long");
-            }
-            let val = match eq_val {
-                Some(v) => v,
-                None => {
-                    i += 1;
-                    args.get(i).copied().ok_or("missing_opt_val")?
-                }
-            };
-            match flag {
-                "--color" => f.color = strict_color(val, mode)?.to_string(),
-                "--max-depth" => (f.max_depth, ranged) = (Some(parse_depth(val)?), true),
-                "--min-depth" => (f.min_depth, ranged) = (Some(parse_depth(val)?), true),
-                "--exact-depth" => {
-                    let d = parse_depth(val)?;
-                    (f.max_depth, f.min_depth, exact_depth) = (Some(d), Some(d), true);
-                }
-                "--max-results" | "--limit" => {
-                    f.max_results = Some(val.parse().map_err(|_| "bad_limit")?)
-                }
-                "--extension" => {
-                    let e = val.trim_start_matches('.').to_ascii_lowercase();
-                    if !e.is_empty() || !standalone {
-                        f.exts.push(e);
+                // Undoes an earlier `--glob`, but not `--fixed-strings`.
+                ("--regex", None) if !fixed => (f.pat_kind, globbed) = (FdPatKind::Regex, false),
+                ("--regex", None) => (f.pat_kind, globbed) = (FdPatKind::Fixed, false),
+                ("--absolute-path", None) => f.absolute_path = true,
+                ("--full-path", None) => f.full_path = true,
+                ("--print0", None) => f.print0 = true,
+                ("--quiet" | "--has-results", None) => f.quiet = true,
+                ("--list-details", None) if standalone => f.list_details = true,
+                ("--count", None) if standalone => f.count_only = true,
+                ("--json", None) if standalone => f.json = true,
+                ("--jsonl", None) if standalone => f.jsonl = true,
+                ("--allow-root", None) if standalone => f.allow_root = true,
+                ("--strip-cwd-prefix", None | Some("always")) => f.strip_cwd_prefix = true,
+                ("--show-errors", None) if standalone => {}
+                _ => {
+                    let mut val =
+                        || eq_val.map_or_else(|| next_str(&args, &mut i, "missing_opt_val"), Ok);
+                    match flag {
+                        "--color" => f.color = strict_color(val()?, mode)?.into(),
+                        "--max-depth" => (f.max_depth, ranged) = (Some(parse_depth(val()?)?), true),
+                        "--min-depth" => (f.min_depth, ranged) = (Some(parse_depth(val()?)?), true),
+                        "--exact-depth" => {
+                            let d = parse_depth(val()?)?;
+                            (f.max_depth, f.min_depth, exact_depth) = (Some(d), Some(d), true);
+                        }
+                        "--max-results" => f.max_results = Some(parse_lim(val()?)?),
+                        "--limit" if standalone => f.max_results = Some(parse_lim(val()?)?),
+                        "--threads" => {
+                            val()?
+                                .parse::<std::num::NonZeroUsize>()
+                                .map_err(|_| "bad_threads")?;
+                        }
+                        "--extension" => push_ext(&mut f.exts, val()?),
+                        "--type" => parse_type_token(val()?, mode, &mut f.type_mask)?,
+                        "--exclude" => f.excludes.push(val()?.into()),
+                        "--search-path" => f.search_paths.push(val()?.into()),
+                        "--size" if standalone => {
+                            f.size_specs.push(normalize_fd_size_spec(val()?));
+                        }
+                        "--changed-within" if standalone => {
+                            f.changed_within =
+                                Some(normalize_changed_within(reject_upper_m_unit(val()?)?));
+                        }
+                        "--changed-before" if standalone => {
+                            f.changed_before =
+                                Some(normalize_changed_before(reject_upper_m_unit(val()?)?));
+                        }
+                        "--base-directory" => f.base_dir = Some(val()?.into()),
+                        "--gen-completions" | "--completions" if standalone => {
+                            f.gen_completions = Some(val()?.into());
+                        }
+                        _ => return Err(unsupported_fd_long_reason(flag)),
                     }
                 }
-                "--type" => parse_type_token(val, mode, &mut f.type_mask)?,
-                "--exclude" => f.excludes.push(val.to_string()),
-                "--size" => f.size_spec = Some(normalize_size_spec(val)),
-                "--changed-within" => f.changed_within = Some(normalize_changed_within(val)),
-                "--changed-before" => f.changed_before = Some(normalize_changed_before(val)),
-                "--search-path" => f.search_paths.push(val.to_string()),
-                "--base-directory" => f.base_dir = Some(val.to_string()),
-                "--gen-completions" | "--completions" => f.gen_completions = Some(val.to_string()),
-                _ => unreachable!(),
             }
             i += 1;
             continue;
@@ -264,7 +298,7 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                 match bytes[j] {
                     b'h' => return Err("help"),
                     b'V' => return Err("version"),
-                    b'x' | b'X' => return Err("exec_flag"),
+                    b'x' | b'X' => return Err(unsupported_fd_short_reason(bytes[j])),
                     b'H' => f.include_hidden = true,
                     b'I' => f.skip_ignored = false,
                     b'u' => (f.include_hidden, f.skip_ignored) = (true, false),
@@ -273,66 +307,40 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                     b'g' => (f.pat_kind, globbed) = (FdPatKind::Glob, true),
                     b'F' => (f.pat_kind, fixed) = (FdPatKind::Fixed, true),
                     b'a' => f.absolute_path = true,
-                    b'p' if standalone => f.full_path = true,
+                    b'p' => f.full_path = true,
                     b'0' => f.print0 = true,
                     b'q' => f.quiet = true,
                     b'1' => f.max_results = Some(1),
                     b'l' if standalone => f.list_details = true,
                     b'c' if standalone => f.count_only = true,
-                    b'c' => {
-                        f.color = strict_color(take_short_val(a, j, &args, &mut i)?, mode)?.into();
-                        break;
-                    }
-                    b'd' => {
-                        (f.max_depth, ranged) = (
-                            Some(parse_depth(take_short_val(a, j, &args, &mut i)?)?),
-                            true,
-                        );
-                        break;
-                    }
-                    b'n' if standalone => {
-                        f.max_results = Some(
-                            take_short_val(a, j, &args, &mut i)?
-                                .parse()
-                                .map_err(|_| "bad_limit")?,
-                        );
-                        break;
-                    }
-                    b'e' => {
-                        let v = take_short_val(a, j, &args, &mut i)?
-                            .trim_start_matches('.')
-                            .to_ascii_lowercase();
-                        if !v.is_empty() || !standalone {
-                            f.exts.push(v);
+                    b'c' | b'd' | b'e' | b't' | b'E' | b'j' | b'n' | b'S'
+                        if standalone || !matches!(bytes[j], b'n' | b'S') =>
+                    {
+                        let v = take_short_str(a, j, &args, &mut i, true, "missing_opt_val")?;
+                        match bytes[j] {
+                            b'c' => f.color = strict_color(v, mode)?.into(),
+                            b'd' => (f.max_depth, ranged) = (Some(parse_depth(v)?), true),
+                            b'e' => push_ext(&mut f.exts, v),
+                            b't' => parse_type_token(v, mode, &mut f.type_mask)?,
+                            b'E' => f.excludes.push(v.into()),
+                            b'j' => {
+                                v.parse::<std::num::NonZeroUsize>()
+                                    .map_err(|_| "bad_threads")?;
+                            }
+                            b'n' => f.max_results = Some(parse_lim(v)?),
+                            b'S' => f.size_specs.push(normalize_fd_size_spec(v)),
+                            _ => unreachable!(),
                         }
                         break;
                     }
-                    b't' => {
-                        parse_type_token(
-                            take_short_val(a, j, &args, &mut i)?,
-                            mode,
-                            &mut f.type_mask,
-                        )?;
-                        break;
-                    }
-                    b'E' => {
-                        f.excludes
-                            .push(take_short_val(a, j, &args, &mut i)?.to_string());
-                        break;
-                    }
-                    b'S' if standalone => {
-                        f.size_spec =
-                            Some(normalize_size_spec(take_short_val(a, j, &args, &mut i)?));
-                        break;
-                    }
-                    _ => return Err("unsupported_short"),
+                    _ => return Err(unsupported_fd_short_reason(bytes[j])),
                 }
                 j += 1;
             }
             i += 1;
             continue;
         }
-        f.positionals.push(a.to_string());
+        f.positionals.push(a.into());
         i += 1;
     }
 
@@ -348,41 +356,34 @@ pub fn plan_zfd(raw_args: &[OsString]) -> Result<FdPlan, &'static str> {
     let raw_cwd = env::current_dir().map_err(|_| "no_cwd")?;
     let cwd = match &flags.base_dir {
         Some(bd) => resolve_abs_from(&raw_cwd, bd),
-        None => fs::canonicalize(&raw_cwd).unwrap_or_else(|_| raw_cwd.clone()),
+        None => zenfind_core::paths::canonicalize(&raw_cwd).unwrap_or_else(|_| raw_cwd.clone()),
     };
 
     let dot_is_text = matches!(flags.pat_kind, FdPatKind::Fixed | FdPatKind::Glob);
     let try_explicit_dir = |p: &str| -> Option<PathBuf> {
-        if !dot_is_text && (p == "." || p == ".." || p.starts_with('/') || p.starts_with("./")) {
-            let resolved = resolve_abs_from(&cwd, p);
-            resolved.is_dir().then_some(resolved)
-        } else {
-            None
-        }
+        (!dot_is_text && (p == "." || p == ".." || p.starts_with('/') || p.starts_with("./")))
+            .then(|| resolve_abs_from(&cwd, p))
+            .filter(|r| r.is_dir())
     };
     let resolve_all =
         |v: &[String]| -> Vec<PathBuf> { v.iter().map(|s| resolve_abs_from(&cwd, s)).collect() };
 
     let args = &flags.positionals;
     let mut explicit_dirs = !flags.search_paths.is_empty();
-    let (pattern, mut dirs): (Option<String>, Vec<PathBuf>) = if !flags.search_paths.is_empty() {
-        let pat = args.first().filter(|p| dot_is_text || *p != ".");
-        (pat.cloned(), resolve_all(&flags.search_paths))
+    let (pattern, mut dirs) = if !flags.search_paths.is_empty() {
+        let pat = args.first().filter(|p| dot_is_text || *p != ".").cloned();
+        (pat, resolve_all(&flags.search_paths))
     } else {
         match args.as_slice() {
             [] => (None, vec![cwd.clone()]),
-            [one] => match try_explicit_dir(one) {
-                Some(dir) => {
-                    explicit_dirs = true;
-                    (None, vec![dir])
-                }
-                None if !dot_is_text && (one.starts_with('/') || one.starts_with("./")) => {
-                    // Explicit path-shaped positional that does not exist
-                    explicit_dirs = true;
-                    (None, vec![resolve_abs_from(&cwd, one)])
-                }
-                None => (Some(one.clone()), vec![cwd.clone()]),
-            },
+            [one]
+                if try_explicit_dir(one).is_some()
+                    || (!dot_is_text && (one.starts_with('/') || one.starts_with("./"))) =>
+            {
+                explicit_dirs = true;
+                (None, vec![resolve_abs_from(&cwd, one)])
+            }
+            [one] => (Some(one.clone()), vec![cwd.clone()]),
             [dot, rest @ ..] if dot == "." && !dot_is_text => {
                 explicit_dirs = true;
                 (None, resolve_all(rest))
@@ -406,7 +407,7 @@ pub fn plan_zfd(raw_args: &[OsString]) -> Result<FdPlan, &'static str> {
         .any(|s| s.starts_with('/'));
     let strip_prefix =
         (!flags.absolute_path && !any_cli_abs && dirs.iter().all(|d| d.starts_with(&cwd)))
-            .then(|| format!("{}/", cwd.to_string_lossy().trim_end_matches('/')));
+            .then(|| dir_slash_prefix(&cwd));
     Ok(FdPlan {
         flags,
         pattern,
@@ -416,9 +417,8 @@ pub fn plan_zfd(raw_args: &[OsString]) -> Result<FdPlan, &'static str> {
     })
 }
 
-fn is_auto_regex(pat: &str) -> bool {
-    pat.bytes()
-        .any(|b| matches!(b, b'^' | b'$' | b'[' | b'(' | b'\\' | b'|' | b'+'))
+fn has_regex_meta(pat: &str) -> bool {
+    pat.bytes().any(|b| b".^$*+?()[]{}\\|".contains(&b))
 }
 
 fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
@@ -426,170 +426,213 @@ fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
     let mut terms: Vec<String> = Vec::with_capacity(10);
     let dir_str = search_dir.to_string_lossy();
     if dir_str != "/" {
-        terms.push(format!("in:\"{}\"", escape_query_quotes(&dir_str)));
+        terms.push(quoted("in", &dir_str));
     }
+    let root_px = regex::escape(dir_str.trim_end_matches('/'));
     if let Some(ref pat) = plan.pattern {
-        let esc = escape_query_quotes(pat);
-        if flags.full_path {
-            match flags.pat_kind {
-                FdPatKind::Fixed | FdPatKind::Glob => terms.push(format!("path:\"{esc}\"")),
-                FdPatKind::Auto if !is_auto_regex(pat) => terms.push(format!("path:\"{esc}\"")),
-                // `QueryModes.match_path` makes this look at whole paths.
-                FdPatKind::Regex | FdPatKind::Auto => terms.push(format!("regex:\"{esc}\"")),
+        let eff_kind = match flags.pat_kind {
+            FdPatKind::Auto if !has_regex_meta(pat) => FdPatKind::Fixed,
+            FdPatKind::Auto
+                if regex::bytes::Regex::new(pat).is_err()
+                    && (pat.contains(['*', '?']) || has_brace_alternation(pat)) =>
+            {
+                FdPatKind::Glob
             }
+            FdPatKind::Auto => FdPatKind::Regex,
+            other => other,
+        };
+        let pfx = match (flags.full_path, eff_kind) {
+            (true, FdPatKind::Fixed) if !pat.contains(['*', '?']) => "path",
+            (_, FdPatKind::Fixed) => "lit",
+            (_, FdPatKind::Regex) => "regex",
+            (_, FdPatKind::Glob) => "glob",
+            (_, FdPatKind::Auto) => unreachable!(),
+        };
+        let alts = match eff_kind {
+            FdPatKind::Glob => expand_brace_globs(pat, 64),
+            _ => Vec::new(),
+        };
+        terms.push(if flags.full_path && eff_kind == FdPatKind::Glob {
+            let full_path_term = |raw_a: &String| {
+                let a = raw_a.strip_prefix("./").unwrap_or(raw_a);
+                let full_re = if a == "**" {
+                    format!("^{root_px}/.*$")
+                } else if let Some(rest) = a.strip_prefix("**/") {
+                    format!("^{root_px}/(?:.+/)?{}$", fd_glob_to_regex(rest))
+                } else if a.starts_with('/') {
+                    format!("^{}$", fd_glob_to_regex(a))
+                } else if a.starts_with('*') {
+                    format!("^(?:{root_px}/)?{}$", fd_glob_to_regex(a))
+                } else {
+                    format!("^{root_px}/{}$", fd_glob_to_regex(a))
+                };
+                quoted("pathregex", &full_re)
+            };
+            one_of(&alts.iter().map(full_path_term).collect::<Vec<_>>())
+        } else if alts.len() > 1 {
+            one_of(&alts.iter().map(|a| quoted("glob", a)).collect::<Vec<_>>())
         } else {
-            match flags.pat_kind {
-                FdPatKind::Fixed => terms.push(format!("lit:\"{esc}\"")),
-                FdPatKind::Glob => terms.push(format!("glob:\"{esc}\"")),
-                FdPatKind::Regex => terms.push(format!("regex:\"{esc}\"")),
-                FdPatKind::Auto => {
-                    if is_auto_regex(pat) {
-                        terms.push(format!("regex:\"{esc}\""));
-                    } else if pat.contains('*') || pat.contains('?') {
-                        terms.push(format!("glob:\"{esc}\""));
-                    } else {
-                        terms.push(format!("lit:\"{esc}\""));
-                    }
-                }
-            }
-        }
+            quoted(pfx, pat)
+        });
     }
     if !flags.exts.is_empty() {
-        terms.push(format!(
-            "ext:\"{}\"",
-            escape_query_quotes(&flags.exts.join(";"))
-        ));
+        terms.push(quoted("ext", &flags.exts.join(";")));
     }
-    let mut type_alts: Vec<&'static str> = Vec::with_capacity(4);
-    if (flags.type_mask & TYPE_FILE) != 0 {
-        type_alts.push("regular:");
-    }
-    if (flags.type_mask & TYPE_DIR) != 0 {
-        type_alts.push("folder:");
-    }
-    if (flags.type_mask & TYPE_SYMLINK) != 0 {
-        type_alts.push("symlink:");
-    }
-    if type_alts.len() == 1 {
-        terms.push(type_alts[0].into());
-    } else if type_alts.len() > 1 {
-        terms.push(format!("<{}>", type_alts.join(" | ")));
+    let types = type_terms(flags.type_mask);
+    if !types.is_empty() {
+        terms.push(one_of(&types));
+    } else if !flags.size_specs.is_empty() {
+        terms.push("regular:".into());
     }
     // In `fd`, `-t e` (`--type empty`) intersects with `-t f` / `-t d` rather than OR-ing with them!
     if (flags.type_mask & TYPE_EMPTY) != 0 {
         terms.push("empty:".into());
     }
-    if let Some(ref sz) = flags.size_spec {
-        terms.push(format!("size:\"{}\"", escape_query_quotes(sz)));
-    }
-    if let Some(ref cw) = flags.changed_within {
-        terms.push(format!("dm:\"{}\"", escape_query_quotes(cw)));
-    }
-    if let Some(ref cb) = flags.changed_before {
-        terms.push(format!("dm:\"{}\"", escape_query_quotes(cb)));
-    }
+    terms.extend(flags.size_specs.iter().map(|sp| quoted("size", sp)));
+    let times = [&flags.changed_within, &flags.changed_before];
+    terms.extend(times.into_iter().flatten().map(|t| quoted("dm", t)));
     let base_depth = slash_depth(&dir_str);
-    if let Some(md) = flags.max_depth {
-        terms.push(format!(
-            "depth:<={}",
-            base_depth.saturating_add(md).min(255)
-        ));
-    }
-    if let Some(mn) = flags.min_depth {
-        terms.push(format!(
-            "depth:>={}",
-            base_depth.saturating_add(mn).min(255)
-        ));
+    for (op, opt) in [("<=", flags.max_depth), (">=", flags.min_depth)] {
+        if let Some(d) = opt {
+            if let Some(exact) = exact_depth_term(op, base_depth, d) {
+                terms.push(exact);
+            } else {
+                terms.push(depth_term(op, base_depth, d));
+                if (1..=512).contains(&d) {
+                    let quant = if op == "<=" {
+                        format!("1,{d}")
+                    } else {
+                        format!("{d},")
+                    };
+                    terms.push(quoted(
+                        "pathregex",
+                        &format!("^{root_px}(?:/[^/]+){{{quant}}}$"),
+                    ));
+                }
+            }
+        }
     }
 
-    let root_trim = dir_str.trim_end_matches('/');
     for ex in &flags.excludes {
-        let trimmed = ex.trim_end_matches('/').trim_start_matches("./");
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.contains('/') {
-            let full_pat = if trimmed.starts_with('/') || trimmed.starts_with('*') {
-                trimmed.to_string()
-            } else if root_trim.is_empty() {
-                format!("/{trimmed}")
+        let dir_only = ex.ends_with('/');
+        let raw_trimmed = ex.trim_end_matches('/').trim_start_matches("./");
+        for trimmed in expand_brace_globs(raw_trimmed, 64) {
+            let (up, rest) = if let Some(rest) = trimmed.strip_prefix("**/") {
+                ("(?:.+/)?", rest)
+            } else if !trimmed.contains('/') {
+                ("(?:.+/)?", &trimmed[..])
             } else {
-                format!("{root_trim}/{trimmed}")
+                ("", trimmed.strip_prefix('/').unwrap_or(&trimmed))
             };
-            let esc = escape_query_quotes(&full_pat);
-            terms.push(format!("!glob:\"{esc}\""));
-            if !full_pat.ends_with('*') {
-                terms.push(format!("!glob:\"{esc}/*\""));
+            if rest.is_empty() {
+                continue;
             }
-        } else {
-            let esc = escape_query_quotes(trimmed);
-            terms.push(format!("!glob:\"*/{esc}\""));
-            terms.push(format!("!glob:\"*/{esc}/*\""));
+            // Real `fd` evaluates `-E` / `--exclude` globs case-sensitively regardless of `-i`!
+            let base_re = format!("(?-i)^{root_px}/{up}{}", fd_glob_to_regex(rest));
+            if dir_only {
+                terms.push(format!(
+                    "!{}",
+                    quoted("pathregex", &format!("{base_re}/.+$"))
+                ));
+                let itself = quoted("pathregex", &format!("{base_re}$"));
+                terms.push(format!("!<folder: {itself}>"));
+            } else {
+                let itself_or_below = format!("{base_re}(?:/.*)?$");
+                terms.push(format!("!{}", quoted("pathregex", &itself_or_below)));
+            }
         }
     }
 
     terms.join(" ")
 }
 
-fn warn_if_unindexed(dirs: &[PathBuf]) -> bool {
-    let roots: Vec<String> = {
-        let sock = preferred_socket_path();
-        if let Ok(Response::Status(st)) =
-            send_request(&sock, &Request::Status, std::time::Duration::from_secs(1))
-        {
-            st.roots.into_iter().map(|r| r.path).collect()
-        } else if let Ok(idx) = MmapIndex::open(&preferred_index_path()) {
-            idx.roots.into_iter().map(|r| r.path).collect()
-        } else {
-            return false;
-        }
-    };
-    if roots.is_empty() {
-        return false;
+/// Convert an `fd` glob (`literal_separator = true`) into a Rust regex fragment using `globset::GlobBuilder`
+/// (the exact same glob compiler `fd` uses!) so `*` and `?` never cross `/`, `**` works in every position,
+/// and edge-case bracket classes (`[_-]`, `[!-a]`, `[!]a]`) always produce valid `regex::bytes::Regex` syntax.
+fn fd_glob_to_regex(glob: &str) -> String {
+    if let Ok(compiled) = globset::GlobBuilder::new(glob)
+        .literal_separator(true)
+        .build()
+    {
+        let raw = compiled.regex();
+        let body = raw
+            .strip_prefix("(?-u)")
+            .unwrap_or(raw)
+            .strip_prefix('^')
+            .and_then(|s| s.strip_suffix('$'))
+            .unwrap_or(raw);
+        format!("(?:{body})")
+    } else {
+        regex::escape(glob)
     }
-    let mut any_unindexed = false;
-    for dir in dirs {
-        let ds = dir.to_string_lossy();
-        let db = ds.trim_end_matches('/').as_bytes();
-        let db = if db.is_empty() { b"/" as &[u8] } else { db };
-        let covered = roots.iter().any(|r| {
-            let rb = r.trim_end_matches('/').as_bytes();
-            let rb = if rb.is_empty() { b"/" as &[u8] } else { rb };
-            bytes_is_under_root(db, rb) || bytes_is_under_root(rb, db)
-        });
-        if !covered {
-            eprintln!(
-                "zfd: warning: directory '{}' is not covered by ZenFind's index (run `zf --reindex --root \"{}\"` or check `zf --status`)",
-                dir.display(),
-                dir.display()
-            );
-            any_unindexed = true;
+}
+
+fn has_smartcase_uppercase(pat: &str, is_regex: bool) -> bool {
+    if !is_regex {
+        return pat.chars().any(char::is_uppercase);
+    }
+    let mut escaped = false;
+    for ch in pat.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch.is_uppercase() {
+            return true;
         }
     }
-    any_unindexed
+    false
 }
 
 /// Run the standalone `zfd` CLI execution path.
 pub fn run_standalone_zfd(plan: &FdPlan) -> i32 {
+    search(plan).unwrap_or_else(|msg| {
+        eprintln!("zfd: {msg}");
+        1
+    })
+}
+
+fn search(plan: &FdPlan) -> Result<i32, String> {
     let flags = &plan.flags;
     if plan.explicit_dirs {
         for d in &plan.dirs {
-            if !d.exists() {
-                eprintln!("zfd: Search path '{}' does not exist", d.display());
-                return 1;
-            }
-            if !d.is_dir() {
-                eprintln!("zfd: Search path '{}' is not a directory", d.display());
-                return 1;
+            if let Err(not_dir) = check_existing_dir(d) {
+                let reason = if not_dir {
+                    "is not a directory"
+                } else {
+                    "does not exist"
+                };
+                return Err(format!("Search path '{}' {reason}", d.display()));
             }
         }
     }
 
+    if flags.pat_kind == FdPatKind::Glob
+        && let Some(pat) = &plan.pattern
+    {
+        globset::GlobBuilder::new(pat)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+    }
+
+    let is_regex_pat = match flags.pat_kind {
+        FdPatKind::Regex => true,
+        FdPatKind::Glob | FdPatKind::Fixed => false,
+        FdPatKind::Auto => plan
+            .pattern
+            .as_deref()
+            .is_some_and(|p| regex::bytes::Regex::new(p).is_ok()),
+    };
     let modes = QueryModes {
         match_case: flags.case_sensitive.unwrap_or_else(|| {
             plan.pattern
                 .as_deref()
-                .is_some_and(|p| p.chars().any(char::is_uppercase))
+                .is_some_and(|p| has_smartcase_uppercase(p, is_regex_pat))
         }),
         match_path: flags.full_path,
         // `build_branch_query` already wraps regex patterns in explicit `regex:"..."` tokens!
@@ -603,49 +646,36 @@ pub fn run_standalone_zfd(plan: &FdPlan) -> i32 {
         .as_deref()
         .is_some_and(|p| !is_trivial_pattern(p))
         || !flags.exts.is_empty()
-        || flags.size_spec.is_some()
+        || !flags.size_specs.is_empty()
         || flags.changed_within.is_some()
         || flags.changed_before.is_some()
         || flags.max_depth.is_some();
 
-    if let Some(u) = umbrella_dir
-        && !flags.allow_root
-        && !has_narrowing
-        && !flags.quiet
-        && (flags.count_only || flags.max_results == Some(0))
-    {
-        eprintln!(
-            "[zenfind guard] refusing unconstrained full-root sweep on `{}` (pass a pattern, -e EXT, or --allow-root)",
-            u.display()
-        );
-        return 2;
-    }
-
     let effective_limit = if flags.quiet {
         1
-    } else if flags.count_only {
-        0
-    } else if let Some(n) = flags.max_results {
-        if n == 0 { usize::MAX / 2 } else { n }
-    } else if let Some(u) = umbrella_dir
-        && !flags.allow_root
-    {
-        let cap = if has_narrowing { 2_000 } else { 500 };
-        eprintln!(
-            "[zenfind guard] capped broad query on `{}` at {cap} cached results (pass --allow-root or -n N to override)",
-            u.display()
-        );
-        cap
     } else {
-        5_000
+        match resolve_guarded_limit(
+            umbrella_dir.map(PathBuf::as_path),
+            flags.allow_root,
+            has_narrowing,
+            flags.max_results,
+            flags.count_only,
+            2_000,
+        ) {
+            Ok(lim) => lim,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return Ok(2);
+            }
+        }
     };
 
-    let branches: Vec<String> = plan
+    let query = plan
         .dirs
         .iter()
         .map(|d| build_branch_query(plan, d))
-        .collect();
-    let query = branches.join(" | ");
+        .collect::<Vec<_>>()
+        .join(" | ");
     let opts = SearchOptions {
         sort: SortBy::PathAsc,
         limit: effective_limit,
@@ -654,74 +684,47 @@ pub fn run_standalone_zfd(plan: &FdPlan) -> i32 {
         skip_ignored: flags.skip_ignored,
     };
 
+    let index_err = |e| format!("cannot query index: {e}");
+    let write_err = |e| format!("write error: {e}");
+    let finish = |completed: bool, shown: u64, total: u64| {
+        if completed && flags.max_results.is_none() {
+            note_capped("zenfind", shown, total);
+        }
+        Ok(0)
+    };
+
     if flags.quiet || (!flags.json && !flags.jsonl && !flags.list_details) {
-        let resp = match query_raw_paths_or_local(&query, modes, &opts) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("zfd: cannot query index: {e}");
-                return 1;
-            }
-        };
-        record_event("zfd", "daemon_paths", resp.elapsed_us, resp.total_matches);
-        if resp.total_matches == 0 && warn_if_unindexed(&plan.dirs) {
-            return 1;
+        let resp = query_raw_paths_or_local(&query, modes, &opts).map_err(index_err)?;
+        let tag = resp.mode("daemon_paths", "offline_paths");
+        record_event("zfd", tag, resp.elapsed_us, resp.total_matches);
+        if resp.total_matches == 0 && warn_if_unindexed("zfd", &plan.dirs) {
+            return Ok(1);
         }
         if flags.quiet {
-            return if resp.total_matches > 0 { 0 } else { 1 };
+            return Ok(i32::from(resp.total_matches == 0));
         }
         if flags.count_only {
-            let _ = write_line_safe(&resp.total_matches.to_string());
-            return 0;
+            write_line_safe(&resp.total_matches.to_string()).map_err(write_err)?;
+            return Ok(0);
         }
-        let completed = match write_raw_paths(
-            resp.chunks,
-            plan.strip_prefix.as_deref().map(str::as_bytes),
-            flags.print0,
-        ) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("zfd: write error: {e}");
-                return 1;
-            }
-        };
-        if completed && flags.max_results.is_none() && resp.total_matches > resp.count as u64 {
-            eprintln!(
-                "[zenfind] showing {} of {} matches (pass -n N or narrow query)",
-                format_count(resp.count as u64),
-                format_count(resp.total_matches)
-            );
-        }
-        return 0;
+        let strip = plan.strip_prefix.as_deref().map(str::as_bytes);
+        let done = write_raw_paths(resp.chunks, strip, flags.print0).map_err(write_err)?;
+        return finish(done, resp.count as u64, resp.total_matches);
     }
 
-    let resp = match query_daemon_or_local(&query, modes, &opts) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("zfd: cannot open index: {e} (run `zf --reindex`)");
-            return 1;
-        }
-    };
-    if resp.total_matches == 0 && warn_if_unindexed(&plan.dirs) {
-        return 1;
+    let resp = query_raw_hits_or_local(&query, modes, &opts)
+        .map_err(|e| format!("cannot open index: {e} (run `zf --reindex`)"))?;
+    let total = resp.total_matches;
+    if total == 0 && warn_if_unindexed("zfd", &plan.dirs) {
+        return Ok(1);
     }
+    let tag = resp.mode("daemon_query", "offline_query");
+    record_event("zfd", tag, resp.elapsed_us, total);
     if flags.json {
-        let _ = write_line_safe(&serde_json::to_string_pretty(&resp).unwrap());
-        return 0;
+        crate::common::write_streaming_json(resp).map_err(write_err)?;
+        return Ok(0);
     }
-    let completed =
-        match write_rich_hits(&resp.hits, plan.strip_prefix.as_deref(), flags.jsonl, false) {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("zfd: write error: {e}");
-                return 1;
-            }
-        };
-    if completed && flags.max_results.is_none() && resp.total_matches > resp.hits.len() as u64 {
-        eprintln!(
-            "[zenfind] showing {} of {} matches (pass -n N or narrow query)",
-            format_count(resp.hits.len() as u64),
-            format_count(resp.total_matches)
-        );
-    }
-    0
+    let (shown, strip) = (resp.count as u64, plan.strip_prefix.as_deref());
+    let ok = write_rich_hits(resp.chunks, strip, flags.jsonl, false).map_err(write_err)?;
+    finish(ok, shown, total)
 }

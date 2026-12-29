@@ -1,43 +1,59 @@
-//! `zf` — Sub-millisecond whole-disk Linux file finder CLI with full Everything parity & ZenGrep bridge.
+//! `zf` — Sub-millisecond whole-disk file finder CLI with full Everything parity & ZenGrep bridge.
 
 mod agent_audit;
 
-use std::io::{self, BufWriter, IsTerminal, Write};
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use zenfind_cli::common::{
-    escape_query_quotes, install_sigpipe_ignore, is_broken_pipe, is_trivial_pattern,
-    normalize_changed_within, normalize_size_spec, parse_flag_num, require_next, resolve_abs_cwd,
-    write_line_safe, write_raw_paths, write_rich_hits,
+    check_existing_dir, depth_term, dir_slash_prefix, display_hit_path, exact_depth_term,
+    install_sigpipe_ignore, is_digits, is_trivial_pattern, maybe_escape_tty,
+    normalize_changed_within, note_capped, parse_find_size, parse_flag_num,
+    print_shell_completions, query_daemon_status, quoted, require_next, resolve_abs_cwd,
+    resolve_existing_dir, resolve_guarded_limit, warn_if_unindexed, write_buffered_stdout,
+    write_line_safe, write_raw_paths, write_rich_hits, write_streaming_json, write_tty_safe_str,
 };
+use zenfind_cli::{write_json_pretty, write_jsonl_line};
+use zenfind_core::format::RootMeta;
 use zenfind_core::index::{MmapIndex, build_and_write_index};
 use zenfind_core::paths::{
-    find_sibling_binary, is_umbrella_canon_root, preferred_index_path, preferred_socket_path,
-    slash_depth, user_index_path,
+    find_sibling_binary, is_umbrella_canon_root, load_saved_watch_limit, preferred_index_path,
+    preferred_socket_path, save_watch_limit_spec, slash_depth, user_index_path,
 };
 use zenfind_core::protocol::{
-    Request, Response, current_rss_kib, query_daemon_or_local, query_raw_paths_or_local,
-    send_request, stats_daemon_or_local, tree_daemon_or_local,
+    RawStream, Request, Response, current_hwm_kib, current_rss_kib, query_raw_hits_or_local,
+    query_raw_paths_or_local, send_request, stats_daemon_or_local, tree_daemon_or_local,
 };
 use zenfind_core::query::{ParsedQuery, QueryModes, SortBy, compose_filtered_query};
 use zenfind_core::scanner::scan_roots_logged;
-use zenfind_core::search::{SearchOptions, execute_mmap_paths_raw, execute_mmap_search};
+use zenfind_core::search::{Encoding, Listing, SearchOptions, execute_mmap_search};
 use zenfind_core::simd::detect_simd_tier;
-use zenfind_core::telemetry::{record_event, render_gain_report, set_telemetry_mode};
+use zenfind_core::telemetry::{record_event, render_gain_report_since, set_telemetry_mode};
+use zenfind_core::watcher::{
+    WatcherInfo, parse_watch_limit_spec, read_kernel_max_watches, resolve_watch_cap,
+    user_watch_cap_for_ram,
+};
 use zenfind_core::zengrep::{find_zengrep_binary, search_indexed_contents};
 use zenfind_core::{format_bytes, format_count, format_relative_age, format_timestamp};
 
+#[derive(Default)]
 enum Mode {
+    #[default]
     Search,
     Reindex,
     Status,
     Doctor,
-    AuditAgents { fix: bool },
+    AuditAgents {
+        fix: bool,
+    },
     UnwireAgents,
     Telemetry(String),
     Gain,
+    SetWatchLimit(String),
     StartDaemon,
     StopDaemon,
     LaunchGui,
@@ -45,177 +61,131 @@ enum Mode {
     Completions(String),
 }
 
+#[derive(Default)]
 struct CliOpts {
     mode: Mode,
+    gain_since: Option<String>,
     query_parts: Vec<String>,
     filter_parts: Vec<String>,
+    in_scopes: Vec<PathBuf>,
     roots: Vec<PathBuf>,
+    excludes: Vec<PathBuf>,
     modes: QueryModes,
     limit: usize,
     explicit_limit: bool,
     offset: usize,
-    sort: SortBy,
+    sort: Option<SortBy>,
     count_only: bool,
     print0: bool,
     long_fmt: bool,
+    files_with_matches: bool,
     csv: bool,
     json: bool,
     jsonl: bool,
     relative: bool,
     summary: bool,
     include_hidden: bool,
-    skip_ignored: bool,
+    /// Unset, a content search skips build and dependency folders and a filename search does not.
+    skip_ignored: Option<bool>,
+    unrestricted: bool,
     direct_mmap: bool,
 }
 
-fn completions_script(shell: &str) -> Option<&'static str> {
-    match shell.to_ascii_lowercase().as_str() {
-        "bash" => Some(
-            r#"_zf_completions() {
-  local cur="${COMP_WORDS[COMP_CWORD]}"
-  local subcmds="stats du recent tree find"
-  local opts="-n --limit -s --sort -C --case -i --ignore-case -p --match-path -w --whole-word -r --regex -f --files-only -d --dirs-only -e --ext --in --within --skip-ignored -l --long -c --count -0 --print0 --rel --csv --json --jsonl --summary --no-hidden --direct --gui --reindex --daemon --stop-daemon --status --doctor --audit-agents --gain --telemetry --bench --completions -h --help -V --version"
-  if [[ ${COMP_CWORD} -eq 1 && "${cur}" != -* ]]; then
-    COMPREPLY=( $(compgen -W "${subcmds}" -- "${cur}") )
-  else
-    COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
-  fi
-}
-complete -F _zf_completions zf
-"#,
-        ),
-        "zsh" => Some(
-            r#"#compdef zf
-_zf() {
-  local -a subcmds opts
-  subcmds=(
-    'stats:Instant directory X-ray and disk usage'
-    'du:Alias for stats'
-    'recent:Recently modified files'
-    'tree:Instant cached directory tree'
-    'find:Safe cached find wrapper'
-  )
-  opts=(
-    '-n[Max results]:limit:' '--limit[Max results]:limit:'
-    '-s[Sort order]:sort:(rel name -name size +size mtime +mtime path)'
-    '-C[Match case]' '-i[Ignore case]' '-p[Match full path]' '-w[Whole word]' '-r[Regex mode]'
-    '-f[Files only]' '-d[Directories only]' '-e[Extension]:ext:'
-    '--in[Scope directory]:dir:_files -/' '--within[Modified within]:time:'
-    '--skip-ignored[Skip VCS and build dirs]' '-l[Long listing]' '-c[Count only]' '-0[NUL-delimited]'
-    '--rel[Relative paths]' '--csv[CSV output]' '--json[JSON output]' '--jsonl[JSONL output]'
-    '--summary[Show summary on stderr]' '--no-hidden[Skip hidden]' '--direct[Bypass daemon]'
-    '--gui[Launch desktop UI]' '--reindex[Rebuild index]' '--daemon[Start daemon]'
-    '--stop-daemon[Stop daemon]' '--status[Show status]' '--doctor[Run diagnostics]'
-    '--audit-agents[Audit agent shims]' '--gain[Show telemetry savings]'
-    '--bench[Run benchmark]' '--completions[Print shell completions]:shell:(bash zsh fish)'
-    '-h[Show help]' '-V[Show version]'
-  )
-  _arguments -C '1: :->cmd' '*::arg:->args' $opts
-  case $state in
-    cmd) _describe 'subcommand' subcmds ;;
-  esac
-}
-_zf "$@"
-"#,
-        ),
-        "fish" => Some(
-            r#"complete -c zf -f -n "__fish_use_subcommand" -a "stats du recent tree find"
-complete -c zf -s n -l limit -d "Max results"
-complete -c zf -s s -l sort -xa "rel name -name size +size mtime +mtime path" -d "Sort order"
-complete -c zf -s C -l case -d "Match case"
-complete -c zf -s p -l match-path -d "Match full path"
-complete -c zf -s w -l whole-word -d "Whole word"
-complete -c zf -s r -l regex -d "Regex mode"
-complete -c zf -s f -l files-only -d "Files only"
-complete -c zf -s d -l dirs-only -d "Directories only"
-complete -c zf -s e -l ext -d "Filter by extension"
-complete -c zf -l in -r -d "Scope to directory"
-complete -c zf -l within -r -d "Modified within timeframe"
-complete -c zf -l skip-ignored -d "Skip .git, node_modules, target, .venv"
-complete -c zf -s l -l long -d "Long format"
-complete -c zf -s c -l count -d "Count only"
-complete -c zf -s 0 -l print0 -d "NUL-terminated output"
-complete -c zf -l json -d "JSON output"
-complete -c zf -l jsonl -d "JSONL output"
-complete -c zf -l status -d "Show index and daemon status"
-complete -c zf -l doctor -d "Run system diagnostics"
-complete -c zf -l audit-agents -d "Audit coding agent shims"
-complete -c zf -l gain -d "Show telemetry savings"
-complete -c zf -l reindex -d "Rebuild index"
-complete -c zf -l gui -d "Launch desktop GUI"
-"#,
-        ),
-        _ => None,
-    }
-}
+const ZF_COMPLETION_EXTRAS: &str = "stats du recent tree find grep status audit gain \
+    indir: under: dir: in: ext: size: dm: path: parent: file: folder: empty: \
+    child: dupe: sizedupe: regex: content:";
 
-fn print_help() {
-    let _ = write_line_safe(
-        "zf (ZenFind) — Instant whole-disk Linux file finder (Everything parity + ZenGrep)\n\n\
-         USAGE:\n\
-           zf [OPTIONS] [QUERY...]\n\
-           zf stats [PATH] [-n top] [-a] [-I] [--json]       (instant zero-I/O repo X-ray & disk usage; alias: `zf du`)\n\
-           zf recent [PATH] [-n 25] [--within 24h] [-e EXT]  (recently modified files, newest first)\n\
-           zf tree [PATH] [-L depth] [-a] [-I] [-d] [--sizes] [-n max]\n\
-           zf find [PATH] [-name ...] [-iname ...] [-type f|d|l] [-maxdepth N] ...\n\
-           zfd [FD_OPTIONS] [PATTERN] [PATH...]              (fd-compatible cached CLI)\n\n\
-         QUERY SYNTAX:\n\
-           report 2026             Match both words in filename (case-insensitive)\n\
-           *.rs | *.toml           Wildcards and OR\n\
-           !target !node_modules   Exclude matching names\n\
-           ext:pdf;md              Extension filter (inverted-index accelerated)\n\
-           audio: video: pic: doc: zip: code: exe:   Built-in category macros\n\
-           size:>100mb / size:huge Size ranges or presets (empty, tiny, small, medium, large, huge, gigantic)\n\
-           dm:today / dm:past15m   Modified date (today, week, past15m, past2h, before7d, YYYY-MM-DD)\n\
-           file: / folder: / empty: Kind & empty file/folder filter\n\
-           in:~/Desktop            Recursive O(1) subtree filter\n\
-           parent:~/Desktop        Direct children only (non-recursive)\n\
-           path:projects           Full-path match (directory-interval accelerated)\n\
-           startwith: / endwith:   Filename prefix / suffix\n\
-           ww:word / len:>40       Whole-word match / filename length\n\
-           depth:<=3               Folder depth filter (O(1))\n\
-           child:Cargo.toml        Folders containing a matching direct child\n\
-           childcount:>100         Folders by direct child count\n\
-           dupe: / sizedupe:       Duplicate filenames or duplicate non-zero sizes\n\
-           regex:^zen.*rs$         Regular expression on filename\n\
-           content:AVX512          Narrow by filename first, then search inside with ZenGrep\n\n\
-         OPTIONS:\n\
-           -n, --limit <N>         Max results (default: 50; 0 = all)\n\
-           -s, --sort <KEY>        rel | name | -name | size | +size | mtime | +mtime | path\n\
-           -C, --case              Match case\n\
-           -i, --ignore-case       Ignore case (default)\n\
-           -p, --match-path        Match full path\n\
-           -w, --whole-word        Match whole words\n\
-           -r, --regex             Treat query terms as regex\n\
-           -f, --files-only        Only files\n\
-           -d, --dirs-only         Only directories\n\
-           -e, --ext <EXT>         Filter by extension (repeatable)\n\
-               --in <DIR>          Scope search to directory subtree\n\
-               --within <TIME>     Modified within timeframe (e.g. 15m, 2h, 7d, today)\n\
-               --skip-ignored      Skip .git, node_modules, target, .venv, etc.\n\
-           -l, --long              Show size, modified date, and full path\n\
-           -c, --count             Print only total match count\n\
-           -0, --print0            NUL-terminated paths (for xargs -0)\n\
-               --rel, --relative   Display paths relative to current directory\n\
-               --csv               Export results as CSV\n\
-               --json              Structured JSON output\n\
-               --jsonl             Compact newline-delimited JSON (one hit per line)\n\
-               --summary           Print match count & timing summary to stderr\n\
-               --no-hidden         Skip dotfiles\n\
-               --direct            Query mmap index directly without daemon\n\
-               --gui               Open the ZenFind desktop window\n\
-               --reindex           Rebuild the index (combine with --root <DIR> to scope)\n\
-               --daemon            Start the live background watcher daemon\n\
-               --stop-daemon       Stop the background watcher daemon\n\
-               --status            Show index stats, mounts, watcher mode, and memory\n\
-               --doctor            Check index, daemon, SIMD tier, watcher limits, and ZenGrep\n\
-               --audit-agents      Audit PATH shims & coding-agent routing (`--fix` to wire)\n\
-               --telemetry <MODE>  Configure opt-in local telemetry (`on` | `off` | `status`)\n\
-               --gain              Show local call counts, latency, and estimated time saved\n\
-               --bench             Benchmark warm query latency and memory\n\
-               --completions <SH>  Print shell completion script (bash | zsh | fish)\n\
-           -h, --help              Show this help",
-    );
+const ZF_EXTRA_FLAGS: &[(&str, &str)] = &[
+    ("--offset=", "Skip first N results"),
+    ("--root=", "Index root directory"),
+    ("--exclude=", "Exclude directory from indexing/watching"),
+    ("--fix", "Wire agent PATH shims"),
+    ("--unwire-agents", "Remove agent PATH shims"),
+    ("-V, --version", "Show version"),
+];
+
+const ZF_HELP: &str = "\
+zf (ZenFind) — Instant whole-disk file finder (Everything parity + ZenGrep)
+
+USAGE:
+  zf [OPTIONS] [QUERY...]
+  zf grep [OPTIONS] <PATTERN> [QUERY...]            (search file contents after instant index narrowing)
+  zf stats [PATH] [-n top] [-a] [-I] [--json]       (instant zero-I/O repo X-ray & disk usage; alias: `zf du`)
+  zf recent [PATH] [-n 25] [--within 24h] [-e EXT]  (recently modified files, newest first)
+  zf tree [PATH] [-L depth] [-a] [-I] [-d] [--sizes] [-n max]
+  zf find [PATH] [-name ...] [-iname ...] [-type f|d|l] [-maxdepth N] ...
+  zf status [--json] / zf audit [--fix]             (index status / agent PATH shim health)
+  zfd [FD_OPTIONS] [PATTERN] [PATH...]              (fd-compatible cached CLI)
+
+QUERY SYNTAX:
+  report 2026             Match both words in filename (case-insensitive)
+  *.rs | *.toml           Wildcards and OR
+  !target !node_modules   Exclude matching names
+  ext:pdf;md              Extension filter (inverted-index accelerated)
+  audio: video: pic: doc: zip: code: exe:   Built-in category macros
+  size:>100mb / size:huge Size ranges or presets (empty, tiny, small, medium, large, huge, gigantic)
+  dm:today / dm:past15m   Modified date (today, week, past15m, past2h, before7d, YYYY-MM-DD)
+  file: / folder: / dir:<name> / empty:  Kind, folder-name, & empty filter
+  in:~/Desktop            Recursive O(1) subtree filter
+  indir:Downloads         Entries inside any matching folder name (alias: under:)
+  parent:~/Desktop        Direct children only (non-recursive)
+  path:projects           Full-path match (directory-interval accelerated)
+  startwith: / endwith:   Filename prefix / suffix
+  ww:word / len:>40       Whole-word match / filename length
+  depth:<=3               Folder depth filter (O(1))
+  child:Cargo.toml        Folders containing a matching direct child
+  childcount:>100         Folders by direct child count
+  dupe: / sizedupe:       Duplicate filenames or duplicate non-zero sizes
+  dmdupe: / !dupe:        Same modification time; `!` keeps only the unique ones
+  regex:^zen.*rs$         Regular expression on filename
+  content:AVX512          Narrow by filename first, then search inside with ZenGrep
+
+OPTIONS:
+  -n, --limit <N>         Max results (default: 50; 0 = all)
+  -s, --sort <KEY>        Sort order (rel | name | -name | size | +size | mtime | +mtime | path)
+  -C, --case              Match case
+  -i, --ignore-case       Ignore case (default)
+  -p, --match-path        Match full path
+  -w, --whole-word        Match whole words
+  -r, --regex             Treat query terms as regex
+      --diacritics        Match accents / diacritics
+  -f, --files-only        Only files
+  -d, --dirs-only         Only directories
+  -e, --ext <EXT>         Filter by extension (repeatable)
+      --in <DIR>          Scope search to directory subtree
+      --within <TIME>     Modified within timeframe (e.g. 15m, 2h, 7d, today)
+      --skip-ignored      Skip .git, node_modules, target, .venv, etc. (default for `grep` / content:)
+  -I, --no-ignore         Search those folders too (default for filenames)
+  -u, --unrestricted      Same as -I; -uu also undoes --no-hidden
+  -l, --long              Show size, modified date, and full path
+  -c, --count             Print only total match count
+  -0, --print0            NUL-terminated paths (for xargs -0)
+      --rel, --relative   Display paths relative to current directory
+      --csv               Export results as CSV
+      --json              Structured JSON output
+      --jsonl             Compact newline-delimited JSON (one hit per line)
+      --summary           Print match count & timing summary to stderr
+      --no-hidden         Skip dotfiles
+      --direct            Query mmap index directly without daemon
+      --gui               Open the ZenFind desktop window
+      --reindex           Rebuild the index (--root <DIR> indexes only that folder)
+      --exclude <DIR>     Exclude folder from `--reindex` / `--daemon` (repeatable)
+      --daemon            Start the live background watcher daemon
+      --stop-daemon       Stop the background watcher daemon
+      --watch-limit <S>   Set live folder watch cap (`auto` | `max` | `500k` | `1.8m` | `2.5m`)
+      --status            Show index stats, mounts, watcher mode, and memory
+      --doctor            Check index, daemon, SIMD tier, watcher limits, and ZenGrep
+      --audit-agents      Audit PATH shims & coding-agent routing (`--fix` to wire)
+      --telemetry <MODE>  Configure opt-in local telemetry (`on` | `off` | `status` | `scrub`)
+      --gain              Show local call counts, latency, and estimated time saved (`--since 1h`)
+      --since <WINDOW>    Filter `--gain` lookback window (`15m` | `1h` | `24h` | `7d` | `all`)
+      --bench             Benchmark warm query latency and memory
+      --completions <SH>  Print shell completion script (bash | zsh | fish)
+  -h, --help              Show this help";
+
+fn print_and_exit(msg: &str) -> ! {
+    let _ = write_line_safe(msg);
+    std::process::exit(0);
 }
 
 fn parse_sort(s: &str) -> Result<SortBy, String> {
@@ -235,52 +205,168 @@ fn parse_sort(s: &str) -> Result<SortBy, String> {
     }
 }
 
-fn ensure_existing_dir(raw: &str, abs: &std::path::Path) -> Result<(), String> {
-    if !abs.exists() {
-        return Err(format!("directory does not exist: '{raw}'"));
+fn die2<T>(msg: impl std::fmt::Display) -> T {
+    eprintln!("zf error: {msg}");
+    std::process::exit(2);
+}
+
+fn push_exts(cli_exts: &mut Vec<String>, raw: &str) {
+    for part in raw.trim_start_matches('=').split([';', ',']) {
+        let clean = part.trim().trim_start_matches('.').to_ascii_lowercase();
+        if !clean.is_empty() && !cli_exts.contains(&clean) {
+            cli_exts.push(clean);
+        }
     }
-    if !abs.is_dir() {
-        return Err(format!("path is not a directory: '{raw}'"));
+}
+
+fn take_short_opt_val<'a>(
+    a: &'a str,
+    j: usize,
+    args: &'a [String],
+    i: &mut usize,
+    flag: &str,
+) -> &'a str {
+    if j + 1 < a.len() {
+        a[j + 1..].trim_start_matches('=')
+    } else {
+        require_next(args, i, "zf", flag)
     }
-    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ZfValFlag {
+    Telemetry,
+    Since,
+    Days,
+    WatchLimit,
+    Completions,
+    Ext,
+    In,
+    Within,
+    Limit,
+    Offset,
+    Sort,
+    Root,
+    Exclude,
+}
+
+impl ZfValFlag {
+    fn from_long(flag: &str) -> Option<Self> {
+        Some(match flag {
+            "--telemetry" => Self::Telemetry,
+            "--since" => Self::Since,
+            "--days" => Self::Days,
+            "--watch-limit" => Self::WatchLimit,
+            "--completions" => Self::Completions,
+            "--ext" => Self::Ext,
+            "--in" => Self::In,
+            "--within" => Self::Within,
+            "--limit" => Self::Limit,
+            "--offset" => Self::Offset,
+            "--sort" => Self::Sort,
+            "--root" => Self::Root,
+            "--exclude" => Self::Exclude,
+            _ => return None,
+        })
+    }
+
+    fn from_short(ch: u8) -> Option<Self> {
+        Some(match ch {
+            b'e' => Self::Ext,
+            b'n' => Self::Limit,
+            b's' => Self::Sort,
+            _ => return None,
+        })
+    }
+}
+
+fn is_zf_bool_short(ch: u8) -> bool {
+    b"hVCipwrfdc0lIu".contains(&ch)
+}
+
+/// Canonical check shared with `parse_cli` for whether CLI flag token `arg` consumes the next argument.
+fn zf_flag_takes_next(arg: &str) -> bool {
+    if arg.starts_with("--") {
+        !arg.contains('=') && ZfValFlag::from_long(arg).is_some()
+    } else if arg.starts_with('-') && arg.len() > 1 {
+        let bytes = arg.as_bytes();
+        for j in 1..bytes.len() {
+            if ZfValFlag::from_short(bytes[j]).is_some() {
+                return j + 1 == bytes.len();
+            }
+            if !is_zf_bool_short(bytes[j]) {
+                return false;
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
+fn apply_val_flag(opts: &mut CliOpts, exts: &mut Vec<String>, vf: ZfValFlag, flag: &str, v: &str) {
+    match vf {
+        ZfValFlag::Telemetry => opts.mode = Mode::Telemetry(v.into()),
+        ZfValFlag::Since => (opts.gain_since, opts.mode) = (Some(v.into()), Mode::Gain),
+        ZfValFlag::Days => {
+            let d: u32 = parse_flag_num("zf", flag, v);
+            (opts.gain_since, opts.mode) = (Some(format!("{d}d")), Mode::Gain);
+        }
+        ZfValFlag::WatchLimit => opts.mode = Mode::SetWatchLimit(v.into()),
+        ZfValFlag::Completions => opts.mode = Mode::Completions(v.into()),
+        ZfValFlag::Ext => push_exts(exts, v),
+        ZfValFlag::In => {
+            let abs = resolve_existing_dir(v).unwrap_or_else(die2);
+            opts.filter_parts.push(quoted("in", &abs.to_string_lossy()));
+            opts.in_scopes.push(abs);
+        }
+        ZfValFlag::Within => {
+            let within = normalize_changed_within(v);
+            opts.filter_parts.push(format!("dm:{within}"));
+        }
+        ZfValFlag::Limit => {
+            (opts.limit, opts.explicit_limit) = (parse_flag_num("zf", flag, v), true);
+        }
+        ZfValFlag::Offset => opts.offset = parse_flag_num("zf", flag, v),
+        ZfValFlag::Sort => opts.sort = Some(parse_sort(v).unwrap_or_else(die2)),
+        ZfValFlag::Root => opts.roots.push(PathBuf::from(v)),
+        ZfValFlag::Exclude => opts.excludes.push(PathBuf::from(v)),
+    }
 }
 
 fn parse_cli(args: &[String]) -> CliOpts {
     let mut opts = CliOpts {
-        mode: Mode::Search,
-        query_parts: Vec::new(),
-        filter_parts: Vec::new(),
-        roots: Vec::new(),
-        modes: QueryModes::default(),
         limit: 50,
-        explicit_limit: false,
-        offset: 0,
-        sort: SortBy::Relevance,
-        count_only: false,
-        print0: false,
-        long_fmt: false,
-        csv: false,
-        json: false,
-        jsonl: false,
-        relative: false,
-        summary: false,
         include_hidden: true,
-        skip_ignored: false,
-        direct_mmap: false,
+        ..Default::default()
     };
 
-    let mut saw_fix = false;
-    let mut cli_exts: Vec<String> = Vec::new();
-    let mut i = 0;
-    let mut after_ddash = false;
-    let take_opt_val =
-        |eq_val: Option<&str>, args: &[String], i: &mut usize, flag: &str| -> String {
-            if let Some(v) = eq_val {
-                v.to_string()
-            } else {
-                require_next(args, i, "zf", flag).to_string()
+    let apply_common = |opts: &mut CliOpts, ch: u8| -> bool {
+        match ch {
+            b'h' => print_and_exit(ZF_HELP),
+            b'V' => print_and_exit(&format!("zf {}", env!("CARGO_PKG_VERSION"))),
+            b'C' => opts.modes.match_case = true,
+            b'i' => opts.modes.match_case = false,
+            b'p' => opts.modes.match_path = true,
+            b'w' => opts.modes.whole_word = true,
+            b'r' => opts.modes.regex_mode = true,
+            b'f' => opts.filter_parts.push("file:".into()),
+            b'd' => opts.filter_parts.push("folder:".into()),
+            b'c' => opts.count_only = true,
+            b'0' => opts.print0 = true,
+            b'l' => opts.long_fmt = true,
+            b'I' => opts.skip_ignored = Some(false),
+            b'u' => {
+                opts.skip_ignored = Some(false);
+                opts.include_hidden |= std::mem::replace(&mut opts.unrestricted, true);
             }
-        };
+            _ => return false,
+        }
+        true
+    };
+
+    let (mut saw_fix, mut after_ddash, mut i) = (false, false, 0usize);
+    let mut cli_exts: Vec<String> = Vec::new();
     while i < args.len() {
         let a = args[i].as_str();
         if after_ddash {
@@ -294,35 +380,15 @@ fn parse_cli(args: &[String]) -> CliOpts {
             continue;
         }
         if a.starts_with("--") {
-            let (flag, eq_val) = match a.split_once('=') {
-                Some((f, v)) => (f, Some(v)),
-                None => (a, None),
-            };
-            let takes_value = matches!(
-                flag,
-                "--telemetry"
-                    | "--completions"
-                    | "--ext"
-                    | "--in"
-                    | "--within"
-                    | "--limit"
-                    | "--offset"
-                    | "--sort"
-                    | "--root"
-            );
-            if eq_val.is_some() && !takes_value {
-                eprintln!("zf error: option '{flag}' does not take a value");
-                std::process::exit(2);
+            let (flag, eq_val) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
+            if let Some(vf) = ZfValFlag::from_long(flag) {
+                let v = eq_val.unwrap_or_else(|| require_next(args, &mut i, "zf", flag));
+                apply_val_flag(&mut opts, &mut cli_exts, vf, flag, v);
+                i += 1;
+                continue;
             }
             match flag {
-                "--help" => {
-                    print_help();
-                    std::process::exit(0);
-                }
-                "--version" => {
-                    let _ = write_line_safe(&format!("zf {}", env!("CARGO_PKG_VERSION")));
-                    std::process::exit(0);
-                }
+                _ if eq_val.is_some() => die2(format!("option '{flag}' does not take a value")),
                 "--reindex" => opts.mode = Mode::Reindex,
                 "--status" => opts.mode = Mode::Status,
                 "--doctor" => opts.mode = Mode::Doctor,
@@ -334,56 +400,13 @@ fn parse_cli(args: &[String]) -> CliOpts {
                     }
                 }
                 "--unwire-agents" => opts.mode = Mode::UnwireAgents,
-                "--telemetry" => {
-                    let val = take_opt_val(eq_val, args, &mut i, flag);
-                    opts.mode = Mode::Telemetry(val);
-                }
                 "--gain" => opts.mode = Mode::Gain,
                 "--daemon" => opts.mode = Mode::StartDaemon,
                 "--stop-daemon" => opts.mode = Mode::StopDaemon,
                 "--gui" => opts.mode = Mode::LaunchGui,
                 "--bench" => opts.mode = Mode::Bench,
-                "--completions" => {
-                    let sh = take_opt_val(eq_val, args, &mut i, flag);
-                    opts.mode = Mode::Completions(sh);
-                }
-                "--case" => opts.modes.match_case = true,
-                "--ignore-case" => opts.modes.match_case = false,
-                "--match-path" => opts.modes.match_path = true,
-                "--whole-word" => opts.modes.whole_word = true,
-                "--regex" => opts.modes.regex_mode = true,
                 "--diacritics" => opts.modes.match_diacritics = true,
-                "--skip-ignored" => opts.skip_ignored = true,
-                "--files-only" => opts.filter_parts.push("file:".into()),
-                "--dirs-only" => opts.filter_parts.push("folder:".into()),
-                "--ext" => {
-                    let val = take_opt_val(eq_val, args, &mut i, flag);
-                    for part in val.split([';', ',']) {
-                        let clean = part.trim().trim_start_matches('.').to_ascii_lowercase();
-                        if !clean.is_empty() && !cli_exts.contains(&clean) {
-                            cli_exts.push(clean);
-                        }
-                    }
-                }
-                "--in" => {
-                    let val = take_opt_val(eq_val, args, &mut i, flag);
-                    let abs = resolve_abs_cwd(&val);
-                    if let Err(msg) = ensure_existing_dir(&val, &abs) {
-                        eprintln!("zf error: {msg}");
-                        std::process::exit(2);
-                    }
-                    let ds = abs.to_string_lossy();
-                    opts.filter_parts
-                        .push(format!("in:\"{}\"", escape_query_quotes(&ds)));
-                }
-                "--within" => {
-                    let val = take_opt_val(eq_val, args, &mut i, flag);
-                    opts.filter_parts
-                        .push(format!("dm:{}", normalize_changed_within(&val)));
-                }
-                "--count" => opts.count_only = true,
-                "--print0" => opts.print0 = true,
-                "--long" => opts.long_fmt = true,
+                "--skip-ignored" => opts.skip_ignored = Some(true),
                 "--csv" => opts.csv = true,
                 "--json" => opts.json = true,
                 "--jsonl" => opts.jsonl = true,
@@ -391,34 +414,29 @@ fn parse_cli(args: &[String]) -> CliOpts {
                 "--summary" => opts.summary = true,
                 "--no-hidden" => opts.include_hidden = false,
                 "--direct" => opts.direct_mmap = true,
-                "--limit" => {
-                    let val = take_opt_val(eq_val, args, &mut i, flag);
-                    opts.limit = parse_flag_num("zf", flag, &val);
-                    opts.explicit_limit = true;
-                }
-                "--offset" => {
-                    let val = take_opt_val(eq_val, args, &mut i, flag);
-                    opts.offset = parse_flag_num("zf", flag, &val);
-                }
-                "--sort" => {
-                    let val = take_opt_val(eq_val, args, &mut i, flag);
-                    match parse_sort(&val) {
-                        Ok(s) => opts.sort = s,
-                        Err(msg) => {
-                            eprintln!("zf error: {msg}");
-                            std::process::exit(2);
-                        }
-                    }
-                }
-                "--root" => {
-                    let val = take_opt_val(eq_val, args, &mut i, flag);
-                    opts.roots.push(PathBuf::from(val));
-                }
                 _ => {
-                    eprintln!(
-                        "zf error: unknown option '{a}' (pass '--' before search terms starting with '-')"
-                    );
-                    std::process::exit(2);
+                    let short = match flag {
+                        "--help" => b'h',
+                        "--version" => b'V',
+                        "--case" => b'C',
+                        "--ignore-case" => b'i',
+                        "--match-path" => b'p',
+                        "--whole-word" => b'w',
+                        "--regex" => b'r',
+                        "--files-only" => b'f',
+                        "--dirs-only" => b'd',
+                        "--count" => b'c',
+                        "--print0" => b'0',
+                        "--long" => b'l',
+                        "--no-ignore" => b'I',
+                        "--unrestricted" => b'u',
+                        _ => 0,
+                    };
+                    if !apply_common(&mut opts, short) {
+                        die2::<()>(format!(
+                            "unknown option '{a}' (pass '--' before search terms starting with '-')"
+                        ));
+                    }
                 }
             }
             i += 1;
@@ -428,83 +446,32 @@ fn parse_cli(args: &[String]) -> CliOpts {
             let bytes = a.as_bytes();
             let mut j = 1usize;
             while j < bytes.len() {
-                match bytes[j] {
-                    b'h' => {
-                        print_help();
-                        std::process::exit(0);
-                    }
-                    b'V' => {
-                        let _ = write_line_safe(&format!("zf {}", env!("CARGO_PKG_VERSION")));
-                        std::process::exit(0);
-                    }
-                    b'C' => opts.modes.match_case = true,
-                    b'i' => opts.modes.match_case = false,
-                    b'p' => opts.modes.match_path = true,
-                    b'w' => opts.modes.whole_word = true,
-                    b'r' => opts.modes.regex_mode = true,
-                    b'f' => opts.filter_parts.push("file:".into()),
-                    b'd' => opts.filter_parts.push("folder:".into()),
-                    b'c' => opts.count_only = true,
-                    b'0' => opts.print0 = true,
-                    b'l' => opts.long_fmt = true,
-                    b'e' => {
-                        let val = if j + 1 < bytes.len() {
-                            &a[j + 1..]
-                        } else {
-                            require_next(args, &mut i, "zf", "-e")
-                        };
-                        for part in val.trim_start_matches('=').split([';', ',']) {
-                            let clean = part.trim().trim_start_matches('.').to_ascii_lowercase();
-                            if !clean.is_empty() && !cli_exts.contains(&clean) {
-                                cli_exts.push(clean);
-                            }
-                        }
-                        break;
-                    }
-                    b'n' => {
-                        let val = if j + 1 < bytes.len() {
-                            a[j + 1..].trim_start_matches('=')
-                        } else {
-                            require_next(args, &mut i, "zf", "-n")
-                        };
-                        opts.limit = parse_flag_num("zf", "-n", val);
-                        opts.explicit_limit = true;
-                        break;
-                    }
-                    b's' => {
-                        let val = if j + 1 < bytes.len() {
-                            a[j + 1..].trim_start_matches('=')
-                        } else {
-                            require_next(args, &mut i, "zf", "-s")
-                        };
-                        match parse_sort(val) {
-                            Ok(s) => opts.sort = s,
-                            Err(msg) => {
-                                eprintln!("zf error: {msg}");
-                                std::process::exit(2);
-                            }
-                        }
-                        break;
-                    }
-                    _ => {
-                        eprintln!(
-                            "zf error: unknown option '-{}' in '{a}' (pass '--' before search terms starting with '-')",
-                            bytes[j] as char
-                        );
-                        std::process::exit(2);
-                    }
+                if apply_common(&mut opts, bytes[j]) {
+                    j += 1;
+                    continue;
                 }
-                j += 1;
+                let flag = format!("-{}", bytes[j] as char);
+                if let Some(vf) = ZfValFlag::from_short(bytes[j]) {
+                    let v = take_short_opt_val(a, j, args, &mut i, &flag);
+                    apply_val_flag(&mut opts, &mut cli_exts, vf, &flag, v);
+                    break;
+                }
+                die2::<()>(format!(
+                    "unknown option '{flag}' in '{a}' (pass '--' before search terms starting with '-')"
+                ));
             }
             i += 1;
             continue;
         }
-        opts.query_parts.push(args[i].clone());
+        if i == 0 && a == "gain" {
+            opts.mode = Mode::Gain;
+        } else {
+            opts.query_parts.push(args[i].clone());
+        }
         i += 1;
     }
     if saw_fix && !matches!(opts.mode, Mode::AuditAgents { .. }) {
-        eprintln!("zf error: '--fix' is only valid together with '--audit-agents'");
-        std::process::exit(2);
+        die2::<()>("'--fix' is only valid together with '--audit-agents'");
     }
     if !cli_exts.is_empty() {
         opts.filter_parts
@@ -514,14 +481,20 @@ fn parse_cli(args: &[String]) -> CliOpts {
 }
 
 fn sibling_or_path_bin(name: &str) -> PathBuf {
-    find_sibling_binary(name).unwrap_or_else(|| PathBuf::from(name))
+    let bin = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    find_sibling_binary(&bin).unwrap_or_else(|| PathBuf::from(name))
 }
 
-fn spawn_detached(mut cmd: Command) -> io::Result<u32> {
+fn spawn_detached(mut cmd: Command) -> io::Result<Child> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    Ok(cmd.spawn()?.id())
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    // `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x208);
+    cmd.spawn()
 }
 
 fn next_arg<'a>(args: &'a [String], i: &mut usize, cmd: &str) -> (&'a str, &'a str) {
@@ -529,64 +502,64 @@ fn next_arg<'a>(args: &'a [String], i: &mut usize, cmd: &str) -> (&'a str, &'a s
     (flag, require_next(args, i, cmd, flag))
 }
 
+fn next_num<T: FromStr>(args: &[String], i: &mut usize, cmd: &str) -> T {
+    let (flag, val) = next_arg(args, i, cmd);
+    parse_flag_num(cmd, flag, val)
+}
+
 fn bad_input(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
 
-fn write_stdout_bytes(bytes: &[u8]) -> io::Result<()> {
-    let stdout = io::stdout();
-    match stdout.lock().write_all(bytes) {
-        Err(e) if !is_broken_pipe(&e) => Err(e),
-        _ => Ok(()),
-    }
-}
-
-fn write_buffered_stdout(
-    f: impl FnOnce(&mut BufWriter<io::StdoutLock<'_>>) -> io::Result<()>,
-) -> io::Result<()> {
-    let stdout = io::stdout();
-    let mut out = BufWriter::with_capacity(64 * 1024, stdout.lock());
-    match f(&mut out).and_then(|()| out.flush()) {
-        Err(e) if !is_broken_pipe(&e) => Err(e),
-        _ => Ok(()),
-    }
+fn open_cli_mmap() -> io::Result<MmapIndex> {
+    zenfind_core::ensure_cli_search_pool();
+    MmapIndex::open(&preferred_index_path())
 }
 
 fn run_reindex(roots: &[PathBuf]) -> io::Result<()> {
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
 
-    if std::env::var_os("ZENFIND_INDEX").is_none() {
+    let explicit_socket = std::env::var_os("ZENFIND_SOCKET").is_some_and(|v| !v.is_empty());
+    if explicit_socket || std::env::var_os("ZENFIND_INDEX").is_none() {
         let mut abs_roots = Vec::with_capacity(roots.len());
         for r in roots {
             let abs = resolve_abs_cwd(&r.to_string_lossy());
-            if !abs.exists() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("root path does not exist: {}", r.display()),
-                ));
-            }
-            if !abs.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("root path is not a directory: {}", r.display()),
-                ));
-            }
-            abs_roots.push(abs.to_string_lossy().into_owned());
+            let (kind, reason) = match check_existing_dir(&abs) {
+                Ok(()) => {
+                    abs_roots.push(abs.to_string_lossy().into_owned());
+                    continue;
+                }
+                Err(true) => (io::ErrorKind::InvalidInput, "is not a directory"),
+                Err(false) => (io::ErrorKind::NotFound, "does not exist"),
+            };
+            return Err(io::Error::new(
+                kind,
+                format!("root path {reason}: {}", r.display()),
+            ));
         }
-        if let Ok(Response::Ack(msg)) = send_request(
+        match send_request(
             &preferred_socket_path(),
             &Request::Reindex { roots: abs_roots },
             Duration::from_secs(2),
         ) {
-            let _ = write_line_safe(&format!("Triggered live daemon reindex: {msg}"));
-            let _ = write_line_safe("Run `zf --status` to monitor progress.");
-            return Ok(());
+            Ok(Response::Ack(msg)) => {
+                return write_line_safe(&format!(
+                    "Triggered live daemon reindex: {msg}\nRun `zf --status` to monitor progress."
+                ));
+            }
+            Ok(Response::Error(err)) => return Err(io::Error::other(err)),
+            _ => {}
         }
     }
 
+    zenfind_core::configure_thread_pool(if zenfind_core::is_low_ram_host() {
+        8
+    } else {
+        16
+    });
     let dest = user_index_path();
     let t0 = Instant::now();
     let scanned = scan_roots_logged(roots, Duration::from_secs(2), |files, dirs, rate, secs| {
@@ -602,168 +575,397 @@ fn run_reindex(roots: &[PathBuf]) -> io::Result<()> {
     let idx = build_and_write_index(scanned, &dest)?;
     let build_secs = t1.elapsed().as_secs_f64();
 
-    write_line_safe(&format!(
-        "Indexed {} entries ({} folders) across {} root(s) in {:.2}s scan + {:.2}s build",
+    let mut msg = format!(
+        "Indexed {} entries ({} folders) across {} root(s) in {:.2}s scan + {:.2}s build\nIndex file: {} ({})\n",
         format_count(idx.entry_count() as u64),
         format_count(idx.header.dir_count as u64),
         idx.roots.len(),
         scan_secs,
         build_secs,
-    ))?;
-    write_line_safe(&format!(
-        "Index file: {} ({})",
         idx.path.display(),
-        format_bytes(idx.file_size_bytes())
-    ))?;
-    for r in &idx.roots {
-        write_line_safe(&format!(
-            "  - {} ({}, backend: {})",
-            r.path, r.fstype, r.scan_backend
-        ))?;
+        format_bytes(idx.file_size_bytes()),
+    );
+    append_roots(&mut msg, "  - ", "backend: ", &idx.roots);
+    write_line_safe(msg.trim_end_matches('\n'))
+}
+
+fn append_watcher_limit_details(
+    out: &mut String,
+    cap_label: &str,
+    tip_label: &str,
+    w: &WatcherInfo,
+) {
+    let src = if w.watch_limit_source.is_empty() {
+        "auto"
+    } else {
+        w.watch_limit_source.as_str()
+    };
+    if w.watch_cap > 0 || !w.watch_limit_source.is_empty() || w.kernel_max_watches > 0 {
+        let kmax = if w.kernel_max_watches > 0 {
+            format!(
+                ", kernel max: {}",
+                format_count(w.kernel_max_watches as u64)
+            )
+        } else {
+            String::new()
+        };
+        if w.watch_cap > 0 {
+            let _ = writeln!(
+                out,
+                "  {cap_label}{} (source: {src}{kmax})",
+                format_count(w.watch_cap as u64)
+            );
+        } else {
+            let _ = writeln!(out, "  {cap_label}source: {src}{kmax}");
+        }
     }
-    Ok(())
+    if w.watch_cap_hit {
+        let _ = writeln!(
+            out,
+            "  {tip_label}raise or tune live folder cap via `zf --watch-limit <auto|1.8m|2.5m|max>`"
+        );
+    }
+}
+
+fn append_roots(s: &mut String, indent: &str, pfx: &str, roots: &[RootMeta]) {
+    for r in roots {
+        let _ = writeln!(
+            s,
+            "{indent}{} ({}, {pfx}{})",
+            r.path, r.fstype, r.scan_backend
+        );
+    }
+}
+
+fn format_daemon_rss(anon_rss_kib: u64, rss_kib: u64) -> String {
+    if anon_rss_kib > 0 && rss_kib > anon_rss_kib {
+        format!(
+            "{} heap ({} with index cache)",
+            format_bytes(anon_rss_kib * 1024),
+            format_bytes(rss_kib * 1024)
+        )
+    } else {
+        format_bytes(rss_kib * 1024)
+    }
 }
 
 fn run_status(json: bool) -> io::Result<()> {
-    use std::fmt::Write as _;
     let sock = preferred_socket_path();
-    if let Ok(Response::Status(st)) = send_request(&sock, &Request::Status, Duration::from_secs(2))
-    {
+    if let Some(st) = query_daemon_status(&sock, Duration::from_secs(2)) {
         if json {
-            return write_line_safe(&serde_json::to_string_pretty(&st).unwrap());
+            return write_json_pretty!(&st);
         }
+        let state = if st.watcher.active {
+            "active"
+        } else {
+            "inactive"
+        };
+        let live_note = if st.live_delta_entries > 0 || st.live_events_total > 0 {
+            format!(
+                "{} pending live changes, {} events",
+                format_count(st.live_delta_entries as u64),
+                format_count(st.live_events_total)
+            )
+        } else {
+            "0 live changes".into()
+        };
         let mut s = format!(
-            "ZenFind Status (daemon PID {})\n  Index:      {} ({})\n  Entries:    {} total ({} folders, {} live updates)\n  Watcher:    {} ({})\n  Coverage:   {}\n",
+            "ZenFind Status (daemon PID {})\n  Index:      {} ({})\n  Entries:    {} total ({} folders, {live_note})\n  Watcher:    {} ({state})\n  Coverage:   {}\n",
             st.pid,
             st.index_path,
             format_bytes(st.index_bytes),
             format_count(st.entry_count),
             format_count(st.dir_count),
-            format_count(st.live_events_total),
             st.watcher.mode,
-            if st.watcher.active {
-                "active"
-            } else {
-                "inactive"
-            },
             st.watcher.coverage(st.dir_count),
         );
+        append_watcher_limit_details(&mut s, "Watch cap:  ", "Watch tip:  ", &st.watcher);
         if st.indexing_in_progress {
             s.push_str("  Rescan:     running now\n");
         }
+        let rss_str = format_daemon_rss(st.anon_rss_kib, st.rss_kib);
         let _ = writeln!(
             s,
-            "  SIMD Tier:  {}\n  Daemon RSS: {}\n  Built:      {}\n  Roots:",
+            "  SIMD Tier:  {}\n  Daemon RSS: {rss_str}\n  Built:      {}\n  Roots:",
             st.simd_tier,
-            format_bytes(st.rss_kib * 1024),
             format_timestamp(st.built_unix_sec),
         );
-        for r in &st.roots {
-            let _ = writeln!(s, "    - {} ({}, {})", r.path, r.fstype, r.scan_backend);
-        }
+        append_roots(&mut s, "    - ", "", &st.roots);
         return write_line_safe(s.trim_end_matches('\n'));
     }
 
     let idx_path = preferred_index_path();
-    if idx_path.exists() {
-        let idx = MmapIndex::open(&idx_path)?;
-        let mut s = format!(
-            "ZenFind Status (daemon offline — direct mmap mode)\n  Index:     {} ({})\n  Entries:   {} total ({} folders)\n  SIMD Tier: {}\n  Built:     {}\n",
-            idx.path.display(),
-            format_bytes(idx.file_size_bytes()),
-            format_count(idx.entry_count() as u64),
-            format_count(idx.header.dir_count as u64),
-            detect_simd_tier().name(),
-            format_timestamp(idx.header.built_unix_sec),
-        );
-        for r in &idx.roots {
-            let _ = writeln!(s, "    - {} ({}, {})", r.path, r.fstype, r.scan_backend);
+    if !idx_path.exists() {
+        if json {
+            return write_json_pretty!(&serde_json::json!({
+                "daemon_online": false,
+                "index_exists": false,
+                "index_path": idx_path.to_string_lossy(),
+                "simd_tier": detect_simd_tier().name(),
+            }));
         }
-        write_line_safe(s.trim_end_matches('\n'))?;
-    } else {
-        write_line_safe("ZenFind has no index yet. Run `zf --reindex` to build it.")?;
+        return write_line_safe("ZenFind has no index yet. Run `zf --reindex` to build it.");
     }
-    Ok(())
+    let idx = MmapIndex::open(&idx_path)?;
+    if json {
+        return write_json_pretty!(&serde_json::json!({
+            "daemon_online": false,
+            "index_exists": true,
+            "index_path": idx.path.to_string_lossy(),
+            "index_bytes": idx.file_size_bytes(),
+            "entry_count": idx.entry_count(),
+            "dir_count": idx.header.dir_count,
+            "simd_tier": detect_simd_tier().name(),
+            "built_unix_sec": idx.header.built_unix_sec,
+            "roots": idx.roots,
+        }));
+    }
+    let mut s = format!(
+        "ZenFind Status (daemon offline — direct mmap mode)\n  Index:     {} ({})\n  Entries:   {} total ({} folders)\n  SIMD Tier: {}\n  Built:     {}\n",
+        idx.path.display(),
+        format_bytes(idx.file_size_bytes()),
+        format_count(idx.entry_count() as u64),
+        format_count(idx.header.dir_count as u64),
+        detect_simd_tier().name(),
+        format_timestamp(idx.header.built_unix_sec),
+    );
+    append_roots(&mut s, "    - ", "", &idx.roots);
+    write_line_safe(s.trim_end_matches('\n'))
+}
+
+fn has_btrfs_subvolume_root() -> bool {
+    let Ok(raw) = std::fs::read("/proc/self/mountinfo") else {
+        return false;
+    };
+    let info = String::from_utf8_lossy(&raw);
+    info.lines().any(|line| {
+        let Some((left, right)) = line.split_once(" - ") else {
+            return false;
+        };
+        let lf: Vec<&str> = left.split_whitespace().collect();
+        lf.len() >= 5
+            && right.split_whitespace().next() == Some("btrfs")
+            && matches!(lf[4], "/" | "/home")
+            && lf[3] != "/"
+    })
 }
 
 fn run_doctor() -> io::Result<()> {
     let mut s = String::new();
-    use std::fmt::Write as _;
     let _ = writeln!(s, "ZenFind Doctor ({})", env!("CARGO_PKG_VERSION"));
     let _ = writeln!(s, "  SIMD tier:       {}", detect_simd_tier().name());
+    let ram_mib = zenfind_core::system_ram_mib();
+    let default_cap = user_watch_cap_for_ram(usize::MAX, ram_mib, None);
+    let ram_profile = if zenfind_core::is_low_ram_host() {
+        format!(
+            "low-RAM profile (48 MiB soft-cap, {} default watch cap)",
+            format_count(default_cap as u64)
+        )
+    } else {
+        "standard workstation profile (hot lookup tables pinned)".to_string()
+    };
+    let _ = writeln!(
+        s,
+        "  Host memory:     {} ({ram_profile})",
+        format_bytes((ram_mib as u64) * 1024 * 1024)
+    );
     let sock = preferred_socket_path();
-    match send_request(&sock, &Request::Status, Duration::from_secs(2)) {
-        Ok(Response::Status(st)) => {
-            let _ = writeln!(
-                s,
-                "  Daemon:          OK (PID {}, RSS {}, watcher: {})",
-                st.pid,
-                format_bytes(st.rss_kib * 1024),
-                st.watcher.mode,
-            );
-            let _ = writeln!(
-                s,
-                "  Live coverage:   {}",
-                st.watcher.coverage(st.dir_count)
-            );
+    if let Some(st) = query_daemon_status(&sock, Duration::from_secs(2)) {
+        let rss_str = format_daemon_rss(st.anon_rss_kib, st.rss_kib);
+        let deltas = format_count(st.live_delta_entries as u64);
+        let _ = writeln!(
+            s,
+            "  Daemon:          OK (PID {}, {rss_str}, {deltas} live changes, watcher: {})\n  Live coverage:   {}",
+            st.pid,
+            st.watcher.mode,
+            st.watcher.coverage(st.dir_count),
+        );
+        append_watcher_limit_details(
+            &mut s,
+            "Watch limit:     ",
+            "Watch limit tip: ",
+            &st.watcher,
+        );
+        if st.watcher.mode.starts_with("inotify")
+            && !has_btrfs_subvolume_root()
+            && (st.watcher.watch_cap_hit || st.dir_count > 500_000)
+        {
+            s.push_str("  Whole-drive tip: `scripts/install.sh --enable-fanotify` upgrades ext4/XFS user mode to 1 watch/drive\n");
         }
-        _ => {
-            let _ = writeln!(
-                s,
-                "  Daemon:          OFFLINE ({} — start with `zf --daemon`)",
-                sock.display()
-            );
-        }
+    } else {
+        let _ = writeln!(
+            s,
+            "  Daemon:          OFFLINE ({} — start with `zf --daemon`)",
+            sock.display()
+        );
     }
     let idx_path = preferred_index_path();
+    let idx_disp = idx_path.display();
+    let mut index_err: Option<String> = None;
     match MmapIndex::open(&idx_path) {
         Ok(idx) => {
-            let _ = writeln!(
-                s,
-                "  Index file:      OK ({}, {} entries, {})",
-                idx.path.display(),
-                format_count(idx.entry_count() as u64),
-                format_bytes(idx.file_size_bytes())
-            );
+            if !idx.verify_body_checksum() {
+                let _ = writeln!(
+                    s,
+                    "  Index file:      CORRUPT ({idx_disp} — body checksum mismatch; run `zf --reindex`)"
+                );
+                index_err = Some(format!(
+                    "index body checksum mismatch ({idx_disp}); run `zf --reindex`"
+                ));
+            } else if !idx.has_embedded_name_tables() {
+                let _ = writeln!(
+                    s,
+                    "  Index file:      INCOMPLETE ({idx_disp} — missing embedded lookup tables; run `zf --reindex`)"
+                );
+                index_err = Some(format!(
+                    "index missing embedded lookup tables ({idx_disp}); run `zf --reindex`"
+                ));
+            } else {
+                let entries = format_count(idx.entry_count() as u64);
+                let bytes = idx.file_size_bytes();
+                let _ = writeln!(
+                    s,
+                    "  Index file:      OK (embedded tables verified, {idx_disp}, {entries} entries, {})",
+                    format_bytes(bytes)
+                );
+            }
         }
         Err(e) => {
             let _ = writeln!(
                 s,
-                "  Index file:      MISSING/INVALID ({} — {e}; run `zf --reindex`)",
-                idx_path.display()
+                "  Index file:      MISSING/INVALID ({idx_disp} — {e}; run `zf --reindex`)"
             );
+            index_err = Some(format!("index missing or invalid ({idx_disp}): {e}"));
         }
     }
     match find_zengrep_binary() {
         Some((p, label)) => {
             let _ = writeln!(s, "  Content search:  OK ({label} at {})", p.display());
         }
-        None => {
-            let _ = writeln!(
-                s,
-                "  Content search:  NOT INSTALLED (install `zrg` / ZenGrep or `rg` / ripgrep for `content:` search)"
-            );
-        }
+        None => s.push_str(
+            "  Content search:  NOT INSTALLED (install `zrg` / ZenGrep or `rg` / ripgrep for `content:` search)\n",
+        ),
     }
-    if let Ok(max_w) = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches") {
-        let _ = writeln!(s, "  inotify limit:   {} max_user_watches", max_w.trim());
+    let kmax = read_kernel_max_watches();
+    if cfg!(target_os = "linux") && kmax > 0 {
+        let saved = load_saved_watch_limit().unwrap_or_else(|| "auto".into());
+        let _ = writeln!(
+            s,
+            "  inotify limit:   {} max_user_watches (configured source: {saved})",
+            format_count(kmax as u64)
+        );
     }
-    write_line_safe(s.trim_end_matches('\n'))
+    write_line_safe(s.trim_end_matches('\n'))?;
+    if let Some(diag) = index_err {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, diag));
+    }
+    Ok(())
 }
 
-fn start_daemon(roots: &[PathBuf]) -> io::Result<()> {
+fn run_set_watch_limit(spec: &str) -> io::Result<()> {
+    let parsed = parse_watch_limit_spec(spec).unwrap_or_else(die2);
+    save_watch_limit_spec(spec)?;
+    let req = Request::SetWatchLimit {
+        spec: spec.to_string(),
+    };
+    match send_request(&preferred_socket_path(), &req, Duration::from_secs(5)) {
+        Ok(Response::Ack(msg)) => write_line_safe(&msg),
+        Ok(Response::Error(e)) => {
+            eprintln!("zf error: {e}");
+            std::process::exit(1);
+        }
+        Ok(_) => Ok(()),
+        Err(_) => {
+            let eff = resolve_watch_cap(
+                read_kernel_max_watches(),
+                zenfind_core::system_ram_mib(),
+                parsed,
+            );
+            write_line_safe(&format!(
+                "Saved watch limit '{}' ({} folders); will take effect next time zenfindd starts.",
+                spec.trim(),
+                format_count(eff as u64)
+            ))
+        }
+    }
+}
+
+fn resolve_abs_path(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
+    };
+    std::fs::canonicalize(&abs).unwrap_or(abs)
+}
+
+fn apply_cli_excludes_env(excludes: &[PathBuf]) -> io::Result<()> {
+    if excludes.is_empty() {
+        return Ok(());
+    }
+    let resolved: Vec<PathBuf> = excludes.iter().map(|ex| resolve_abs_path(ex)).collect();
+    zenfind_core::scanner::set_cli_excludes(&resolved);
+    let mut paths: Vec<PathBuf> = std::env::var_os("ZENFIND_EXCLUDE")
+        .as_deref()
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    for abs in resolved {
+        if !paths.contains(&abs) {
+            paths.push(abs);
+        }
+    }
+    let joined = std::env::join_paths(&paths).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid --exclude / ZENFIND_EXCLUDE path list: {e}"),
+        )
+    })?;
+    // Called on the single CLI thread before spawning workers or child processes.
+    unsafe { std::env::set_var("ZENFIND_EXCLUDE", joined) };
+    Ok(())
+}
+
+fn start_daemon(roots: &[PathBuf], excludes: &[PathBuf]) -> io::Result<()> {
     let sock = preferred_socket_path();
-    if send_request(&sock, &Request::Status, Duration::from_millis(500)).is_ok() {
+    if query_daemon_status(&sock, Duration::from_millis(500)).is_some() {
         return write_line_safe(&format!(
             "zenfindd is already running on {}",
             sock.display()
         ));
     }
-    let mut cmd = Command::new(sibling_or_path_bin("zenfindd"));
+    let daemon_bin = sibling_or_path_bin("zenfindd");
+    let mut cmd = Command::new(&daemon_bin);
     for r in roots {
         cmd.arg("--root").arg(r);
     }
-    write_line_safe(&format!("Started zenfindd (PID {})", spawn_detached(cmd)?))
+    for ex in excludes {
+        cmd.arg("--exclude").arg(resolve_abs_path(ex));
+    }
+    let mut child = spawn_detached(cmd)?;
+    let pid = child.id();
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "zenfindd exited immediately ({status})"
+                )));
+            }
+            break;
+        }
+        let cur_sock = preferred_socket_path();
+        if cur_sock.exists() && query_daemon_status(&cur_sock, Duration::from_millis(50)).is_some()
+        {
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    write_line_safe(&format!("Started zenfindd (PID {pid})"))
 }
 
 fn stop_daemon() -> io::Result<()> {
@@ -786,12 +988,11 @@ fn launch_gui(query: &str) -> io::Result<()> {
 }
 
 fn run_bench() -> io::Result<()> {
-    let idx_path = preferred_index_path();
-    if !idx_path.exists() {
+    if !preferred_index_path().exists() {
         eprintln!("No index found. Run `zf --reindex` first.");
         std::process::exit(1);
     }
-    let idx = MmapIndex::open(&idx_path)?;
+    let idx = open_cli_mmap()?;
     let queries = [
         ("rare literal", "zengrep"),
         ("multi-word AND", "cargo toml"),
@@ -809,26 +1010,21 @@ fn run_bench() -> io::Result<()> {
         format_bytes(idx.file_size_bytes()),
         detect_simd_tier().name(),
     ))?;
-    let _ = execute_mmap_search(
-        &idx,
-        &ParsedQuery::parse("cargo"),
-        &SearchOptions::default(),
-    );
+    let def = SearchOptions::default();
+    let _ = execute_mmap_search(&idx, &ParsedQuery::parse("cargo"), &def);
 
+    let opts = SearchOptions { limit: 50, ..def };
     for (label, q) in queries {
         let parsed = ParsedQuery::parse(q);
-        let opts = SearchOptions {
-            limit: 50,
-            ..Default::default()
-        };
-        let mut times = Vec::with_capacity(5);
+        let mut times = [0u64; 5];
         let mut total_matches = 0;
-        for _ in 0..5 {
+        for slot in &mut times {
             let r = execute_mmap_search(&idx, &parsed, &opts);
-            times.push(r.elapsed_us);
+            *slot = r.elapsed_us;
             total_matches = r.total_matches;
         }
         times.sort_unstable();
+        idx.release_cold_pages();
         write_line_safe(&format!(
             "  {:<22} {:<28} {:>10} matches   {:>6.2} ms median",
             label,
@@ -838,254 +1034,414 @@ fn run_bench() -> io::Result<()> {
         ))?;
     }
     write_line_safe(&format!(
-        "  Client peak RSS: {}",
-        format_bytes(current_rss_kib() * 1024)
+        "  Client RSS:      {} live after cold-page trim (peak HWM {})",
+        format_bytes(current_rss_kib() * 1024),
+        format_bytes(current_hwm_kib() * 1024),
     ))
 }
 
 fn compose_cli_query(opts: &CliOpts) -> (String, QueryModes) {
-    let raw_user_q = opts.query_parts.join(" ");
-    let mut eff_modes = opts.modes;
-    let user_q = if eff_modes.regex_mode && !opts.filter_parts.is_empty() {
-        eff_modes.regex_mode = false;
-        let trimmed = raw_user_q.trim();
-        if trimmed.is_empty() {
-            String::new()
-        } else {
-            format!("regex:\"{}\"", escape_query_quotes(trimmed))
+    let raw = opts.query_parts.join(" ");
+    let mut modes = opts.modes;
+    let user_q = if modes.regex_mode && (raw.trim().is_empty() || !opts.filter_parts.is_empty()) {
+        modes.regex_mode = false;
+        match raw.trim() {
+            "" => String::new(),
+            t => quoted("regex", t),
         }
-    } else if eff_modes.regex_mode && raw_user_q.trim().is_empty() {
-        eff_modes.regex_mode = false;
-        String::new()
     } else {
-        raw_user_q
+        raw
     };
-    let filter_refs: Vec<&str> = opts.filter_parts.iter().map(String::as_str).collect();
-    (compose_filtered_query(&user_q, &filter_refs), eff_modes)
+    let refs: Vec<&str> = opts.filter_parts.iter().map(String::as_str).collect();
+    (compose_filtered_query(&user_q, &refs), modes)
 }
 
-fn run_search(opts: &CliOpts) -> io::Result<()> {
-    let (raw_query, eff_modes) = compose_cli_query(opts);
-    let parsed = ParsedQuery::parse_with_modes(&raw_query, eff_modes);
-    if let Some(ref err) = parsed.error {
-        return Err(bad_input(err.clone()));
+#[inline]
+fn query_may_have_content(raw_query: &str, modes: QueryModes) -> bool {
+    let b = raw_query.as_bytes();
+    !modes.regex_mode
+        && (b.windows(8).any(|w| w.eq_ignore_ascii_case(b"content:"))
+            || b.windows(4).any(|w| w.eq_ignore_ascii_case(b"zrg:")))
+}
+
+fn collect_search_in_scopes(opts: &CliOpts) -> Vec<PathBuf> {
+    let mut scopes = opts.in_scopes.clone();
+    if opts.modes.regex_mode {
+        return scopes;
     }
-    let effective_limit = if opts.count_only {
-        0
-    } else if opts.limit == 0 {
-        usize::MAX / 2
-    } else {
-        opts.limit
-    };
-
-    if let Some(ref content_pat) = parsed.content_pattern {
-        let unbounded_count = opts.count_only && !opts.explicit_limit;
-        let max_hits = if unbounded_count || opts.limit == 0 {
-            100_000
-        } else {
-            opts.limit.max(1)
-        };
-        let per_file = if unbounded_count || opts.limit == 0 {
-            100_000
-        } else {
-            5
-        };
-        let sock = preferred_socket_path();
-        let candidate_cap = if opts.count_only { 2_000 } else { 1_000 };
-        let content_res = if !opts.direct_mmap {
-            match send_request(
-                &sock,
-                &Request::ContentSearch {
-                    query: raw_query.clone(),
-                    modes: eff_modes,
-                    pattern: content_pat.clone(),
-                    case_sensitive: parsed.modes.match_case,
-                    max_files: candidate_cap,
-                    max_hits,
-                    max_hits_per_file: Some(per_file),
-                    include_hidden: opts.include_hidden,
-                    skip_ignored: opts.skip_ignored,
-                },
-                Duration::from_secs(10),
-            ) {
-                Ok(Response::Content(c)) => Some(c),
-                Err(e) => {
-                    if sock.exists()
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::TimedOut
-                                | io::ErrorKind::WouldBlock
-                                | io::ErrorKind::UnexpectedEof
-                        )
-                    {
-                        eprintln!(
-                            "zf: zenfindd content request timed out ({e}); falling back to offline index"
-                        );
-                    }
-                    None
+    for part in &opts.query_parts {
+        let mut rest = part.as_str();
+        while let Some(pos) = rest.to_ascii_lowercase().find("in:") {
+            let prev_ok =
+                pos == 0 || matches!(rest.as_bytes()[pos - 1], b' ' | b'\t' | b'<' | b'(' | b'|');
+            rest = &rest[pos + 3..];
+            if !prev_ok {
+                continue;
+            }
+            let raw_dir = if let Some(q) = rest.strip_prefix('"') {
+                let end = q.find('"').unwrap_or(q.len());
+                let s = &q[..end];
+                rest = &q[(end + usize::from(end < q.len()))..];
+                s
+            } else {
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || matches!(c, '>' | ')' | '|'))
+                    .unwrap_or(rest.len());
+                let s = &rest[..end];
+                rest = &rest[end..];
+                s
+            };
+            let trimmed = raw_dir.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let expanded = if let Some(sub) = trimmed.strip_prefix("~/") {
+                match zenfind_core::paths::home_dir() {
+                    Some(h) => h.join(sub).to_string_lossy().into_owned(),
+                    None => continue,
                 }
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        let res = match content_res {
-            Some(c) => c,
-            None => {
-                let idx = MmapIndex::open(&preferred_index_path())?;
-                search_indexed_contents(
-                    &idx,
-                    None,
-                    &parsed,
-                    content_pat,
-                    parsed.modes.match_case,
-                    opts.include_hidden,
-                    opts.skip_ignored,
-                    candidate_cap,
-                    per_file,
-                    max_hits,
-                )?
-            }
-        };
-
-        if opts.count_only {
-            if res.truncated {
-                eprintln!(
-                    "zf note: content search capped at {} candidate files ({} hits counted); narrow filename or folder filters for exact exhaustive counts",
-                    res.searched_files,
-                    res.hits.len()
-                );
-            }
-            return write_line_safe(&res.hits.len().to_string());
-        }
-        if opts.json {
-            return write_line_safe(&serde_json::to_string_pretty(&res).unwrap());
-        }
-        let escape_tty = !opts.print0 && io::stdout().is_terminal();
-        write_buffered_stdout(|out| {
-            if opts.jsonl {
-                for hit in &res.hits {
-                    serde_json::to_writer(&mut *out, hit)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    out.write_all(b"\n")?;
-                }
-            } else if opts.print0 {
-                for hit in &res.hits {
-                    out.write_all(hit.path.as_bytes())?;
-                    out.write_all(b"\0")?;
+            } else if trimmed == "~" {
+                match zenfind_core::paths::home_dir() {
+                    Some(h) => h.to_string_lossy().into_owned(),
+                    None => continue,
                 }
             } else {
-                for hit in &res.hits {
-                    let p = if escape_tty {
-                        zenfind_core::escape_tty_str(&hit.path)
-                    } else {
-                        std::borrow::Cow::Borrowed(hit.path.as_str())
-                    };
-                    let txt = if escape_tty {
-                        zenfind_core::escape_tty_str(&hit.line_text)
-                    } else {
-                        std::borrow::Cow::Borrowed(hit.line_text.as_str())
-                    };
-                    writeln!(out, "{p}:{}: {txt}", hit.line_number)?;
+                trimmed.to_string()
+            };
+            let abs = resolve_abs_cwd(&expanded);
+            if !scopes.contains(&abs) {
+                scopes.push(abs);
+            }
+        }
+    }
+    scopes
+}
+
+/// The engine gives up on a content search after 15 seconds and still answers with what it found, so
+/// waiting less than that would throw the answer away and search all over again.
+const CONTENT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Search file contents and return a `grep`-style exit code: 0 for a hit, 1 when everything was
+/// searched without one, 2 when a cap stopped the search before any hit (absence was not proven).
+fn run_content_search(
+    opts: &CliOpts,
+    raw_query: &str,
+    eff_modes: QueryModes,
+    parsed: &ParsedQuery,
+    content_pat: &str,
+) -> io::Result<i32> {
+    let unbounded = (opts.count_only && !opts.explicit_limit) || opts.limit == 0;
+    let max_hits = if unbounded || (opts.files_with_matches && !opts.explicit_limit) {
+        100_000
+    } else {
+        opts.limit.max(1)
+    };
+    let per_file = if opts.files_with_matches {
+        1
+    } else if unbounded || opts.explicit_limit {
+        max_hits
+    } else {
+        5
+    };
+    let candidate_cap = if opts.count_only { 2_000 } else { 1_000 };
+    // Build output is newer than the sources, so it would use up the cap before they are reached.
+    let skip_ignored = opts.skip_ignored.unwrap_or(true);
+    let sock = preferred_socket_path();
+    let req = Request::ContentSearch {
+        query: raw_query.to_string(),
+        modes: eff_modes,
+        pattern: content_pat.to_string(),
+        case_sensitive: parsed.modes.match_case,
+        max_files: candidate_cap,
+        max_hits,
+        max_hits_per_file: Some(per_file),
+        include_hidden: opts.include_hidden,
+        skip_ignored,
+    };
+    let is_timeout = |k| {
+        matches!(
+            k,
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::UnexpectedEof
+        )
+    };
+    let content_res = (!opts.direct_mmap)
+        .then(|| match send_request(&sock, &req, CONTENT_TIMEOUT) {
+            Ok(Response::Content(c)) => Some(c),
+            Err(e) if sock.exists() && is_timeout(e.kind()) => {
+                eprintln!(
+                    "zf: zenfindd content request timed out ({e}); falling back to offline index"
+                );
+                None
+            }
+            _ => None,
+        })
+        .flatten();
+
+    let tag = if content_res.is_some() {
+        "daemon_content"
+    } else {
+        "direct_content"
+    };
+    let res = match content_res {
+        Some(c) => c,
+        None => {
+            let idx = open_cli_mmap()?;
+            search_indexed_contents(
+                &idx,
+                None,
+                parsed,
+                content_pat,
+                parsed.modes.match_case,
+                opts.include_hidden,
+                skip_ignored,
+                candidate_cap,
+                per_file,
+                max_hits,
+            )?
+        }
+    };
+    record_event("zf", tag, res.elapsed_us, res.hits.len() as u64);
+    if res.searched_files == 0 {
+        // No file reached the engine, so nothing has checked the pattern yet. This build of `regex`
+        // lacks some Unicode tables that `zrg`/`rg` have; those errors do not make a pattern invalid.
+        if let Err(regex::Error::Syntax(msg)) = regex::bytes::Regex::new(content_pat)
+            && !msg.contains("Unicode")
+        {
+            return Err(bad_input(format!("invalid regex: {msg}")));
+        }
+        // `grep PATTERN DIR` habit: here a bare term filters file names, so a folder never matches.
+        if let Some(term) = opts.query_parts.iter().find(|t| {
+            !t.starts_with(['-', '!'])
+                && !t.contains(':')
+                && (t.contains('/') || Path::new(t.as_str()).is_dir())
+        }) {
+            eprintln!(
+                "zf: 0 files matched the filename query '{term}'; to search inside that folder use --in {term}"
+            );
+            return Ok(2);
+        }
+        let scopes = collect_search_in_scopes(opts);
+        warn_if_unindexed("zf", &scopes);
+    }
+    let eff_truncated = if opts.files_with_matches {
+        res.files_truncated
+    } else {
+        res.truncated
+    };
+    let exit_code = match (res.hits.is_empty(), eff_truncated) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
+    };
+
+    if opts.count_only {
+        if res.truncated {
+            eprintln!(
+                "zf note: content search capped at {} candidate files ({} hits counted); narrow filename or folder filters for exact exhaustive counts",
+                res.searched_files,
+                res.hits.len()
+            );
+        }
+        return write_line_safe(&res.hits.len().to_string()).map(|()| exit_code);
+    }
+    if opts.json {
+        return write_json_pretty!(&res).map(|()| exit_code);
+    }
+    let cap_note = if !eff_truncated {
+        ""
+    } else if res.searched_files >= candidate_cap || res.hits.is_empty() {
+        " [capped at 1,000 candidate files — narrow filename or folder filters]"
+    } else {
+        " [capped — pass -n N for more matches]"
+    };
+    let escape_tty = !opts.print0 && io::stdout().is_terminal();
+    if opts.files_with_matches {
+        write_buffered_stdout(|out| {
+            let mut last_path = "";
+            for hit in &res.hits {
+                if hit.path == last_path {
+                    continue;
+                }
+                last_path = &hit.path;
+                if opts.print0 {
+                    out.write_all(hit.path.as_bytes())?;
+                    out.write_all(b"\0")?;
+                } else {
+                    writeln!(out, "{}", maybe_escape_tty(&hit.path, escape_tty))?;
                 }
             }
             Ok(())
         })?;
-        let cap_note = if res.truncated {
-            " [capped — pass -n N for more matches or narrow filename filters if >1,000 candidate files match]"
-        } else {
-            ""
-        };
-        eprintln!(
-            "({} content hits across {} searched / {} matched files via {} in {:.2} ms{cap_note})",
-            res.hits.len(),
-            res.searched_files,
-            res.matched_files,
-            res.engine,
-            res.elapsed_us as f64 / 1000.0
-        );
-        return Ok(());
+        if eff_truncated {
+            eprintln!("zf note: content search{cap_note}");
+        }
+        return Ok(exit_code);
     }
+    write_buffered_stdout(|out| {
+        for hit in &res.hits {
+            if opts.jsonl {
+                write_jsonl_line!(out, hit)?;
+            } else if opts.print0 {
+                out.write_all(hit.path.as_bytes())?;
+                out.write_all(b"\0")?;
+            } else {
+                let (p, l) = (
+                    maybe_escape_tty(&hit.path, escape_tty),
+                    maybe_escape_tty(&hit.line_text, escape_tty),
+                );
+                writeln!(out, "{p}:{}: {l}", hit.line_number)?;
+            }
+        }
+        Ok(())
+    })?;
+    eprintln!(
+        "({} content hits across {} searched / {} matched files via {} in {:.2} ms{cap_note})",
+        res.hits.len(),
+        res.searched_files,
+        res.matched_files,
+        res.engine,
+        res.elapsed_us as f64 / 1000.0
+    );
+    Ok(exit_code)
+}
 
-    let search_opts = SearchOptions {
-        sort: opts.sort,
-        limit: effective_limit,
-        offset: opts.offset,
-        include_hidden: opts.include_hidden,
-        skip_ignored: opts.skip_ignored,
-    };
-
-    let rel_prefix = if opts.relative {
-        std::env::current_dir()
-            .ok()
-            .and_then(|c| c.canonicalize().ok().or(Some(c)))
-            .map(|c| format!("{}/", c.to_string_lossy().trim_end_matches('/')))
+/// Run a search and return the process exit code. A filename search is 0 even without matches;
+/// a content search follows `grep` (see [`run_content_search`]).
+fn run_search(opts: &CliOpts) -> io::Result<i32> {
+    let (raw_query, eff_modes) = compose_cli_query(opts);
+    // Only parse/compile regexes client-side when bypassing the daemon (`--direct`) or when the
+    // query may specify `content:`/`zrg:` — normal daemon searches compile once in `zenfindd`.
+    let pre_parsed = if opts.direct_mmap || query_may_have_content(&raw_query, eff_modes) {
+        let pq = ParsedQuery::parse_with_modes(&raw_query, eff_modes);
+        if let Some(err) = pq.error {
+            return Err(bad_input(err));
+        }
+        Some(pq)
     } else {
         None
     };
 
-    let need_rich = opts.json || opts.jsonl || opts.csv || opts.long_fmt;
-    if !need_rich {
-        let resp = if !opts.direct_mmap {
-            query_raw_paths_or_local(&raw_query, eff_modes, &search_opts)?
+    if let Some((parsed, content_pat)) = pre_parsed
+        .as_ref()
+        .and_then(|pq| pq.content_pattern.as_deref().map(|cp| (pq, cp)))
+    {
+        return run_content_search(opts, &raw_query, eff_modes, parsed, content_pat);
+    }
+
+    let search_opts = SearchOptions {
+        sort: opts.sort.unwrap_or(SortBy::Relevance),
+        limit: if opts.count_only {
+            0
+        } else if opts.limit == 0 {
+            usize::MAX / 2
         } else {
-            let idx = MmapIndex::open(&preferred_index_path())?;
-            execute_mmap_paths_raw(&idx, &parsed, &search_opts).into()
-        };
-        record_event("zf", "daemon_paths", resp.elapsed_us, resp.total_matches);
-        if opts.count_only {
-            return write_line_safe(&resp.total_matches.to_string());
+            opts.limit
+        },
+        offset: opts.offset,
+        include_hidden: opts.include_hidden,
+        skip_ignored: opts.skip_ignored.unwrap_or(false),
+    };
+
+    let rel_prefix = opts
+        .relative
+        .then(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|c| dir_slash_prefix(&zenfind_core::paths::canonicalize(&c).unwrap_or(c)))
+        })
+        .flatten();
+
+    let finish_search = |tag: &str, ok: bool, shown: u64, total: u64, us: u64| {
+        record_event("zf", tag, us, total);
+        if ok && opts.summary {
+            eprintln!(
+                "[zenfind] showing {} of {} matches in {:.2} ms",
+                format_count(shown),
+                format_count(total),
+                us as f64 / 1000.0
+            );
         }
-        let completed = write_raw_paths(
+    };
+
+    let warn_empty_scope = |total: u64| {
+        if total == 0 {
+            let scopes = collect_search_in_scopes(opts);
+            warn_if_unindexed("zf", &scopes);
+        }
+    };
+
+    let direct = match pre_parsed.as_ref().filter(|_| opts.direct_mmap) {
+        Some(parsed) => Some((open_cli_mmap()?, parsed)),
+        None => None,
+    };
+
+    if !(opts.json || opts.jsonl || opts.csv || opts.long_fmt) {
+        let (resp, tag) = match direct {
+            Some((ref idx, parsed)) => (
+                Listing::of_index(
+                    idx,
+                    parsed,
+                    &search_opts,
+                    Encoding::Paths { dir_slash: false },
+                )
+                .into(),
+                "direct_paths",
+            ),
+            None => {
+                let resp = query_raw_paths_or_local(&raw_query, eff_modes, &search_opts)?;
+                let tag = resp.mode("daemon_paths", "offline_paths");
+                (resp, tag)
+            }
+        };
+        warn_empty_scope(resp.total_matches);
+        if opts.count_only {
+            let res = write_line_safe(&resp.total_matches.to_string());
+            record_event("zf", tag, resp.elapsed_us, resp.total_matches);
+            return res.map(|()| 0);
+        }
+        let ok = write_raw_paths(
             resp.chunks,
             rel_prefix.as_deref().map(str::as_bytes),
             opts.print0,
         )?;
-        if completed && opts.summary {
-            eprintln!(
-                "[zenfind] showing {} of {} matches in {:.2} ms",
-                format_count(resp.count as u64),
-                format_count(resp.total_matches),
-                resp.elapsed_us as f64 / 1000.0
-            );
-        }
-        return Ok(());
-    }
-
-    let resp = if !opts.direct_mmap {
-        query_daemon_or_local(&raw_query, eff_modes, &search_opts)?
-    } else {
-        let idx = MmapIndex::open(&preferred_index_path())?;
-        execute_mmap_search(&idx, &parsed, &search_opts)
-    };
-    record_event("zf", "daemon_query", resp.elapsed_us, resp.total_matches);
-
-    if opts.json {
-        return write_line_safe(&serde_json::to_string_pretty(&resp).unwrap());
-    }
-
-    let completed = write_rich_hits(&resp.hits, rel_prefix.as_deref(), opts.jsonl, opts.csv)?;
-    if completed && opts.summary {
-        eprintln!(
-            "[zenfind] showing {} of {} matches in {:.2} ms",
-            format_count(resp.hits.len() as u64),
-            format_count(resp.total_matches),
-            resp.elapsed_us as f64 / 1000.0
+        finish_search(
+            tag,
+            ok,
+            resp.count as u64,
+            resp.total_matches,
+            resp.elapsed_us,
         );
+        return Ok(0);
     }
-    Ok(())
+
+    let (resp, tag): (RawStream, _) = match direct {
+        Some((ref idx, parsed)) => (
+            Listing::of_index(idx, parsed, &search_opts, Encoding::Hits).into(),
+            "direct_query",
+        ),
+        None => {
+            let resp = query_raw_hits_or_local(&raw_query, eff_modes, &search_opts)?;
+            let tag = resp.mode("daemon_query", "offline_query");
+            (resp, tag)
+        }
+    };
+    let (shown, total, us) = (resp.count as u64, resp.total_matches, resp.elapsed_us);
+    warn_empty_scope(total);
+    if opts.json {
+        let res = write_streaming_json(resp);
+        record_event("zf", tag, us, total);
+        return res.map(|()| 0);
+    }
+    let ok = write_rich_hits(resp.chunks, rel_prefix.as_deref(), opts.jsonl, opts.csv)?;
+    finish_search(tag, ok, shown, total, us);
+    Ok(0)
 }
 
 fn run_tree_subcommand(args: &[String]) -> io::Result<()> {
     let mut target = resolve_abs_cwd(".");
-    let mut max_depth = 3usize;
-    let mut include_hidden = false;
-    let mut skip_ignored = true;
-    let mut dirs_only = false;
-    let mut show_sizes = false;
-    let mut max_entries = 500usize;
-    let mut allow_root = false;
+    let (mut max_depth, mut max_entries) = (3usize, 500usize);
+    let (mut include_hidden, mut skip_ignored) = (false, true);
+    let (mut dirs_only, mut show_sizes, mut allow_root) = (false, false, false);
 
     let mut i = 0;
     while i < args.len() {
@@ -1097,8 +1453,7 @@ fn run_tree_subcommand(args: &[String]) -> io::Result<()> {
                 );
             }
             "-L" | "--level" => {
-                let (flag, val) = next_arg(args, &mut i, "zf tree");
-                max_depth = parse_flag_num::<usize>("zf tree", flag, val).clamp(1, 20);
+                max_depth = next_num::<usize>(args, &mut i, "zf tree").clamp(1, 20);
             }
             "-a" | "--all" => include_hidden = true,
             "-I" | "--no-ignore" => skip_ignored = false,
@@ -1106,14 +1461,9 @@ fn run_tree_subcommand(args: &[String]) -> io::Result<()> {
             "--sizes" => show_sizes = true,
             "--allow-root" => allow_root = true,
             "-n" | "--max-entries" => {
-                let (flag, val) = next_arg(args, &mut i, "zf tree");
-                max_entries = parse_flag_num::<usize>("zf tree", flag, val).clamp(1, 50_000);
+                max_entries = next_num::<usize>(args, &mut i, "zf tree").clamp(1, 50_000);
             }
-            p if !p.starts_with('-') => {
-                let abs = resolve_abs_cwd(p);
-                ensure_existing_dir(p, &abs).map_err(bad_input)?;
-                target = abs;
-            }
+            p if !p.starts_with('-') => target = resolve_existing_dir(p).map_err(bad_input)?,
             other => return Err(bad_input(format!("unknown option: {other}"))),
         }
         i += 1;
@@ -1128,9 +1478,8 @@ fn run_tree_subcommand(args: &[String]) -> io::Result<()> {
         );
     }
 
-    let dir_s = target.to_string_lossy().to_string();
     let (rendered, dirs, files, truncated, elapsed_us) = tree_daemon_or_local(
-        &dir_s,
+        &target.to_string_lossy(),
         max_depth,
         include_hidden,
         skip_ignored,
@@ -1138,41 +1487,29 @@ fn run_tree_subcommand(args: &[String]) -> io::Result<()> {
         show_sizes,
         max_entries,
     )?;
+    record_event(
+        "zf",
+        "daemon_tree",
+        elapsed_us,
+        (dirs as u64).saturating_add(files as u64),
+    );
 
-    if io::stdout().is_terminal() {
-        let mut safe_tree = String::with_capacity(rendered.len());
-        for line in rendered.split_inclusive('\n') {
-            if let Some(body) = line.strip_suffix('\n') {
-                safe_tree.push_str(&zenfind_core::escape_tty_str(body));
-                safe_tree.push('\n');
-            } else {
-                safe_tree.push_str(&zenfind_core::escape_tty_str(line));
-            }
-        }
-        write_stdout_bytes(safe_tree.as_bytes())?;
-    } else {
-        write_stdout_bytes(rendered.as_bytes())?;
-    }
+    write_tty_safe_str(&rendered)?;
     if truncated {
         eprintln!(
             "[zenfind tree] capped at {max_entries} entries (pass -n N or -L depth to adjust)"
         );
     }
-    let footer = format!(
-        "\n{} directories, {} files (cached in {:.2} ms)\n",
-        dirs,
-        files,
+    write_line_safe(&format!(
+        "\n{dirs} directories, {files} files (cached in {:.2} ms)",
         elapsed_us as f64 / 1000.0
-    );
-    write_stdout_bytes(footer.as_bytes())
+    ))
 }
 
 fn run_stats_subcommand(args: &[String]) -> io::Result<()> {
     let mut target = resolve_abs_cwd(".");
-    let mut include_hidden = false;
-    let mut skip_ignored = true;
+    let (mut include_hidden, mut skip_ignored, mut json) = (false, true, false);
     let mut top_n = 10usize;
-    let mut json = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1187,36 +1524,31 @@ fn run_stats_subcommand(args: &[String]) -> io::Result<()> {
             "-a" | "--all" => include_hidden = true,
             "-I" | "--no-ignore" => skip_ignored = false,
             "--json" => json = true,
-            "-n" | "--top" => {
-                let flag = args[i].as_str();
-                let val = require_next(args, &mut i, "zf stats", flag);
-                top_n = parse_flag_num::<usize>("zf stats", flag, val).clamp(1, 100);
-            }
-            p if !p.starts_with('-') => {
-                let abs = resolve_abs_cwd(p);
-                ensure_existing_dir(p, &abs).map_err(bad_input)?;
-                target = abs;
-            }
+            "-n" | "--top" => top_n = next_num::<usize>(args, &mut i, "zf stats").clamp(1, 100),
+            p if !p.starts_with('-') => target = resolve_existing_dir(p).map_err(bad_input)?,
             other => return Err(bad_input(format!("unknown option: {other}"))),
         }
         i += 1;
     }
 
-    let dir_s = target.to_string_lossy().to_string();
-    let st = stats_daemon_or_local(&dir_s, include_hidden, skip_ignored, top_n)?;
+    let st = stats_daemon_or_local(
+        &target.to_string_lossy(),
+        include_hidden,
+        skip_ignored,
+        top_n,
+    )?;
     record_event("zf", "daemon_stats", st.elapsed_us, st.total_files);
     if json {
-        return write_line_safe(&serde_json::to_string_pretty(&st).unwrap());
+        return write_json_pretty!(&st);
     }
 
-    let prefix = format!("{}/", st.path.trim_end_matches('/'));
+    let prefix = dir_slash_prefix(Path::new(&st.path));
     let scope_note = if st.skipped_ignored {
         "skipping ignored caches; pass -I for all"
     } else {
         "including ignored caches"
     };
     let mut out = String::with_capacity(2048);
-    use std::fmt::Write as _;
     let _ = writeln!(
         out,
         "{}  —  {} files, {} folders, {}  ({:.2} ms, {scope_note})",
@@ -1229,72 +1561,50 @@ fn run_stats_subcommand(args: &[String]) -> io::Result<()> {
 
     if !st.top_subdirs.is_empty() {
         out.push_str("\nTop Subdirectories:\n");
+        let denom = st.total_bytes.max(1) as f64;
         for s in &st.top_subdirs {
             let pct = if st.total_bytes > 0 {
-                (s.bytes as f64 * 100.0) / (st.total_bytes as f64)
+                (s.bytes as f64 * 100.0) / denom
             } else {
                 0.0
             };
-            let _ = writeln!(
-                out,
-                "  {:>9} ({:>4.1}%)  {:>8} files  {}/",
-                format_bytes(s.bytes),
-                pct,
-                format_count(s.files),
-                s.name
-            );
+            let (sz, fc) = (format_bytes(s.bytes), format_count(s.files));
+            let _ = writeln!(out, "  {sz:>9} ({pct:>4.1}%)  {fc:>8} files  {}/", s.name);
         }
     }
 
     if !st.top_extensions.is_empty() {
         out.push_str("\nTop Extensions:\n");
         for e in &st.top_extensions {
-            let _ = writeln!(
-                out,
-                "  {:>12}  {:>9} files  {:>9}",
-                e.ext,
-                format_count(e.files),
-                format_bytes(e.bytes)
-            );
+            let (fc, sz) = (format_count(e.files), format_bytes(e.bytes));
+            let _ = writeln!(out, "  {:>12}  {fc:>9} files  {sz:>9}", e.ext);
         }
     }
 
+    fn rel_disp<'a>(p: &'a str, prefix: &str) -> &'a str {
+        p.strip_prefix(prefix).unwrap_or(p)
+    }
     if !st.largest_files.is_empty() {
         out.push_str("\nLargest Files:\n");
         for f in st.largest_files.iter().take(5.min(top_n)) {
-            let disp = f.path.strip_prefix(&prefix).unwrap_or(&f.path);
-            let _ = writeln!(out, "  {:>9}  {}", format_bytes(f.size), disp);
+            let _ = writeln!(
+                out,
+                "  {:>9}  {}",
+                format_bytes(f.size),
+                rel_disp(&f.path, &prefix)
+            );
         }
     }
 
     if !st.newest_files.is_empty() {
         out.push_str("\nRecently Modified:\n");
         for f in st.newest_files.iter().take(5.min(top_n)) {
-            let disp = f.path.strip_prefix(&prefix).unwrap_or(&f.path);
-            let _ = writeln!(
-                out,
-                "  {:>8}  {:>9}  {}",
-                format_relative_age(f.mtime_sec),
-                format_bytes(f.size),
-                disp
-            );
+            let (age, sz) = (format_relative_age(f.mtime_sec), format_bytes(f.size));
+            let _ = writeln!(out, "  {age:>8}  {sz:>9}  {}", rel_disp(&f.path, &prefix));
         }
     }
 
-    if io::stdout().is_terminal() {
-        let mut safe_out = String::with_capacity(out.len());
-        for line in out.split_inclusive('\n') {
-            if let Some(body) = line.strip_suffix('\n') {
-                safe_out.push_str(&zenfind_core::escape_tty_str(body));
-                safe_out.push('\n');
-            } else {
-                safe_out.push_str(&zenfind_core::escape_tty_str(line));
-            }
-        }
-        write_stdout_bytes(safe_out.as_bytes())
-    } else {
-        write_stdout_bytes(out.as_bytes())
-    }
+    write_tty_safe_str(&out)
 }
 
 fn run_recent_subcommand(args: &[String]) -> io::Result<()> {
@@ -1302,11 +1612,8 @@ fn run_recent_subcommand(args: &[String]) -> io::Result<()> {
     let mut limit = 25usize;
     let mut within = "24h".to_string();
     let mut exts: Vec<String> = Vec::new();
-    let mut include_hidden = false;
-    let mut skip_ignored = true;
-    let mut json = false;
-    let mut jsonl = false;
-    let mut relative = false;
+    let (mut include_hidden, mut skip_ignored) = (false, true);
+    let (mut json, mut jsonl, mut relative) = (false, false, false);
 
     let mut i = 0;
     while i < args.len() {
@@ -1323,8 +1630,8 @@ fn run_recent_subcommand(args: &[String]) -> io::Result<()> {
             "--jsonl" => jsonl = true,
             "--rel" | "--relative" => relative = true,
             "-n" | "--limit" => {
-                let (flag, val) = next_arg(args, &mut i, "zf recent");
-                limit = parse_flag_num::<usize>("zf recent", flag, val).clamp(1, 50_000);
+                let raw = next_num::<usize>(args, &mut i, "zf recent");
+                limit = if raw == 0 { 50_000 } else { raw.min(50_000) };
             }
             "--within" | "-w" => {
                 within = next_arg(args, &mut i, "zf recent")
@@ -1333,19 +1640,13 @@ fn run_recent_subcommand(args: &[String]) -> io::Result<()> {
                     .to_ascii_lowercase();
             }
             "-e" | "--ext" => {
-                let clean = next_arg(args, &mut i, "zf recent")
-                    .1
-                    .trim_start_matches('.')
-                    .to_ascii_lowercase();
+                let raw = next_arg(args, &mut i, "zf recent").1;
+                let clean = raw.trim_start_matches('.').to_ascii_lowercase();
                 if !clean.is_empty() {
                     exts.push(clean);
                 }
             }
-            p if !p.starts_with('-') => {
-                let abs = resolve_abs_cwd(p);
-                ensure_existing_dir(p, &abs).map_err(bad_input)?;
-                target = Some(abs);
-            }
+            p if !p.starts_with('-') => target = Some(resolve_existing_dir(p).map_err(bad_input)?),
             other => return Err(bad_input(format!("unknown option: {other}"))),
         }
         i += 1;
@@ -1358,14 +1659,14 @@ fn run_recent_subcommand(args: &[String]) -> io::Result<()> {
     if let Some(ref dir) = target {
         let ds = dir.to_string_lossy();
         if ds != "/" {
-            terms.push(format!("in:\"{}\"", escape_query_quotes(&ds)));
+            terms.push(quoted("in", &ds));
         }
     }
     if !exts.is_empty() {
         terms.push(format!("ext:{}", exts.join(";")));
     }
 
-    let resp = query_daemon_or_local(
+    let resp = query_raw_hits_or_local(
         &terms.join(" "),
         QueryModes::default(),
         &SearchOptions {
@@ -1376,42 +1677,33 @@ fn run_recent_subcommand(args: &[String]) -> io::Result<()> {
             skip_ignored,
         },
     )?;
+    let tag = resp.mode("daemon_recent", "offline_recent");
+    record_event("zf", tag, resp.elapsed_us, resp.total_matches);
 
     if json {
-        return write_line_safe(&serde_json::to_string_pretty(&resp).unwrap());
+        return write_streaming_json(resp);
     }
-    let rel_prefix = if relative {
-        target
-            .or_else(|| std::env::current_dir().ok())
-            .map(|c| format!("{}/", c.to_string_lossy().trim_end_matches('/')))
-    } else {
-        None
-    };
+    if jsonl {
+        return write_rich_hits(resp.chunks, None, true, false).map(|_| ());
+    }
+    let rel_prefix = relative
+        .then(|| {
+            target
+                .or_else(|| std::env::current_dir().ok())
+                .map(|c| dir_slash_prefix(&c))
+        })
+        .flatten();
     let escape_tty = io::stdout().is_terminal();
     write_buffered_stdout(|out| {
-        if jsonl {
-            for hit in &resp.hits {
-                serde_json::to_writer(&mut *out, hit)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                out.write_all(b"\n")?;
-            }
-        } else {
-            for hit in &resp.hits {
-                let raw_disp = match &rel_prefix {
-                    Some(pfx) => hit.path.strip_prefix(pfx).unwrap_or(&hit.path),
-                    None => hit.path.as_str(),
-                };
-                let disp = if escape_tty {
-                    zenfind_core::escape_tty_str(raw_disp)
-                } else {
-                    std::borrow::Cow::Borrowed(raw_disp)
-                };
+        for chunk in resp.chunks {
+            for hit in zenfind_core::search::read_hits(&chunk?) {
+                let hit = hit?;
                 writeln!(
                     out,
                     "{:>8}  {:>9}  {}",
                     format_relative_age(hit.mtime_sec),
                     format_bytes(hit.size),
-                    disp
+                    display_hit_path(hit.path, rel_prefix.as_deref(), escape_tty)
                 )?;
             }
         }
@@ -1419,27 +1711,64 @@ fn run_recent_subcommand(args: &[String]) -> io::Result<()> {
     })
 }
 
-fn parse_num_or_err<T: std::str::FromStr>(flag: &str, s: &str) -> io::Result<T> {
+fn parse_num_or_err<T: FromStr>(flag: &str, s: &str) -> io::Result<T> {
     s.parse()
         .map_err(|_| bad_input(format!("invalid {flag} '{s}'")))
+}
+
+/// `text` as a glob that matches just that.
+fn glob_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    for c in text.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A `find` pattern as a ZenFind glob: to `find`, braces are plain characters and `**` is just `*`.
+fn find_glob(pat: &str) -> String {
+    let mut out = String::with_capacity(pat.len() + 4);
+    let (mut chars, mut after_star) = (pat.chars(), false);
+    while let Some(c) = chars.next() {
+        match c {
+            '*' if after_star => continue,
+            '{' | '}' => out.extend(['\\', c]),
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            _ => out.push(c),
+        }
+        after_star = c == '*';
+    }
+    out
+}
+
+/// The glob for a `find -path` pattern, taken relative to the folder `dir` unless it can match anywhere.
+fn find_path_glob(dir: &str, pat: &str) -> String {
+    let rel = pat.strip_prefix("./");
+    if rel.is_none() && (pat.starts_with('/') || pat.contains(['*', '?', '['])) {
+        return find_glob(pat);
+    }
+    let dir = glob_literal(dir.trim_end_matches('/'));
+    format!("{dir}/{}", find_glob(rel.unwrap_or(pat)))
 }
 
 fn run_find_subcommand(args: &[String]) -> io::Result<()> {
     let mut target = resolve_abs_cwd(".");
     let mut terms: Vec<String> = Vec::new();
-    let modes = QueryModes::default();
-    let mut skip_ignored = true;
-    let mut include_hidden = true;
-    let mut print0 = false;
-    let mut allow_root = false;
+    let (mut skip_ignored, mut include_hidden) = (true, true);
+    let (mut print0, mut allow_root, mut has_narrowing) = (false, false, false);
     let mut max_results: Option<usize> = None;
-    let mut has_narrowing = false;
+    // As in `find`, the last of a repeated option counts.
+    let (mut max_depth, mut min_depth) = (None::<usize>, None::<usize>);
 
     let mut i = 0;
     if i < args.len() && !args[i].starts_with('-') {
-        let abs = resolve_abs_cwd(&args[i]);
-        ensure_existing_dir(&args[i], &abs).map_err(bad_input)?;
-        target = abs;
+        target = resolve_existing_dir(&args[i]).map_err(bad_input)?;
         i += 1;
     }
 
@@ -1447,7 +1776,8 @@ fn run_find_subcommand(args: &[String]) -> io::Result<()> {
     let base_depth = slash_depth(&target_str);
 
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        match flag {
             "-h" | "--help" => {
                 return write_line_safe(
                     "zf find [PATH] [-name PAT] [-iname PAT] [-path PAT] [-type f|d|l] [-maxdepth N] [-mindepth N] [-size SPEC] [-mtime N] [-empty] [-print0] [--no-ignore] [--allow-root]\n\n\
@@ -1455,72 +1785,61 @@ fn run_find_subcommand(args: &[String]) -> io::Result<()> {
                 );
             }
             "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" => {
-                let flag = args[i].as_str();
                 let val = require_next(args, &mut i, "zf find", flag);
-                if !is_trivial_pattern(val) {
-                    has_narrowing = true;
-                }
+                has_narrowing |= !is_trivial_pattern(val);
                 let pfx = if flag.starts_with("-i") {
                     "nocase:"
                 } else {
                     "case:"
                 };
-                let is_path = flag.ends_with("path") || flag.ends_with("wholename");
-                if is_path {
-                    // Normalize `./foo` against the resolved target root so `zf find -path './src/*'` matches!
-                    let normalized = if let Some(rest) = val.strip_prefix("./") {
-                        if target_str == "/" {
-                            format!("/{rest}")
-                        } else {
-                            format!("{}/{rest}", target_str.trim_end_matches('/'))
-                        }
-                    } else {
-                        val.to_string()
-                    };
-                    terms.push(format!(
-                        "{pfx}path:\"{}\"",
-                        escape_query_quotes(&normalized)
-                    ));
+                let glob = if flag.ends_with("name") && !flag.ends_with("wholename") {
+                    find_glob(val)
                 } else {
-                    terms.push(format!("{pfx}glob:\"{}\"", escape_query_quotes(val)));
-                }
+                    find_path_glob(&target_str, val)
+                };
+                terms.push(format!("{pfx}{}", quoted("glob", &glob)));
             }
-            "-type" => match require_next(args, &mut i, "zf find", "-type") {
-                "f" => terms.push("regular:".into()),
-                "d" => terms.push("folder:".into()),
-                "l" => terms.push("symlink:".into()),
-                other => {
-                    return Err(bad_input(format!(
-                        "unsupported -type '{other}' (use f, d, or l)"
-                    )));
-                }
-            },
+            "-type" => {
+                let tok = match require_next(args, &mut i, "zf find", "-type") {
+                    "f" => "regular:",
+                    "d" => "folder:",
+                    "l" => "symlink:",
+                    other => {
+                        return Err(bad_input(format!(
+                            "unsupported -type '{other}' (use f, d, or l)"
+                        )));
+                    }
+                };
+                terms.push(tok.into());
+            }
             "-maxdepth" | "-mindepth" => {
-                let flag = args[i].as_str();
                 let d: usize = parse_num_or_err(flag, require_next(args, &mut i, "zf find", flag))?;
                 if flag == "-maxdepth" {
-                    has_narrowing = true;
+                    (max_depth, has_narrowing) = (Some(d), true);
+                } else {
+                    min_depth = Some(d);
                 }
-                let op = if flag == "-maxdepth" { "<=" } else { ">=" };
-                terms.push(format!(
-                    "depth:{op}{}",
-                    base_depth.saturating_add(d).min(255)
-                ));
             }
             "-size" => {
-                let val = require_next(args, &mut i, "zf find", "-size");
                 has_narrowing = true;
-                terms.push(format!("size:{}", normalize_size_spec(val)));
+                terms.push(format!(
+                    "size:{}",
+                    parse_find_size(require_next(args, &mut i, "zf find", "-size"))
+                ));
             }
             "-mtime" => {
-                let val = require_next(args, &mut i, "zf find", "-mtime");
                 has_narrowing = true;
+                let val = require_next(args, &mut i, "zf find", "-mtime");
                 if let Some(d_str) = val.strip_prefix('-') {
-                    let d: u64 = parse_num_or_err("-mtime", d_str)?;
-                    terms.push(format!("dm:past{d}d"));
+                    terms.push(format!(
+                        "dm:past{}d",
+                        parse_num_or_err::<u64>("-mtime", d_str)?
+                    ));
                 } else if let Some(d_str) = val.strip_prefix('+') {
-                    let d: u64 = parse_num_or_err("-mtime", d_str)?;
-                    terms.push(format!("dm:before{}d", d.saturating_add(1)));
+                    terms.push(format!(
+                        "dm:before{}d",
+                        parse_num_or_err::<u64>("-mtime", d_str)?.saturating_add(1)
+                    ));
                 } else {
                     let d: u64 = parse_num_or_err("-mtime", val)?;
                     terms.push(format!("dm:past{}d", d.saturating_add(1)));
@@ -1535,7 +1854,6 @@ fn run_find_subcommand(args: &[String]) -> io::Result<()> {
             "--no-hidden" => include_hidden = false,
             "--allow-root" => allow_root = true,
             "-n" | "--limit" => {
-                let flag = args[i].as_str();
                 let val = require_next(args, &mut i, "zf find", flag);
                 max_results = Some(parse_num_or_err("-n", val)?);
             }
@@ -1548,31 +1866,32 @@ fn run_find_subcommand(args: &[String]) -> io::Result<()> {
         i += 1;
     }
 
-    let dir_s = target.to_string_lossy().to_string();
-    let is_broad = is_umbrella_canon_root(&target);
-    if is_broad && !allow_root && max_results == Some(0) && !has_narrowing {
-        return Err(bad_input(format!(
-            "[zenfind guard] refusing uncapped `-n 0` dump on umbrella root `{dir_s}` (narrow query or pass --allow-root)"
-        )));
+    let mut check_depth = false;
+    for (op, depth) in [("<=", max_depth), (">=", min_depth)] {
+        terms.extend(depth.map(|d| {
+            exact_depth_term(op, base_depth, d).unwrap_or_else(|| {
+                check_depth = true;
+                depth_term(op, base_depth, d)
+            })
+        }));
     }
-    let limit = if let Some(n) = max_results {
-        if n == 0 { usize::MAX / 2 } else { n }
-    } else if is_broad && !allow_root {
-        eprintln!(
-            "[zenfind guard] capped broad `zf find` on `{dir_s}` at 500 cached results (pass --allow-root or -n N to override)"
-        );
-        500
-    } else {
-        5_000
-    };
 
-    if dir_s != "/" {
-        terms.insert(0, format!("in:\"{}\"", escape_query_quotes(&dir_s)));
+    let limit = resolve_guarded_limit(
+        is_umbrella_canon_root(&target).then_some(target.as_path()),
+        allow_root,
+        has_narrowing,
+        max_results,
+        false,
+        500,
+    )
+    .map_err(bad_input)?;
+
+    if target_str != "/" {
+        terms.insert(0, quoted("in", &target_str));
     }
-    let query = terms.join(" ");
     let resp = query_raw_paths_or_local(
-        &query,
-        modes,
+        &terms.join(" "),
+        QueryModes::default(),
         &SearchOptions {
             sort: SortBy::PathAsc,
             limit,
@@ -1581,40 +1900,207 @@ fn run_find_subcommand(args: &[String]) -> io::Result<()> {
             skip_ignored,
         },
     )?;
+    let tag = resp.mode("daemon_find", "offline_find");
+    record_event("zf", tag, resp.elapsed_us, resp.total_matches);
+    if resp.total_matches == 0 {
+        warn_if_unindexed("zf find", std::slice::from_ref(&target));
+    }
 
-    let completed = write_raw_paths(resp.chunks, None, print0)?;
-    if completed && max_results.is_none() && resp.total_matches > resp.count as u64 {
-        eprintln!(
-            "[zenfind find] showing {} of {} matches (pass -n N or narrow query)",
-            format_count(resp.count as u64),
-            format_count(resp.total_matches)
-        );
+    let mut chunks = resp.chunks;
+    if check_depth {
+        let levels = min_depth.unwrap_or(0)..=max_depth.unwrap_or(usize::MAX);
+        chunks = Box::new(chunks.map(move |chunk| {
+            let mut kept = chunk?;
+            kept = kept
+                .split_inclusive(|&b| b == 0)
+                .filter(|p| {
+                    let depth = p.iter().filter(|&&b| b == b'/').count();
+                    levels.contains(&depth.saturating_sub(base_depth))
+                })
+                .flatten()
+                .copied()
+                .collect();
+            Ok(kept)
+        }));
+    }
+    let completed = write_raw_paths(chunks, None, print0)?;
+    if completed && max_results.is_none() {
+        note_capped("zenfind find", resp.count as u64, resp.total_matches);
     }
     Ok(())
 }
 
-fn main() {
-    install_sigpipe_ignore();
-    let mut raw_args = Vec::new();
-    for os in std::env::args_os().skip(1) {
-        match os.into_string() {
-            Ok(s) => raw_args.push(s),
-            Err(_) => {
-                eprintln!("zf error: invalid UTF-8 in command-line argument");
-                std::process::exit(2);
-            }
+/// Whether `flag`, the only option `cmd` takes, is in `args`.
+fn parse_only_flag(cmd: &str, args: &[String], flag: &str, help: &str) -> bool {
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => print_and_exit(help),
+            a if a != flag => die2(format!("{cmd}: unknown option '{a}'")),
+            _ => {}
         }
     }
-    if let Some(first) = raw_args.first().map(|s| s.as_str()) {
+    !args.is_empty()
+}
+
+fn main() {
+    let argv0 = std::env::args_os().next().unwrap_or_default();
+    let name = Path::new(&argv0).file_name().and_then(|n| n.to_str());
+    #[cfg(windows)]
+    let win_stem = name.map(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower
+            .strip_suffix(std::env::consts::EXE_SUFFIX)
+            .unwrap_or(&lower)
+            .to_string()
+    });
+    #[cfg(windows)]
+    let stem = win_stem.as_deref();
+    #[cfg(not(windows))]
+    let stem = name.map(|n| n.strip_suffix(std::env::consts::EXE_SUFFIX).unwrap_or(n));
+    match stem {
+        Some("zfd") => return zenfind_cli::zfd_main(),
+        Some("fd" | "fdfind") if cfg!(windows) => return zenfind_cli::zfd_main(),
+        Some("zf-shim" | "zenfind-shim" | "find" | "fd" | "fdfind" | "plocate" | "locate") => {
+            return zenfind_cli::shim_main();
+        }
+        _ => {}
+    }
+    install_sigpipe_ignore();
+    let raw_args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|os| {
+            os.into_string()
+                .unwrap_or_else(|_| die2("invalid UTF-8 in command-line argument"))
+        })
+        .collect();
+    if let Some(first) = raw_args.first().map(String::as_str) {
+        if first == "grep" {
+            let grep_args = &raw_args[1..];
+            if grep_args.is_empty()
+                || grep_args
+                    .iter()
+                    .take_while(|s| *s != "--")
+                    .any(|s| matches!(s.as_str(), "-h" | "--help"))
+            {
+                print_and_exit(
+                    "Usage: zf grep [OPTIONS] <PATTERN> [QUERY...]\n\n\
+                     Search indexed file contents (alias for `zf content:<PATTERN> [QUERY...]`).\n\n\
+                     Options:\n  \
+                       -i / -C          Ignore case (default) / match case\n  \
+                       -F               Treat <PATTERN> as a fixed literal string\n  \
+                       -w               Match <PATTERN> only as a whole word\n  \
+                       -l               Print only matching file paths\n  \
+                       -c / -n <N>      Print match count / cap returned hits\n  \
+                       -e <EXT>         Restrict to file extension(s)\n  \
+                       --in <DIR>       Restrict to directory subtree\n  \
+                       -I, --no-ignore  Search .git, target, node_modules, .venv, etc. too\n  \
+                       -u / -uu         Same as -I / also undo --no-hidden\n\n\
+                     Build and dependency folders are skipped unless --in points inside one.\n\n\
+                     Exit status: 0 = match found, 1 = no match, 2 = error, or a file cap stopped\n\
+                     the search before any match.\n\n\
+                     Examples:\n  \
+                       zf grep \"TODO\" ext:rs\n  \
+                       zf grep -i \"connection refused\" ext:log dm:today\n  \
+                       zf grep -F -l \"fn main(\" --in .\n",
+                );
+            }
+            let mut filtered: Vec<String> = Vec::with_capacity(grep_args.len());
+            let (mut fixed_strings, mut files_only_out, mut after_dd) = (false, false, false);
+            let mut rest = grep_args.iter().peekable();
+            while let Some(arg) = rest.next() {
+                if after_dd {
+                    filtered.push(arg.clone());
+                    continue;
+                }
+                match arg.as_str() {
+                    "--" => after_dd = true,
+                    "-F" | "--fixed-strings" => {
+                        fixed_strings = true;
+                        continue;
+                    }
+                    "--files-with-matches" => {
+                        files_only_out = true;
+                        continue;
+                    }
+                    a if a.strip_prefix("-C").is_some_and(|n| {
+                        is_digits(n) || n.is_empty() && rest.peek().is_some_and(|nx| is_digits(nx))
+                    }) =>
+                    {
+                        die2::<()>(
+                            "`-C` in `zf` enables case-sensitive matching (`--case`), not context lines",
+                        );
+                    }
+                    _ => {}
+                }
+                filtered.push(arg.clone());
+                if zf_flag_takes_next(arg) {
+                    filtered.extend(rest.next().cloned());
+                }
+            }
+            let mut opts = parse_cli(&filtered);
+            if let Some(ref w) = opts.gain_since {
+                opts.filter_parts
+                    .push(format!("dm:{}", normalize_changed_within(w)));
+                opts.mode = Mode::Search;
+            }
+            if !matches!(opts.mode, Mode::Search) {
+                die2::<()>("non-search mode flag is not valid with `zf grep`");
+            }
+            let first_pos = opts
+                .query_parts
+                .first()
+                .cloned()
+                .unwrap_or_else(|| die2("`zf grep` requires a <PATTERN> argument"));
+            if first_pos.is_empty() {
+                die2::<()>("`zf grep` requires a non-empty <PATTERN> argument");
+            }
+            let mut pat = if fixed_strings {
+                regex::escape(&first_pos)
+            } else {
+                first_pos
+            };
+            // As in `grep`, `-w` is about the text searched for, not the filename terms.
+            if std::mem::take(&mut opts.modes.whole_word) {
+                pat = format!(r"\b(?:{pat})\b");
+            }
+            opts.query_parts[0] = quoted("content", &pat);
+            opts.modes.regex_mode = false;
+            opts.files_with_matches = files_only_out || opts.long_fmt;
+            let code = run_search(&opts).unwrap_or_else(|e| {
+                eprintln!("zf grep error: {e}");
+                2
+            });
+            std::process::exit(code);
+        }
+        if first == "status" {
+            let json = parse_only_flag(
+                "zf status",
+                &raw_args[1..],
+                "--json",
+                "Usage: zf status [--json]\n\nShow ZenFind index, live watcher, and daemon memory status.\n",
+            );
+            if let Err(e) = run_status(json) {
+                eprintln!("zf status error: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        if first == "audit" {
+            let fix = parse_only_flag(
+                "zf audit",
+                &raw_args[1..],
+                "--fix",
+                "Usage: zf audit [--fix]\n\n\
+                 Audit local AI coding agent configs (Claude, Cursor, Codex, Grok, OpenCode) \
+                 for ZenFind accelerator wiring. Pass `--fix` to wire automatically.\n",
+            );
+            std::process::exit(agent_audit::run_audit_agents(fix));
+        }
         let sub_res = match first {
             "tree" => Some(("zf tree", run_tree_subcommand(&raw_args[1..]))),
             "find" => Some(("zf find", run_find_subcommand(&raw_args[1..]))),
             "stats" | "du" => Some(("zf stats", run_stats_subcommand(&raw_args[1..]))),
             "recent" => Some(("zf recent", run_recent_subcommand(&raw_args[1..]))),
-            "gain" => {
-                let json = raw_args[1..].iter().any(|a| a == "--json");
-                Some(("zf gain", write_line_safe(&render_gain_report(json))))
-            }
             _ => None,
         };
         if let Some((label, res)) = sub_res {
@@ -1628,8 +2114,20 @@ fn main() {
 
     let opts = parse_cli(&raw_args);
     let res = match opts.mode {
-        Mode::Search => run_search(&opts),
-        Mode::Reindex => run_reindex(&opts.roots),
+        Mode::Search => {
+            let code = run_search(&opts).unwrap_or_else(|e| {
+                eprintln!("zf error: {e}");
+                // `zf content:PAT` is the same search as `zf grep PAT`, so it fails the same way.
+                1 + i32::from(query_may_have_content(
+                    &opts.query_parts.join(" "),
+                    opts.modes,
+                ))
+            });
+            std::process::exit(code);
+        }
+        Mode::Reindex => {
+            apply_cli_excludes_env(&opts.excludes).and_then(|()| run_reindex(&opts.roots))
+        }
         Mode::Status => run_status(opts.json),
         Mode::Doctor => run_doctor(),
         Mode::AuditAgents { fix } => std::process::exit(agent_audit::run_audit_agents(fix)),
@@ -1637,17 +2135,50 @@ fn main() {
         Mode::Telemetry(ref m) => set_telemetry_mode(m)
             .map_err(bad_input)
             .and_then(|msg| write_line_safe(&msg)),
-        Mode::Gain => write_line_safe(&render_gain_report(opts.json)),
-        Mode::StartDaemon => start_daemon(&opts.roots),
+        Mode::Gain => render_gain_report_since(opts.json, opts.gain_since.as_deref())
+            .map_err(bad_input)
+            .and_then(|msg| write_line_safe(&msg)),
+        Mode::SetWatchLimit(ref spec) => run_set_watch_limit(spec),
+        Mode::StartDaemon => apply_cli_excludes_env(&opts.excludes)
+            .and_then(|()| start_daemon(&opts.roots, &opts.excludes)),
         Mode::StopDaemon => stop_daemon(),
         Mode::LaunchGui => launch_gui(&compose_cli_query(&opts).0),
         Mode::Bench => run_bench(),
-        Mode::Completions(ref sh) => completions_script(sh)
-            .ok_or_else(|| bad_input(format!("unsupported shell '{sh}' (use bash, zsh, or fish)")))
-            .and_then(write_line_safe),
+        Mode::Completions(ref sh) => {
+            print_shell_completions("zf", sh, ZF_HELP, ZF_EXTRA_FLAGS, ZF_COMPLETION_EXTRAS)
+        }
     };
     if let Err(e) = res {
         eprintln!("zf error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_patterns_keep_their_meaning_as_globs() {
+        for (pat, glob) in [
+            ("*.rs", "*.rs"),
+            ("{a,b}", r"\{a,b\}"),
+            (r"\{a\*", r"\{a\*"),
+            ("a**b", "a*b"),
+            (r"\**", r"\**"),
+            ("[ab]?", "[ab]?"),
+        ] {
+            assert_eq!(find_glob(pat), glob, "{pat}");
+        }
+        for (dir, pat, glob) in [
+            ("/w/[slug]", "./*", r"/w/\[slug\]/*"),
+            ("/w/{a,b}", "x", r"/w/\{a,b\}/x"),
+            ("/w", "./foo", "/w/foo"),
+            ("/", "./foo", "/foo"),
+            ("/w", "*/foo", "*/foo"),
+            ("/w", "/w/[ab]", "/w/[ab]"),
+        ] {
+            assert_eq!(find_path_glob(dir, pat), glob, "{dir} {pat}");
+        }
     }
 }

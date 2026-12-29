@@ -56,28 +56,60 @@ jobs:
     name: release-${{ matrix.target }}
     needs: release-gate
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # Empty for all but the desktop builds for Linux: no container then.
+    container: ${{ matrix.container }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
+          # The desktop app needs the system's own graphics libraries, so it cannot be static. Built on
+          # Debian 11 (glibc 2.31) it runs there and on everything newer (Ubuntu 20.04, RHEL 9, ...).
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            musl: false
+            container: debian:bullseye
             with_gui: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            musl: false
+            container: debian:bullseye
             with_gui: true
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             musl: true
-            with_gui: false
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             musl: true
-            with_gui: false
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            with_gui: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            with_gui: true
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            with_gui: true
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            with_gui: true
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Install build tools (Debian 11 container)
+        if: matrix.container
+        run: |
+          # Debian 11 is past its support, and its packages are leaving the regular servers.
+          printf 'deb http://archive.debian.org/%s main\n' \
+            'debian bullseye' 'debian-security bullseye-security' > /etc/apt/sources.list
+          apt-get -o Acquire::Check-Valid-Until=false update
+          apt-get install -y --no-install-recommends \
+            git curl ca-certificates build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
+      - name: Install musl toolchain
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -85,53 +117,68 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Install toolchain dependencies
-        run: |
-          sudo apt-get update
-          if [ "${{ matrix.musl }}" = "true" ]; then
-            sudo apt-get install -y musl-tools
-          fi
-          if [ "${{ matrix.with_gui }}" = "true" ]; then
-            sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
-          fi
+        with:
+          # What was compiled against one glibc does not fit another.
+          key: ${{ matrix.target }}-${{ matrix.container }}
       - name: Build release binaries
-        shell: bash
         run: |
           if [ "${{ matrix.musl }}" = "true" ]; then
             export CC_x86_64_unknown_linux_musl=/usr/bin/musl-gcc
             export CC_aarch64_unknown_linux_musl=/usr/bin/musl-gcc
-            cargo build --locked --release --target ${{ matrix.target }} -p zenfind-cli -p zenfind-daemon
-          else
-            cargo build --locked --release --target ${{ matrix.target }} --workspace
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            # Otherwise the programs only start where the Visual C++ runtime was installed.
+            export RUSTFLAGS="-C target-feature=+crt-static"
           fi
+          args=(-p zenfind-cli -p zenfind-daemon --bin zf --bin zenfindd)
+          if [ "${{ matrix.with_gui }}" = "true" ]; then
+            args+=(-p zenfind-ui --bin zenfind-ui)
+          fi
+          cargo build --locked --release --target ${{ matrix.target }} "${args[@]}"
       - name: Package release archive & SHA-256 sidecar
-        shell: bash
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_REF_NAME}" != v[0-9]* ]]; then
-            VERSION="0.7.0-dryrun"
+            CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            VERSION="${CARGO_VER:-0.0.0}-dryrun"
           fi
           STAGE="zenfind-${VERSION}-${{ matrix.target }}"
-          mkdir -p "$STAGE/complete" "$STAGE/systemd" "$STAGE/share"
+          EXT=""
+          mkdir -p "$STAGE/complete"
           cp README.md LICENSE-MIT LICENSE-APACHE CHANGELOG.md "$STAGE/"
-          cp systemd/zenfindd.service systemd/zenfindd-user.service "$STAGE/systemd/"
-          cp scripts/zenfind.desktop scripts/zenfind.svg "$STAGE/share/"
-          cp scripts/install.sh "$STAGE/install.sh"
-          chmod 0755 "$STAGE/install.sh"
-
-          for bin in zf zfd zf-shim zenfindd; do
-            cp "target/${{ matrix.target }}/release/${bin}" "$STAGE/"
-            chmod 0755 "$STAGE/${bin}"
-          done
-          if [ "${{ matrix.with_gui }}" = "true" ]; then
-            cp "target/${{ matrix.target }}/release/zenfind-ui" "$STAGE/"
-            chmod 0755 "$STAGE/zenfind-ui"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            EXT=".exe"
+            cp scripts/install.ps1 "$STAGE/install.ps1"
+          else
+            cp scripts/install.sh "$STAGE/install.sh"
+            chmod 0755 "$STAGE/install.sh"
           fi
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            mkdir -p "$STAGE/systemd" "$STAGE/share"
+            cp systemd/zenfindd.service systemd/zenfindd-user.service "$STAGE/systemd/"
+            cp scripts/zenfind.desktop scripts/zenfind.svg "$STAGE/share/"
+          fi
+
+          bins=(zf zenfindd)
+          if [ "${{ matrix.with_gui }}" = "true" ]; then
+            bins+=(zenfind-ui)
+          fi
+          for bin in "${bins[@]}"; do
+            cp "target/${{ matrix.target }}/release/${bin}${EXT}" "$STAGE/"
+            chmod 0755 "$STAGE/${bin}${EXT}"
+            if [ "${{ runner.os }}" = "macOS" ]; then
+              codesign --force --sign - "$STAGE/$bin"
+              codesign --verify --verbose "$STAGE/$bin"
+            fi
+          done
+          # A .zip cannot hold links.
+          if [ -n "$EXT" ]; then link=(cp); else link=(ln -f); fi
+          "${link[@]}" "$STAGE/zf${EXT}" "$STAGE/zfd${EXT}"
+          "${link[@]}" "$STAGE/zf${EXT}" "$STAGE/zf-shim${EXT}"
 
           if [ "${{ matrix.musl }}" = "true" ]; then
             for bin in zf zfd zf-shim zenfindd; do
-              if ldd "$STAGE/$bin" 2>&1 | grep -Eq '=> /'; then
+              if grep -Eq '=> /' <(ldd "$STAGE/$bin" 2>&1); then
                 echo "error: musl $bin is not statically linked" >&2
                 ldd "$STAGE/$bin" >&2 || true
                 exit 1
@@ -139,25 +186,37 @@ jobs:
             done
           fi
 
-          "$STAGE/zf" --version
-          "$STAGE/zfd" --version
-          "$STAGE/zenfindd" --help >/dev/null
+          "$STAGE/zf${EXT}" --version
+          "$STAGE/zfd${EXT}" --version
+          "$STAGE/zenfindd${EXT}" --help >/dev/null
           if [ "${{ matrix.with_gui }}" = "true" ]; then
-            "$STAGE/zenfind-ui" --version
+            "$STAGE/zenfind-ui${EXT}" --version
           fi
 
-          "$STAGE/zf" --completions bash > "$STAGE/complete/zf.bash"
-          "$STAGE/zf" --completions zsh > "$STAGE/complete/_zf"
-          "$STAGE/zf" --completions fish > "$STAGE/complete/zf.fish"
-          tar czf "${STAGE}.tar.gz" "$STAGE"
-          sha256sum "${STAGE}.tar.gz" | tr -d '\r' | sed 's/ \*/  /' > "${STAGE}.tar.gz.sha256"
+          "$STAGE/zf${EXT}" --completions bash > "$STAGE/complete/zf.bash"
+          "$STAGE/zf${EXT}" --completions zsh > "$STAGE/complete/_zf"
+          "$STAGE/zf${EXT}" --completions fish > "$STAGE/complete/zf.fish"
+          if [ -n "$EXT" ]; then
+            ARCHIVE="${STAGE}.zip"
+            if command -v 7z >/dev/null 2>&1; then
+              7z a "$ARCHIVE" "$STAGE"
+            else
+              powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}' -DestinationPath '${ARCHIVE}' -Force"
+            fi
+          else
+            ARCHIVE="${STAGE}.tar.gz"
+            tar czf "$ARCHIVE" "$STAGE"
+          fi
+          (sha256sum "$ARCHIVE" 2>/dev/null || shasum -a 256 "$ARCHIVE") | tr -d '\r' | sed 's/ \*/  /' > "${ARCHIVE}.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: archive-${{ matrix.target }}
           path: |
             zenfind-*.tar.gz
-            zenfind-*.tar.gz.sha256
+            zenfind-*.zip
+            zenfind-*.sha256
           if-no-files-found: error
+          retention-days: 3
 
   publish-github-release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -181,10 +240,10 @@ jobs:
           (
             cd artifacts
             shopt -s nullglob
-            files=(zenfind-*.tar.gz)
+            files=(zenfind-*.tar.gz zenfind-*.zip)
             shas=(zenfind-*.sha256)
-            if [ "${#files[@]}" -ne 4 ] || [ "${#shas[@]}" -ne 4 ]; then
-              echo "error: expected 4 release archives and 4 .sha256 sidecars, got ${#files[@]} / ${#shas[@]}" >&2
+            if [ "${#files[@]}" -ne 8 ] || [ "${#shas[@]}" -ne 8 ]; then
+              echo "error: expected 8 release archives and 8 .sha256 sidecars, got ${#files[@]} / ${#shas[@]}" >&2
               exit 1
             fi
             cat "${shas[@]}" | tr -d '\r' | sed 's/ \*/  /' | LC_ALL=C sort -k2 > SHA256SUMS
@@ -218,6 +277,7 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --clobber \
               artifacts/zenfind-*.tar.gz \
+              artifacts/zenfind-*.zip \
               artifacts/SHA256SUMS
           else
             gh release create "$GITHUB_REF_NAME" \
@@ -227,5 +287,6 @@ jobs:
               --verify-tag \
               "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}" \
               artifacts/zenfind-*.tar.gz \
+              artifacts/zenfind-*.zip \
               artifacts/SHA256SUMS
           fi

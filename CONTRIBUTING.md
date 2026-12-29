@@ -6,7 +6,7 @@ Thank you for your interest in contributing to ZenFind.
 
 1. **Zero Silent False Negatives:** Every index acceleration (trigrams, extension postings, regex required-literal extraction, slash-path interval pruning, zone maps, and DFS subtree skipping) must be mathematically sound — never silently dropping matches compared to a full walk.
 2. **Low RAM & Measured Wins Only:** Changes to indexing, search, or daemon memory should include paired before/after timings and peak RSS (`hyperfine` and `/proc/<pid>/status` `RssAnon`/`RssFile`), plus a regression test in `crates/zenfind-core`.
-3. **Fail-Closed Security Boundaries:** Socket permissions, `SO_PEERCRED` peer checks, `--system` daemon isolation, `O_NOFOLLOW` index writes, and `ZFNIDX03` mmap header/bounds validation must never be weakened.
+3. **Fail-Closed Security Boundaries:** Socket permissions, `SO_PEERCRED` peer checks, `--system` daemon isolation, `O_NOFOLLOW` index writes, and `ZFNIDX04` mmap header/bounds validation must never be weakened.
 
 ## Local Pre-PR Checklist
 

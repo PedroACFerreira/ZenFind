@@ -1,0 +1,432 @@
+//! `fd` / `fdfind` accelerator for `zf-shim`.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io::{self, IsTerminal};
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use crate::common::{one_of, quoted};
+use crate::fd_engine::{FdFlags, FdMode, FdPatKind, parse_fd_flags};
+use crate::fd_rules::{FdRules, RULE_NAMES};
+use zenfind_core::paths::{canonicalize, str_is_under_dir};
+use zenfind_core::query::extract_regex_required_literals_min;
+use zenfind_core::search::IGNORED_DIR_NAMES;
+
+use super::listing::{
+    ALL_TYPES, Listing, Target, Verdict, below, has_overlap, has_umbrella, is_closed, logical_cwd,
+    resolve_target, with_slash,
+};
+#[cfg(not(unix))]
+use super::portable::OsStrExt;
+use super::{Sink, Stop, any_of, base_name, compile_bytes_regex, longest_literal, superset_glob};
+
+pub(super) struct FdPlan {
+    pub(super) flags: FdFlags,
+    matcher: Option<regex::bytes::Regex>,
+    pattern_targets_hidden: bool,
+    narrow: String,
+    pub(super) targets: Vec<Target>,
+    rules: Vec<FdRules>,
+}
+
+/// The regex `fd` matches names (or, with `-p`, absolute paths) against, and a query for a superset.
+fn fd_regex(
+    pat: &str,
+    kind: FdPatKind,
+    match_case: bool,
+    full_path: bool,
+) -> Option<(String, String)> {
+    if pat.contains('/') && !full_path {
+        return None;
+    }
+    let field = if full_path { "path" } else { "lit" };
+    let term = |lit: &String| quoted(field, lit) + " ";
+    let literals = |rx: &str| -> String {
+        extract_regex_required_literals_min(rx, match_case, 2)
+            .iter()
+            .map(term)
+            .collect()
+    };
+    match kind {
+        FdPatKind::Fixed => {
+            let rx = regex::escape(pat);
+            let narrow = literals(&rx);
+            Some((rx, narrow))
+        }
+        FdPatKind::Glob => {
+            if pat.is_empty() || !pat.is_ascii() {
+                return None;
+            }
+            let glob = globset::GlobBuilder::new(pat)
+                .literal_separator(true)
+                .build()
+                .ok()?;
+            let superset = match (pat.find('{'), pat.rfind('}')) {
+                (None, _) => superset_glob(pat),
+                (Some(a), Some(b)) if a < b => {
+                    superset_glob(&pat[..a]) + "*" + &superset_glob(&pat[b + 1..])
+                }
+                _ => return None,
+            };
+            let narrow = if full_path {
+                let lit = Some(longest_literal(&superset)).filter(|l| l.len() >= 2);
+                lit.as_ref().map_or_else(String::new, term)
+            } else {
+                any_of(&[superset])
+            };
+            Some((glob.regex().to_string(), narrow))
+        }
+        FdPatKind::Regex | FdPatKind::Auto => {
+            let class_escape = pat.as_bytes().windows(2).any(|w| {
+                w[0] == b'\\' && (w[1].is_ascii_uppercase() || matches!(w[1], b'p' | b'x' | b'u'))
+            });
+            (!class_escape && !pat.contains("(?")).then(|| (pat.to_string(), literals(pat)))
+        }
+    }
+}
+
+fn has_unusual_fd_config() -> bool {
+    let set = |k: &str| env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let config = set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config")));
+    config.is_none_or(|c| c.join("fd/ignore").exists())
+        || set("GIT_CONFIG_GLOBAL").is_some()
+        || set("GIT_CONFIG_SYSTEM").is_some()
+        || Path::new("/etc/gitconfig").exists()
+}
+
+pub(super) fn parse_fd_args(raw_args: &[OsString]) -> Result<FdPlan, &'static str> {
+    let mut flags = parse_fd_flags(raw_args, FdMode::StrictShim)?;
+    match flags.color.as_str() {
+        "never" => {}
+        "auto" if flags.quiet || !io::stdout().is_terminal() => {}
+        _ => return Err("tty_color"),
+    }
+    if flags.max_depth == Some(0) {
+        return Err("zero_limit");
+    }
+    flags.max_results = flags.max_results.filter(|&n| n != 0);
+    let mut positionals = std::mem::take(&mut flags.positionals).into_iter();
+    let pattern = positionals.next();
+    let explicit: Vec<String> = if flags.search_paths.is_empty() {
+        positionals.collect()
+    } else if positionals.next().is_some() {
+        return Err("pattern_and_paths");
+    } else {
+        std::mem::take(&mut flags.search_paths)
+    };
+    let is_regex = flags.pat_kind == FdPatKind::Regex;
+    let pattern = pattern.filter(|p| !p.is_empty() && !(p == "." && is_regex));
+
+    let mut cwd = logical_cwd()?;
+    if let Some(dir) = &flags.base_dir {
+        let dir = cwd.join(dir);
+        // Looking up `.` in it takes the same permission as changing into it.
+        if flags.base_dir.as_deref() == Some("") || fs::metadata(dir.join(".")).is_err() {
+            return Err("bad_base_directory");
+        }
+        cwd = canonicalize(&dir).map_err(|_| "bad_base_directory")?;
+    }
+    let mut targets = Vec::new();
+    if explicit.is_empty() {
+        let mut t = resolve_target(".", &cwd, false)?;
+        if flags.absolute_path {
+            t.prefix = with_slash(&t.canon);
+        } else if !flags.print0 || flags.strip_cwd_prefix {
+            t.prefix.clear();
+        }
+        targets.push(t);
+    } else {
+        if flags.strip_cwd_prefix {
+            return Err("conflicting_flags");
+        }
+        for raw in &explicit {
+            let mut t = resolve_target(raw, &cwd, false)?;
+            // `-p` matches the folder as typed (`a/../b`, `a//b`), which the index does not know.
+            let typed = raw.strip_suffix('/').unwrap_or(raw);
+            let typed = typed.trim_start_matches("./");
+            if flags.full_path
+                && typed != "."
+                && raw != "/"
+                && cwd.join(typed).as_os_str() != t.canon.as_str()
+            {
+                return Err("complex_full_path");
+            }
+            if flags.absolute_path {
+                if raw.split('/').any(|c| c == "..") {
+                    return Err("dotdot_absolute");
+                }
+                t.prefix = with_slash(&t.canon);
+            } else if raw.starts_with('.') && raw.split('/').all(|c| c.is_empty() || c == ".") {
+                t.prefix = b"./".to_vec();
+            }
+            targets.push(t);
+        }
+    }
+
+    let (mut matcher, mut narrow) = (None, String::new());
+    if let Some(pat) = &pattern {
+        let after_anchor = pat.trim_start_matches(['(', '^']);
+        let only_hidden = match flags.pat_kind {
+            FdPatKind::Fixed => false,
+            FdPatKind::Glob => pat.starts_with(['.', '\\', '{']) || pat.starts_with("[."),
+            _ => {
+                pat[..pat.len() - after_anchor.len()].contains('^')
+                    && after_anchor.starts_with(['\\', '['])
+                    && after_anchor.get(1..2) == Some(".")
+            }
+        };
+        if only_hidden && !flags.include_hidden {
+            return Err("hidden_only_pattern");
+        }
+        let match_case = flags
+            .case_sensitive
+            .unwrap_or_else(|| pat.chars().any(char::is_uppercase));
+        let (rx, query) =
+            fd_regex(pat, flags.pat_kind, match_case, flags.full_path).ok_or("complex_pattern")?;
+        matcher = Some(compile_bytes_regex(&rx, !match_case, None)?);
+        narrow = query;
+    }
+    if flags.exts.iter().any(|e| !e.is_ascii() || e.contains('/')) {
+        return Err("complex_extension");
+    }
+    let ext_globs: Vec<_> = flags
+        .exts
+        .iter()
+        .map(|e| superset_glob(&format!("*.{e}")))
+        .collect();
+    narrow = format!("{narrow} {}", any_of(&ext_globs));
+
+    let has_narrow = !narrow.trim().is_empty() || flags.max_depth.is_some_and(|d| d <= 2);
+    if !has_narrow && has_umbrella(&targets) {
+        return Err("umbrella_dir");
+    }
+    if has_overlap(&targets) {
+        return Err("overlapping_targets");
+    }
+    if flags
+        .excludes
+        .iter()
+        .any(|e| e.is_empty() || targets.len() > 1 && e.contains('/'))
+    {
+        return Err("complex_exclude");
+    }
+    if flags.skip_ignored && has_unusual_fd_config() {
+        return Err("fd_config");
+    }
+    let rules = targets
+        .iter()
+        .map(|t| {
+            FdRules::new(
+                &t.canon,
+                &cwd,
+                &flags.excludes,
+                flags.skip_ignored,
+                flags.include_hidden,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let pattern_targets_hidden = pattern
+        .as_ref()
+        .is_some_and(|p| p.starts_with('.') || p.contains("/.") || p.contains("\\."));
+
+    Ok(FdPlan {
+        flags,
+        matcher,
+        pattern_targets_hidden,
+        narrow,
+        targets,
+        rules,
+    })
+}
+
+/// `fd -e ext` looks for the regex `.\.ext$`, whose first `.` takes one whole character: not a line
+/// break, and not a byte that is no valid UTF-8. The rest of the name may hold anything.
+fn has_fd_extension(name: &[u8], ext: &str) -> bool {
+    let Some((stem, tail)) = name.split_at_checked(name.len().wrapping_sub(ext.len() + 1)) else {
+        return false;
+    };
+    tail[0] == b'.'
+        && tail[1..].eq_ignore_ascii_case(ext.as_bytes())
+        && match stem.last() {
+            Some(b) if b.is_ascii() => *b != b'\n',
+            _ => stem
+                .utf8_chunks()
+                .last()
+                .is_some_and(|c| c.invalid().is_empty()),
+        }
+}
+
+/// Whether the pattern and extensions admit `name`; under `-p` the pattern waits for the whole path.
+fn fd_name_matches(plan: &FdPlan, name: &[u8]) -> bool {
+    let exts = &plan.flags.exts;
+    (plan.flags.full_path || plan.matcher.as_ref().is_none_or(|m| m.is_match(name)))
+        && (exts.is_empty() || exts.iter().any(|e| has_fd_extension(name, e)))
+}
+
+/// Whether `fd` can prune hidden `.*` directories before descending during `direct_walk`.
+pub(super) fn should_prune_hidden_dirs(plan: &FdPlan, rules: &[FdRules]) -> bool {
+    !plan.flags.include_hidden
+        && !plan.pattern_targets_hidden
+        && !plan.flags.excludes.iter().any(|e| e.starts_with('!'))
+        && !rules.iter().any(FdRules::has_whitelists)
+}
+
+pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
+    const SORT_UP_TO: usize = 1_000;
+    let mut rules = std::mem::take(&mut plan.rules);
+    let plan = &*plan;
+    let flags = &plan.flags;
+    let index_of = |t: &Target| plan.targets.iter().position(|x| std::ptr::eq(x, t));
+    let judge = |rules: &mut [FdRules], canon: &str, closed: bool| {
+        if closed {
+            return if is_closed(canon) && plan.targets.iter().all(|t| t.canon != canon) {
+                Ok(Verdict::Skipped(canon.to_string()))
+            } else {
+                Err("unreadable_folder")
+            };
+        }
+        let dir = plan
+            .targets
+            .iter()
+            .zip(rules)
+            .filter(|(t, _)| below(t, canon).is_some())
+            .find_map(|(_, r)| r.first_skipped(canon.as_bytes()));
+        Ok(match dir.map(String::from_utf8) {
+            Some(Ok(dir)) => Verdict::Skipped(dir),
+            _ => Verdict::Walk(canon.to_string()),
+        })
+    };
+    let rule_files = one_of(&RULE_NAMES.map(|n| quoted("glob", n)));
+    let wanted_fd = match flags.type_mask {
+        0 => ALL_TYPES,
+        mask => mask,
+    };
+    let is_rule_file = |name: &[u8]| RULE_NAMES.iter().any(|r| r.as_bytes() == name);
+    let walk_keep_fd = |name: &[u8], kind: u8| -> bool {
+        // Folders too: `.git` and `.jj` mark where one repository's ignore rules end.
+        (flags.skip_ignored && is_rule_file(name))
+            || (kind & wanted_fd != 0 && fd_name_matches(plan, name))
+    };
+    let prune_hidden_dirs = should_prune_hidden_dirs(plan, &rules);
+    let walk_pruned_fd = |full_path: &[u8], name: &[u8], depth: usize| -> bool {
+        depth > 0
+            && name.starts_with(b".")
+            && !name.ends_with(b".")
+            && !plan.targets.iter().any(|o| {
+                let oc = o.canon.as_bytes();
+                oc == full_path
+                    || (oc.starts_with(full_path) && oc.get(full_path.len()) == Some(&b'/'))
+            })
+    };
+    let mut listing = Listing::for_targets(&plan.targets, &walk_keep_fd);
+    if prune_hidden_dirs {
+        listing.walk_pruned = Some(&walk_pruned_fd);
+    }
+    listing.max_depth = flags.max_depth;
+    for (t, r) in plan.targets.iter().zip(&rules) {
+        let base = t.canon.trim_end_matches('/');
+        for &ign in IGNORED_DIR_NAMES {
+            let Ok(name_str) = std::str::from_utf8(ign) else {
+                continue;
+            };
+            if !r.skips_top_dir(&t.canon, name_str) {
+                continue;
+            }
+            let cand = format!("{base}/{name_str}");
+            let holds_target = |o: &Target| str_is_under_dir(&o.canon, &cand);
+            if !plan.targets.iter().any(holds_target) {
+                listing.pruned.push(cand);
+            }
+        }
+    }
+    listing.pruned.sort_unstable();
+    listing.pruned.dedup();
+    if flags.skip_ignored {
+        let mut found: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); plan.targets.len()];
+        listing.narrow = &rule_files;
+        listing.run(
+            |canon, closed| judge(&mut rules, canon, closed),
+            |_| Ok(true),
+            |t, rel, _, _| {
+                let name = base_name(rel);
+                if is_rule_file(name)
+                    && let Some(i) = index_of(t)
+                {
+                    let dir = &rel[..rel.len() - name.len()];
+                    let full = [t.canon.trim_end_matches('/').as_bytes(), b"/", dir].concat();
+                    found[i].insert(full[..full.len() - 1].to_vec());
+                }
+                Ok(true)
+            },
+        )?;
+        for (r, dirs) in rules.iter_mut().zip(found) {
+            r.only_in(dirs);
+        }
+    }
+    listing.type_mask = wanted_fd;
+    listing.narrow = &plan.narrow;
+    listing.min_depth = flags.min_depth;
+
+    let bare = plan.targets[0].prefix.is_empty();
+    let dot = |line: &[u8]| -> &'static [u8] {
+        if bare && line.starts_with(b"-") {
+            b"./"
+        } else {
+            b""
+        }
+    };
+    let mut sorted: Vec<Vec<u8>> = Vec::new();
+    let mut found = 0usize;
+    let max = flags.max_results.unwrap_or(usize::MAX);
+    let mut path: Vec<u8> = Vec::with_capacity(512);
+    let shared = RefCell::new(rules);
+    listing.run(
+        |canon, closed| judge(&mut shared.borrow_mut(), canon, closed),
+        |_| Ok(true),
+        |t, rel, is_dir, _| {
+            if !fd_name_matches(plan, base_name(rel)) {
+                return Ok(true);
+            }
+            t.write_canon(rel, &mut path);
+            if flags.full_path && plan.matcher.as_ref().is_some_and(|m| !m.is_match(&path)) {
+                return Ok(true);
+            }
+            let rules = &mut shared.borrow_mut()[index_of(t).unwrap_or(0)];
+            let admitted = rules.admits(&path, is_dir);
+            if rules.unsure {
+                return Err(Stop::Source("unusual_ignore_file"));
+            }
+            if !admitted {
+                return Ok(true);
+            }
+            found += 1;
+            if flags.quiet {
+                return Ok(false);
+            }
+            let slash: &[u8] = if is_dir { b"/" } else { b"" };
+            if found <= SORT_UP_TO {
+                sorted.push([&t.prefix[..], rel, slash].concat());
+            } else {
+                for line in sorted.drain(..) {
+                    sink.line(&[dot(&line), &line])?;
+                }
+                sink.line(&[dot(rel), &t.prefix, rel, slash])?;
+            }
+            Ok(found < max)
+        },
+    )?;
+    if listing.any_direct_walked() {
+        sink.telem_mode = "direct_walk";
+    }
+    sorted.sort_by(|a, b| Path::new(OsStr::from_bytes(a)).cmp(Path::new(OsStr::from_bytes(b))));
+    for line in &sorted {
+        sink.line(&[dot(line), line])?;
+    }
+    Ok(i32::from(flags.quiet && found == 0))
+}

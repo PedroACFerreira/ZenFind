@@ -14,5 +14,6 @@ name = "zenfindd"
 path = "src/main.rs"
 
 [dependencies]
+crossbeam-channel = "0.5"
 libc = "0.2"
 zenfind-core = { path = "../zenfind-core" }

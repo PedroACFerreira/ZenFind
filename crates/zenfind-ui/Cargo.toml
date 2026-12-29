@@ -13,12 +13,29 @@ categories.workspace = true
 name = "zenfind-ui"
 path = "src/main.rs"
 
+[features]
+default = []
+# Self-tests and the headless screenshot tour (`--self-test`, `--headless-tour`).
+ui-tour = []
+
 [dependencies]
 crossbeam-channel = "0.5"
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "wayland", "x11"] }
 egui_extras = { version = "0.38.1", default-features = false }
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
-libc = "0.2"
-png = "0.18"
-regex = "1"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 zenfind-core = { path = "../zenfind-core" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Dragging files out and copying them as files (`src/drag_out.rs`).
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+calloop = "0.14"
+calloop-wayland-source = "0.4"
+raw-window-handle = "0.6"
+smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+x11rb = { version = "0.13", default-features = false }
