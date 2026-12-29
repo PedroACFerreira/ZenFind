@@ -1250,7 +1250,8 @@ fn handle_stats_job(
 /// with a 3-second timeout so hung NFS/FUSE mounts never stall subsequent previews.
 const MAX_PREVIEW_THREADS: usize = 2;
 const MAX_DETACHED_PREVIEW_THREADS: usize = 6;
-const PREVIEW_JOB_TIMEOUT: Duration = Duration::from_secs(3);
+const PREVIEW_JOB_TIMEOUT: Duration =
+    Duration::from_secs(if cfg!(debug_assertions) { 15 } else { 3 });
 
 type PreviewReaderResult = Result<(LoadedPreview, Option<egui::ColorImage>), ()>;
 

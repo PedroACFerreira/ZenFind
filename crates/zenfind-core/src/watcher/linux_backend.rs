@@ -1291,10 +1291,11 @@ impl Inotify {
             index_new_ignored_subtrees(&self.live, &self.st, nested_ignored);
         }
         if !remaining.is_empty() {
+            if refused_watch || self.st.cap_hit.load(Ordering::Relaxed) {
+                self.st.mark_dirty_subtree(&dir);
+            }
             let root_arc: Arc<Path> = Arc::from(dir.as_path());
-            let queued_ok =
-                enqueue_background_walk(&self.live, &self.st, remaining, Some(root_arc));
-            if !queued_ok || refused_watch || self.st.cap_hit.load(Ordering::Relaxed) {
+            if !enqueue_background_walk(&self.live, &self.st, remaining, Some(root_arc)) {
                 self.st.mark_dirty_subtree(&dir);
             }
         } else if refused_watch {

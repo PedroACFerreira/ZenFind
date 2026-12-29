@@ -64,7 +64,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Empty for all but the desktop builds for Linux: no container then.
     container: ${{ matrix.container }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -85,10 +85,10 @@ jobs:
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             musl: true
-          - os: macos-15-intel
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             with_gui: true
-          - os: macos-latest
+          - os: macos-26
             target: aarch64-apple-darwin
             with_gui: true
           - os: windows-2022

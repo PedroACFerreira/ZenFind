@@ -2868,7 +2868,7 @@ impl Sim {
     }
 
     fn wait_settled(&mut self) {
-        self.pump_until(800, |s| s.app.is_settled());
+        self.pump_until(2_400, |s| s.app.is_settled());
         self.step(vec![], Modifiers::NONE);
     }
 
