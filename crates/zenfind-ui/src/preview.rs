@@ -2033,6 +2033,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn sparse_tars_list_real_names_and_sizes_without_fake_entries() {
+        let Some(gnu_tar) = ["gtar", "tar"].into_iter().find(|bin| {
+            Command::new(bin)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("GNU tar"))
+        }) else {
+            return;
+        };
         let base = zenfind_core::TestScratchDir::new("zf-ui-prev", "sparse-tar");
         // 30 data regions need two extension blocks in the old GNU format. The long name goes
         // through a `path=` record or a long-name entry.
@@ -2066,7 +2074,7 @@ mod tests {
             &["--format=posix", "--sparse-version=0.1"],
             &["--format=posix", "--sparse-version=1.0"],
         ] {
-            let status = Command::new("tar")
+            let status = Command::new(gnu_tar)
                 .current_dir(&base)
                 .args(["--sparse", "--hole-detection=raw"])
                 .args(args)
