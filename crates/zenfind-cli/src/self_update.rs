@@ -3,9 +3,11 @@
 //! Queries the latest release tag via GitHub's zero-rate-limit `/releases/latest` redirect (with
 //! REST API fallback), downloads `SHA256SUMS` and the matching platform archive into a private
 //! `0700` user-cache directory (never `/tmp`), verifies the full 256-bit SHA-256 digest in pure
-//! safe Rust before unpacking, checks archive paths against traversal, atomically swaps binaries,
-//! restarts `zenfindd` if active, and re-heals coding-agent shims if previously wired.
+//! safe Rust before unpacking, blocks path-traversal and symlink/hardlink archive escapes,
+//! atomically swaps binaries, restarts `zenfindd` if active, and re-heals coding-agent shims if
+//! previously wired.
 
+use std::cmp::Ordering;
 use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -146,19 +148,102 @@ pub fn sha256_file_hex(path: &Path) -> io::Result<String> {
     Ok(hex)
 }
 
-pub fn parse_strict_semver(raw: &str) -> Option<(u64, u64, u64)> {
-    let clean = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    if clean.is_empty() || clean.contains('-') || clean.contains('+') {
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SemverKey {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<String>,
+}
+
+impl Ord for SemverKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(&other.pre) {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemverKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub fn parse_semver(raw: &str) -> Option<SemverKey> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
         return None;
     }
-    let mut parts = clean.split('.');
-    let maj = parts.next()?.parse::<u64>().ok()?;
-    let min = parts.next()?.parse::<u64>().ok()?;
-    let pat = parts.next()?.parse::<u64>().ok()?;
+    let clean = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    if clean.contains('+') {
+        let (_, build) = clean.split_once('+')?;
+        if build.is_empty()
+            || !build
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+    }
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
     if parts.next().is_some() {
         return None;
     }
-    Some((maj, min, pat))
+    let mut pre = Vec::new();
+    if let Some(p) = pre_opt {
+        if p.is_empty() {
+            return None;
+        }
+        for seg in p.split('.') {
+            if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return None;
+            }
+            pre.push(seg.to_string());
+        }
+    }
+    Some(SemverKey {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+pub fn is_valid_release_tag(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && !t.contains(['/', '\\', '?', '#'])
+        && !t.contains("..")
+        && t.bytes().all(|b| b.is_ascii_graphic())
+        && parse_semver(t).is_some()
 }
 
 pub fn lookup_expected_sha256(sums_text: &str, archive_name: &str) -> Option<String> {
@@ -180,11 +265,68 @@ pub fn lookup_expected_sha256(sums_text: &str, archive_name: &str) -> Option<Str
 }
 
 pub fn is_safe_archive_entry(entry: &str) -> bool {
-    let e = entry.trim_end_matches('\r');
-    if e.is_empty() || e.starts_with('/') || e.starts_with('\\') || e.contains(':') {
+    let e = entry.trim_end_matches(['\r', '\n']);
+    if e.is_empty()
+        || e.starts_with('/')
+        || e.starts_with('\\')
+        || e.starts_with(' ')
+        || e.contains(':')
+        || e.bytes().any(|b| b < 0x20)
+    {
         return false;
     }
-    !e.split(['/', '\\']).any(|seg| seg == "..")
+    !e.split(['/', '\\']).any(|seg| seg.trim() == "..")
+}
+
+/// Validates one verbose `tar -tvzf` listing line: rejects symlinks (`l`), hardlinks (`h`),
+/// block/char devices (`b`/`c`), FIFOs (`p`), and sockets (`s`), as well as unsafe paths.
+pub fn is_safe_tar_verbose_line(line: &str) -> bool {
+    let clean = line.trim_end_matches(['\r', '\n']);
+    if clean.is_empty() {
+        return true;
+    }
+    let Some(mode_first) = clean.bytes().next() else {
+        return false;
+    };
+    if !matches!(mode_first, b'-' | b'd') {
+        return false;
+    }
+    // Extract member path from standard GNU/BSD `tar -tv` output: 5 whitespace-separated metadata
+    // columns (`mode`, `owner/group`, `size`, `date`, `time`) or BSD 8 columns (`mode`, `links`,
+    // `owner`, `group`, `size`, `month`, `day`, `time/year`) followed by the raw entry path.
+    let cols = if clean.split_whitespace().nth(5).is_some_and(|tok| {
+        matches!(
+            tok,
+            "Jan"
+                | "Feb"
+                | "Mar"
+                | "Apr"
+                | "May"
+                | "Jun"
+                | "Jul"
+                | "Aug"
+                | "Sep"
+                | "Oct"
+                | "Nov"
+                | "Dec"
+        )
+    }) {
+        8
+    } else {
+        5
+    };
+    let mut rest = clean;
+    for _ in 0..cols {
+        rest = rest.trim_start_matches([' ', '\t']);
+        let Some(idx) = rest.find([' ', '\t']) else {
+            return false;
+        };
+        rest = &rest[idx..];
+    }
+    let path = rest
+        .strip_prefix(' ')
+        .unwrap_or(rest.trim_start_matches('\t'));
+    is_safe_archive_entry(path)
 }
 
 fn repo_web_url() -> String {
@@ -241,6 +383,22 @@ fn current_release_target() -> io::Result<(&'static str, &'static str)> {
     ))
 }
 
+fn normalize_tag_v(tag: &str) -> String {
+    let t = tag.trim();
+    if t.starts_with('v') {
+        t.to_string()
+    } else {
+        format!("v{t}")
+    }
+}
+
+fn extract_tag_from_effective_url(eff: &str) -> Option<String> {
+    let before_q = eff.trim().split(['?', '#']).next().unwrap_or("");
+    let (_, raw_tag) = before_q.rsplit_once("/releases/tag/")?;
+    let clean = raw_tag.trim_matches('/');
+    is_valid_release_tag(clean).then(|| normalize_tag_v(clean))
+}
+
 fn fetch_latest_tag(repo_url: &str) -> io::Result<String> {
     if let Ok(override_tag) = env::var("ZENFIND_UPDATE_LATEST_TAG")
         && env::var("ZENFIND_UPDATE_BASE_URL")
@@ -248,22 +406,19 @@ fn fetch_latest_tag(repo_url: &str) -> io::Result<String> {
             .is_some_and(|u| u.starts_with("file://"))
     {
         let tag = override_tag.trim().to_string();
-        if parse_strict_semver(&tag).is_none() {
+        if !is_valid_release_tag(&tag) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("invalid release tag '{tag}'"),
             ));
         }
-        return Ok(if tag.starts_with('v') {
-            tag
-        } else {
-            format!("v{tag}")
-        });
+        return Ok(normalize_tag_v(&tag));
     }
 
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let latest_url = format!("{repo_url}/releases/latest");
-    if let Ok(out) = Command::new("curl")
+    if let Ok(out) = Command::new(curl_bin)
         .args([
             "-fsSLI",
             "--proto",
@@ -279,23 +434,14 @@ fn fetch_latest_tag(repo_url: &str) -> io::Result<String> {
         ])
         .output()
         && out.status.success()
+        && let Some(tag) = extract_tag_from_effective_url(&String::from_utf8_lossy(&out.stdout))
     {
-        let eff = String::from_utf8_lossy(&out.stdout);
-        if let Some((_, tag)) = eff.trim().rsplit_once("/releases/tag/") {
-            let tag = tag.trim_matches('/');
-            if parse_strict_semver(tag).is_some() {
-                return Ok(if tag.starts_with('v') {
-                    tag.to_string()
-                } else {
-                    format!("v{tag}")
-                });
-            }
-        }
+        return Ok(tag);
     }
 
     if let Some(slug) = repo_url.strip_prefix("https://github.com/") {
         let api_url = format!("https://api.github.com/repos/{slug}/releases/latest");
-        if let Ok(out) = Command::new("curl")
+        if let Ok(out) = Command::new(curl_bin)
             .args([
                 "-fsSL",
                 "--proto",
@@ -308,33 +454,25 @@ fn fetch_latest_tag(repo_url: &str) -> io::Result<String> {
             .output()
             && out.status.success()
             && let Some(tag) = extract_json_tag_name(&String::from_utf8_lossy(&out.stdout))
-            && parse_strict_semver(&tag).is_some()
+            && is_valid_release_tag(&tag)
         {
-            return Ok(if tag.starts_with('v') {
-                tag
-            } else {
-                format!("v{tag}")
-            });
+            return Ok(normalize_tag_v(&tag));
         }
         #[cfg(windows)]
         if let Ok(out) = Command::new("powershell.exe")
             .args([
                 "-NoProfile",
+                "-NonInteractive",
                 "-Command",
-                &format!(
-                    "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (Invoke-RestMethod -UseBasicParsing '{api_url}').tag_name"
-                ),
+                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; (Invoke-RestMethod -UseBasicParsing -Uri $env:ZF_UPD_URL).tag_name",
             ])
+            .env("ZF_UPD_URL", &api_url)
             .output()
             && out.status.success()
         {
             let tag = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if parse_strict_semver(&tag).is_some() {
-                return Ok(if tag.starts_with('v') {
-                    tag
-                } else {
-                    format!("v{tag}")
-                });
+            if is_valid_release_tag(&tag) {
+                return Ok(normalize_tag_v(&tag));
             }
         }
     }
@@ -345,12 +483,8 @@ fn fetch_latest_tag(repo_url: &str) -> io::Result<String> {
 }
 
 fn extract_json_tag_name(json: &str) -> Option<String> {
-    let (_, after) = json.split_once("\"tag_name\"")?;
-    let (_, after_colon) = after.split_once(':')?;
-    let start = after_colon.find('"')? + 1;
-    let rest = &after_colon[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let parsed: serde_json::Value = serde_json::from_str(json).ok()?;
+    parsed.get("tag_name")?.as_str().map(str::to_string)
 }
 
 fn download_file(url: &str, dest: &Path) -> io::Result<()> {
@@ -364,8 +498,9 @@ fn download_file(url: &str, dest: &Path) -> io::Result<()> {
             "refusing non-HTTPS update URL",
         ));
     }
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let dest_str = dest.to_string_lossy();
-    if let Ok(status) = Command::new("curl")
+    if let Ok(status) = Command::new(curl_bin)
         .args([
             "-fsSL",
             "--proto",
@@ -384,13 +519,15 @@ fn download_file(url: &str, dest: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        let ps_cmd = format!(
-            "$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}'",
-            url.replace('\'', "''"),
-            dest_str.replace('\'', "''")
-        );
         if let Ok(status) = Command::new("powershell.exe")
-            .args(["-NoProfile", "-Command", &ps_cmd])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ProgressPreference = 'SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri $env:ZF_UPD_URL -OutFile $env:ZF_UPD_OUT",
+            ])
+            .env("ZF_UPD_URL", url)
+            .env("ZF_UPD_OUT", dest)
             .status()
             && status.success()
         {
@@ -405,12 +542,54 @@ fn verify_and_extract_archive(
     stage_dir: &Path,
     is_zip: bool,
 ) -> io::Result<()> {
-    let list_flag = if is_zip { "-tf" } else { "-tzf" };
-    let extract_flag = if is_zip { "-xf" } else { "-xzf" };
+    if is_zip {
+        #[cfg(windows)]
+        {
+            let ps_extract = "\
+$ErrorActionPreference = 'Stop'; \
+Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+$destFull = [IO.Path]::GetFullPath($env:ZF_UPD_DEST); \
+$prefix = $destFull.TrimEnd('\\') + '\\'; \
+$z = [IO.Compression.ZipFile]::OpenRead($env:ZF_UPD_ZIP); \
+try { \
+  foreach ($e in $z.Entries) { \
+    if ([string]::IsNullOrWhiteSpace($e.FullName)) { continue } \
+    $target = [IO.Path]::GetFullPath((Join-Path $destFull $e.FullName)); \
+    if (-not $target.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { \
+      throw \"Unsafe zip entry: $($e.FullName)\" \
+    } \
+  } \
+} finally { $z.Dispose() } \
+[IO.Compression.ZipFile]::ExtractToDirectory($env:ZF_UPD_ZIP, $destFull)";
+            let out = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", ps_extract])
+                .env("ZF_UPD_ZIP", archive_path)
+                .env("ZF_UPD_DEST", stage_dir)
+                .output()?;
+            if !out.status.success() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing or failing zip extraction: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "zip archives are only used on Windows targets",
+            ));
+        }
+    }
+
     let arch_s = archive_path.to_string_lossy();
     let stage_s = stage_dir.to_string_lossy();
 
-    let listed = Command::new("tar").args([list_flag, &arch_s]).output()?;
+    let listed = Command::new("tar").args(["-tvzf", &arch_s]).output()?;
     if !listed.status.success() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -418,14 +597,29 @@ fn verify_and_extract_archive(
         ));
     }
     let listing = String::from_utf8_lossy(&listed.stdout);
-    if listing.lines().next().is_none() || !listing.lines().all(is_safe_archive_entry) {
+    if listing.lines().next().is_none() || !listing.lines().all(is_safe_tar_verbose_line) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing release archive containing symlink, hardlink, device, or path-traversal entries",
+        ));
+    }
+    let plain_list = Command::new("tar").args(["-tzf", &arch_s]).output()?;
+    if !plain_list.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "failed to list downloaded release archive",
+        ));
+    }
+    let plain_names = String::from_utf8_lossy(&plain_list.stdout);
+    if plain_names.lines().next().is_none() || !plain_names.lines().all(is_safe_archive_entry) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "refusing release archive containing unsafe path entries",
         ));
     }
+
     let extracted = Command::new("tar")
-        .args([extract_flag, &arch_s, "-C", &stage_s])
+        .args(["-xzf", &arch_s, "-C", &stage_s])
         .status()?;
     if !extracted.success() {
         return Err(io::Error::other(
@@ -433,6 +627,23 @@ fn verify_and_extract_archive(
         ));
     }
     Ok(())
+}
+
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+}
+
+fn sweep_retired_binaries(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if (s.starts_with("zf") || s.starts_with("zenfind")) && s.contains(".old.") {
+            let _ = fs::remove_file(ent.path());
+        }
+    }
 }
 
 fn replace_binary_atomic(src: &Path, dest: &Path) -> io::Result<()> {
@@ -444,16 +655,7 @@ fn replace_binary_atomic(src: &Path, dest: &Path) -> io::Result<()> {
 
     #[cfg(windows)]
     {
-        // Clean up any retired `.old.*` binaries from previous updates.
-        if let Ok(rd) = fs::read_dir(parent) {
-            for ent in rd.flatten() {
-                let fnm = ent.file_name();
-                let s = fnm.to_string_lossy();
-                if s.starts_with(name) && s.contains(".old.") {
-                    let _ = fs::remove_file(ent.path());
-                }
-            }
-        }
+        sweep_retired_binaries(parent);
         let tmp = parent.join(format!(".{name}.new.{}", std::process::id()));
         fs::copy(src, &tmp)?;
         if dest.exists() && fs::remove_file(dest).is_err() {
@@ -522,18 +724,18 @@ fn refresh_zf_link(zf_dest: &Path, link_dest: &Path) -> io::Result<()> {
     }
 }
 
-fn resolve_target_install_dir() -> io::Result<PathBuf> {
+fn resolve_target_install_dir(force: bool) -> io::Result<PathBuf> {
     if let Ok(override_dir) = env::var("ZENFIND_UPDATE_INSTALL_DIR")
         && !override_dir.is_empty()
     {
         return Ok(PathBuf::from(override_dir));
     }
     let exe = env::current_exe()?;
-    if is_package_managed_binary(&exe) {
+    if !force && is_package_managed_binary(&exe) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!(
-                "ZenFind at {} is managed by a system package manager (update via Nix/Homebrew/apt/dnf instead)",
+                "ZenFind at {} is managed by a system or package manager (update via your package manager, or pass --force)",
                 exe.display()
             ),
         ));
@@ -611,14 +813,15 @@ fn reheal_wired_agents_if_present(zf_bin: &Path, quiet: bool) {
 
 pub fn run_self_update(opts: UpdateOpts) -> io::Result<()> {
     let cur_str = env!("CARGO_PKG_VERSION");
-    let cur_ver = parse_strict_semver(cur_str)
+    let cur_ver = parse_semver(cur_str)
         .ok_or_else(|| io::Error::other(format!("invalid current version '{cur_str}'")))?;
-    let install_dir = resolve_target_install_dir()?;
+    let install_dir = resolve_target_install_dir(opts.force)?;
+    sweep_retired_binaries(&install_dir);
     let repo_url = repo_web_url();
 
     touch_autoupdate_stamp();
     let latest_tag = fetch_latest_tag(&repo_url)?;
-    let latest_ver = parse_strict_semver(&latest_tag).ok_or_else(|| {
+    let latest_ver = parse_semver(&latest_tag).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("refusing non-standard release tag '{latest_tag}'"),
@@ -694,10 +897,10 @@ pub fn run_self_update(opts: UpdateOpts) -> io::Result<()> {
     let exe_sfx = env::consts::EXE_SUFFIX;
     let src_zf = unpacked_dir.join(format!("zf{exe_sfx}"));
     let src_daemon = unpacked_dir.join(format!("zenfindd{exe_sfx}"));
-    if !src_zf.is_file() || !src_daemon.is_file() {
+    if !is_regular_non_symlink(&src_zf) || !is_regular_non_symlink(&src_daemon) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("verified archive {archive_name} is missing zf or zenfindd"),
+            format!("verified archive {archive_name} is missing regular binary zf or zenfindd"),
         ));
     }
 
@@ -727,7 +930,7 @@ pub fn run_self_update(opts: UpdateOpts) -> io::Result<()> {
 
     let src_ui = unpacked_dir.join(format!("zenfind-ui{exe_sfx}"));
     let dst_ui = install_dir.join(format!("zenfind-ui{exe_sfx}"));
-    if src_ui.is_file() && dst_ui.is_file() {
+    if is_regular_non_symlink(&src_ui) && dst_ui.is_file() {
         replace_binary_atomic(&src_ui, &dst_ui)?;
     }
 
@@ -759,10 +962,24 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
 
-        assert_eq!(parse_strict_semver("v0.9.0"), Some((0, 9, 0)));
-        assert_eq!(parse_strict_semver("16.2.0"), Some((16, 2, 0)));
-        assert_eq!(parse_strict_semver("v0.9.0-rc1"), None);
-        assert_eq!(parse_strict_semver("invalid"), None);
+        let v090 = parse_semver("v0.9.0").unwrap();
+        let v090_rc2 = parse_semver("0.9.0-rc.2").unwrap();
+        let v090_rc10 = parse_semver("0.9.0-rc.10+build.5").unwrap();
+        assert!(v090 > v090_rc10);
+        assert!(v090_rc10 > v090_rc2);
+        assert!(parse_semver("invalid").is_none());
+        assert!(!is_valid_release_tag("v1.0.0/../../evil"));
+        assert_eq!(
+            extract_tag_from_effective_url(
+                "https://github.com/PedroACFerreira/ZenFind/releases/tag/v0.9.0?utm=1#top"
+            )
+            .as_deref(),
+            Some("v0.9.0")
+        );
+        assert_eq!(
+            extract_json_tag_name(r#"{"name":"rel","tag_name":"v0.9.1"}"#).as_deref(),
+            Some("v0.9.1")
+        );
 
         let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  zenfind-99.0.0-x86_64-unknown-linux-gnu.tar.gz\n";
         assert_eq!(
@@ -777,6 +994,17 @@ mod tests {
         ));
         assert!(!is_safe_archive_entry("/etc/passwd"));
         assert!(!is_safe_archive_entry("zenfind/../../evil"));
+        assert!(!is_safe_archive_entry(" ../leading-space-escape"));
         assert!(!is_safe_archive_entry("C:\\evil.exe"));
+
+        assert!(is_safe_tar_verbose_line(
+            "-rwxr-xr-x 0/0 3145728 2026-12-29 20:00 zenfind-0.9.0-x86_64-unknown-linux-musl/zf"
+        ));
+        assert!(!is_safe_tar_verbose_line(
+            "lrwxrwxrwx 0/0 0 2026-12-29 20:00 zenfind-0.9.0/zf -> /etc/passwd"
+        ));
+        assert!(!is_safe_tar_verbose_line(
+            "hrwxr-xr-x 0/0 0 2026-12-29 20:00 zenfind-0.9.0/zf link to /etc/passwd"
+        ));
     }
 }

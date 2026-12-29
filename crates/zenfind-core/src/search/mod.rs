@@ -38,12 +38,15 @@ pub use rank::cmp_bytes_ci;
 pub(crate) use verify::{enclosing_skip_end, os_str};
 pub use verify::{path_has_hidden_component, path_has_ignored_component};
 
-use dupes::{try_eval_streaming_dupe, try_eval_unfiltered_col_dupe, try_eval_unfiltered_name_dupe};
+use dupes::{
+    filter_and_bound_dupes_by_name, try_eval_streaming_dupe, try_eval_unfiltered_col_dupe,
+    try_eval_unfiltered_name_dupe,
+};
 use listing::PathCache;
 use plan::{eval_branch_base, eval_branch_base_into_bitmap};
 use rank::{
     CHUNK_BOUND_MAX, MtimeColumn, SizeColumn, cand_is_live, cand_make_live, cmp_cand,
-    filter_dupes_by_column, filter_dupes_by_name, sort_cands,
+    filter_dupes_by_column, sort_cands,
 };
 use scan::AtomicBitset;
 use verify::VerifyFlags;
@@ -492,6 +495,18 @@ pub(super) fn select_candidates(
             cands.extend_from_slice(&live_hits);
             if query.dupe_mode == DupeMode::None {
                 (base_total + lc, cands, lc)
+            } else if query.dupe_mode == DupeMode::Name {
+                let (dup_total, dup_cands) = filter_and_bound_dupes_by_name(
+                    base,
+                    live_added,
+                    &query.branches,
+                    cands,
+                    query.modes.match_case,
+                    query.dupe_negated,
+                    effective_sort,
+                    bound_cap,
+                );
+                (dup_total, dup_cands, lc)
             } else {
                 let mut all = if query.dupe_negated {
                     cands.clone()
@@ -499,10 +514,7 @@ pub(super) fn select_candidates(
                     Vec::new()
                 };
                 match query.dupe_mode {
-                    DupeMode::None => {}
-                    DupeMode::Name => {
-                        filter_dupes_by_name(base, live_added, &mut cands, query.modes.match_case);
-                    }
+                    DupeMode::None | DupeMode::Name => {}
                     DupeMode::Size => {
                         filter_dupes_by_column(base, live_added, &mut cands, SizeColumn);
                     }

@@ -3,17 +3,21 @@
 //! Only enabled when `~/.config/zenfind/autoupdate` is `"on"` (written by `install.sh` / `install.ps1`
 //! unless `--no-auto-update` / `-NoAutoUpdate` is passed, or via `zf --auto-update on`), and never runs
 //! inside CI, Cargo tests, or immutable system/package-manager prefixes (`/nix/store`, Homebrew Cellar,
-//! `/usr/bin`).
+//! `/usr/bin`, Scoop, Chocolatey, Winget, Cargo).
 
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::paths::{find_sibling_binary, user_cache_dir, user_config_dir, write_private_file};
+use crate::paths::{
+    ensure_private_dir, find_sibling_binary, user_cache_dir, user_config_dir, write_private_file,
+};
 
 pub const AUTOUPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+const AUTOUPDATE_LOCK_STALE: Duration = Duration::from_secs(600);
 
 pub fn autoupdate_config_file() -> PathBuf {
     user_config_dir().join("autoupdate")
@@ -21,6 +25,10 @@ pub fn autoupdate_config_file() -> PathBuf {
 
 pub fn autoupdate_stamp_file() -> PathBuf {
     user_cache_dir().join("autoupdate.stamp")
+}
+
+pub fn autoupdate_lock_file() -> PathBuf {
+    user_cache_dir().join("autoupdate.lock")
 }
 
 fn parse_bool_mode(raw: &str) -> Option<bool> {
@@ -34,14 +42,21 @@ fn parse_bool_mode(raw: &str) -> Option<bool> {
 /// True if immutable package-manager or OS-managed directory owns `exe`.
 pub fn is_package_managed_binary(exe: &Path) -> bool {
     let resolved = fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
-    let s = resolved.to_string_lossy();
-    s.starts_with("/nix/store/")
-        || s.contains("/Cellar/")
-        || s.starts_with("/opt/homebrew/")
-        || s.starts_with("/usr/bin/")
-        || s.starts_with("/bin/")
-        || s.starts_with("/sbin/")
-        || s.starts_with("/usr/sbin/")
+    let norm = resolved.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    lower.starts_with("/nix/store/")
+        || lower.contains("/cellar/")
+        || lower.starts_with("/opt/homebrew/")
+        || lower.starts_with("/usr/bin/")
+        || lower.starts_with("/bin/")
+        || lower.starts_with("/sbin/")
+        || lower.starts_with("/usr/sbin/")
+        || lower.contains("/.cargo/bin/")
+        || lower.contains("/cargo/bin/")
+        || lower.contains("/scoop/apps/")
+        || lower.contains("/scoop/shims/")
+        || lower.contains("/chocolatey/")
+        || lower.contains("/microsoft/winget/")
 }
 
 pub fn is_autoupdate_enabled() -> bool {
@@ -107,13 +122,48 @@ pub fn set_autoupdate_mode(mode: &str) -> Result<String, String> {
     }
 }
 
-/// Fast (~2 µs when fresh or disabled) check that spawns a detached `zf --update --quiet-auto`
-/// at most once every 24 hours when automatic updates are enabled.
-pub fn maybe_spawn_background_autoupdate() {
+fn claim_autoupdate_slot(stamp: &Path, lock: &Path) -> bool {
+    if let Ok(meta) = fs::metadata(stamp)
+        && let Ok(modified) = meta.modified()
+        && modified
+            .elapsed()
+            .is_ok_and(|age| age < AUTOUPDATE_INTERVAL)
+    {
+        return false;
+    }
+    if let Some(parent) = lock.parent() {
+        let _ = ensure_private_dir(parent);
+    }
+    if let Ok(lmeta) = fs::metadata(lock)
+        && lmeta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age >= AUTOUPDATE_LOCK_STALE)
+    {
+        let _ = fs::remove_file(lock);
+    }
+    let mut lf = match OpenOptions::new().write(true).create_new(true).open(lock) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let _ = writeln!(lf, "{}", std::process::id());
+    drop(lf);
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let ok = write_private_file(stamp, format!("{now_secs}\n").as_bytes()).is_ok();
+    let _ = fs::remove_file(lock);
+    ok
+}
+
+fn spawn_autoupdate_inner(reap_in_background: bool) {
     if cfg!(test)
         || env::var_os("CI").is_some_and(|v| v == "true" || v == "1")
         || env::var_os("RUST_TEST_THREADS").is_some()
         || env::var_os("NEXTEST").is_some()
+        || env::var_os("CARGO_MANIFEST_DIR").is_some()
         || !is_autoupdate_enabled()
     {
         return;
@@ -136,11 +186,16 @@ pub fn maybe_spawn_background_autoupdate() {
     if is_package_managed_binary(&zf_bin) {
         return;
     }
+    let bin_s = zf_bin.to_string_lossy();
+    if bin_s.contains("/target/debug/")
+        || bin_s.contains("/target/release/")
+        || bin_s.contains("\\target\\debug\\")
+        || bin_s.contains("\\target\\release\\")
+    {
+        return;
+    }
 
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    if write_private_file(&stamp, format!("{now_secs}\n").as_bytes()).is_err() {
+    if !claim_autoupdate_slot(&stamp, &autoupdate_lock_file()) {
         return;
     }
 
@@ -153,7 +208,26 @@ pub fn maybe_spawn_background_autoupdate() {
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0200);
-    let _ = cmd.spawn();
+    if let Ok(mut child) = cmd.spawn()
+        && reap_in_background
+    {
+        let _ = std::thread::Builder::new()
+            .name("zf-upd-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+}
+
+/// Fast (~2 µs when fresh or disabled) check for short-lived CLI binaries (`zf`).
+pub fn maybe_spawn_background_autoupdate() {
+    spawn_autoupdate_inner(false);
+}
+
+/// Background auto-update check for long-running daemons (`zenfindd`), reaping the child
+/// exit status on a background thread so `zenfindd` never accumulates `<defunct>` zombies.
+pub fn maybe_spawn_background_autoupdate_reaped() {
+    spawn_autoupdate_inner(true);
 }
 
 #[cfg(test)]
@@ -161,7 +235,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_autoupdate_modes_and_package_paths() {
+    fn parse_autoupdate_modes_package_paths_and_atomic_claim() {
         assert_eq!(parse_bool_mode("on"), Some(true));
         assert_eq!(parse_bool_mode("OFF"), Some(false));
         assert_eq!(parse_bool_mode("maybe"), None);
@@ -171,8 +245,23 @@ mod tests {
         assert!(is_package_managed_binary(Path::new(
             "/opt/homebrew/Cellar/zenfind/0.9.0/bin/zf"
         )));
+        assert!(is_package_managed_binary(Path::new(
+            r"C:\Users\alice\scoop\apps\zenfind\current\zf.exe"
+        )));
+        assert!(is_package_managed_binary(Path::new(
+            r"C:\ProgramData\chocolatey\bin\zf.exe"
+        )));
+        assert!(is_package_managed_binary(Path::new(
+            "/home/alice/.cargo/bin/zf"
+        )));
         assert!(!is_package_managed_binary(Path::new(
             "/home/alice/.local/bin/zf"
         )));
+
+        let dir = crate::TestScratchDir::new("zf-autoupdate", "claim");
+        let stamp = dir.join("autoupdate.stamp");
+        let lock = dir.join("autoupdate.lock");
+        assert!(claim_autoupdate_slot(&stamp, &lock));
+        assert!(!claim_autoupdate_slot(&stamp, &lock));
     }
 }

@@ -8,8 +8,9 @@ use crate::name_tables::NameDupeTop;
 use crate::query::{DupeMode, KindFilter, ParsedQuery, QueryBranch, SortBy};
 use crate::search::rank::{
     CHUNK_BOUND_MAX, ChunkRanker, DupeColumn, MtimeColumn, NameDupeBuilder, RankerSeed,
-    SharedCutoff, SizeColumn, ValueDupes, ValueDupesLocal, cand_live_idx, cand_make_live, cmp_base,
-    cmp_bytes_ci, cmp_cand, for_each_live_name_group,
+    SharedCutoff, SizeColumn, ValueDupes, ValueDupesLocal, cand_is_live, cand_live_idx,
+    cand_make_live, cmp_base, cmp_bytes_ci, cmp_cand, filter_dupes_by_name,
+    for_each_live_name_group,
 };
 use crate::search::verify::{ExtFilter, VerifyFlags};
 
@@ -1554,4 +1555,182 @@ pub(crate) fn try_eval_streaming_dupe(
         DupeMode::Size => scan.by_column(SizeColumn, live_hits, sort, take_cap),
         DupeMode::Modified => scan.by_column(MtimeColumn, live_hits, sort, take_cap),
     })
+}
+
+/// Top-K-aware `DupeMode::Name` filter over pre-selected branch candidates (`dupe: *.rs`,
+/// `dupe: *.rs | *.toml`, etc.): selects the top `take_cap` duplicate canonical names directly
+/// from `NameDupeOracle::dup_canon_bits` before scanning `cands`, avoiding retaining or sorting
+/// hundreds of thousands of duplicate entries when `take_cap` is bounded.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_and_bound_dupes_by_name(
+    base: &MmapIndex,
+    live: &[LiveEntry],
+    branches: &[QueryBranch],
+    mut cands: Vec<u32>,
+    match_case: bool,
+    negated: bool,
+    sort: SortBy,
+    take_cap: usize,
+) -> (u64, Vec<u32>) {
+    if cands.is_empty() {
+        return (0, Vec::new());
+    }
+    let unc = base.unique_name_count() as usize;
+    if cands.len() < 16_384 || unc == 0 {
+        let mut all = if negated { cands.clone() } else { Vec::new() };
+        filter_dupes_by_name(base, live, &mut cands, match_case);
+        if negated {
+            cands.sort_unstable();
+            all.retain(|c| cands.binary_search(c).is_err());
+            cands = all;
+        }
+        return (cands.len() as u64, cands);
+    }
+
+    let entries = base.entries();
+    let builder = NameDupeBuilder::new(base, match_case);
+    let live_cands: Vec<u32> = cands
+        .par_chunks(32_768)
+        .flat_map_iter(|chunk| {
+            let mut l_local = Vec::new();
+            for &c in chunk {
+                if cand_is_live(c) {
+                    l_local.push(c);
+                } else {
+                    builder.observe_nid(entries[c as usize].name_id);
+                }
+            }
+            l_local
+        })
+        .collect();
+    let oracle = builder.finish(live, &live_cands);
+
+    if take_cap == 0 {
+        let base_cnt: u64 = cands
+            .par_chunks(32_768)
+            .map(|chunk| {
+                let mut n = 0u64;
+                for &c in chunk {
+                    if !cand_is_live(c)
+                        && oracle.is_dup_base_nid(entries[c as usize].name_id) != negated
+                    {
+                        n += 1;
+                    }
+                }
+                n
+            })
+            .sum();
+        let live_cnt = live_cands
+            .iter()
+            .filter(|&&lc| oracle.is_dup_live(lc) != negated)
+            .count() as u64;
+        return (base_cnt + live_cnt, Vec::new());
+    }
+
+    if !negated && take_cap <= CHUNK_BOUND_MAX && matches!(sort, SortBy::NameAsc | SortBy::NameDesc)
+    {
+        let desc = matches!(sort, SortBy::NameDesc);
+        let cmp_n = |a: u32, b: u32| {
+            let o = cmp_bytes_ci(base.name_bytes_by_id(a), base.name_bytes_by_id(b));
+            if desc { o.reverse() } else { o }
+        };
+        let prune = |v: &mut Vec<u32>| -> Option<u32> {
+            if v.len() > take_cap {
+                let (_, &mut kth, _) = v.select_nth_unstable_by(take_cap - 1, |&a, &b| cmp_n(a, b));
+                v.retain(|&n| cmp_n(n, kth).is_le());
+                return Some(kth);
+            }
+            None
+        };
+        let dup_words = oracle.dup_canon_bits();
+        let mut best_nids: Vec<u32> = dup_words
+            .par_chunks(2_048)
+            .enumerate()
+            .flat_map_iter(|(ci, words)| {
+                let word_base = (ci * 2_048) as u32;
+                let mut v = Vec::new();
+                let mut cut: Option<u32> = None;
+                for (wi, &raw) in words.iter().enumerate() {
+                    let mut w = raw;
+                    let base_nid = (word_base + wi as u32) << 6;
+                    while w != 0 {
+                        let nid = base_nid + w.trailing_zeros();
+                        w &= w - 1;
+                        if cut.is_none_or(|kth| cmp_n(nid, kth).is_le()) {
+                            v.push(nid);
+                            if v.len() >= take_cap * 4 + 64 {
+                                cut = prune(&mut v).or(cut);
+                            }
+                        }
+                    }
+                }
+                prune(&mut v);
+                v
+            })
+            .collect();
+        prune(&mut best_nids);
+        let mut top_bits = vec![0u64; dup_words.len()];
+        for n in best_nids {
+            if let Some(slot) = top_bits.get_mut((n >> 6) as usize) {
+                *slot |= 1u64 << (n & 63);
+            }
+        }
+
+        let parts: Vec<(u64, Vec<u32>)> = cands
+            .par_chunks(32_768)
+            .map(|chunk| {
+                let mut cnt = 0u64;
+                let mut local = Vec::new();
+                for &c in chunk {
+                    if cand_is_live(c) {
+                        continue;
+                    }
+                    let canon = oracle.canon_nid(entries[c as usize].name_id);
+                    if bit_is_set(dup_words, canon) {
+                        cnt += 1;
+                        if bit_is_set(&top_bits, canon) {
+                            local.push(c);
+                        }
+                    }
+                }
+                (cnt, local)
+            })
+            .collect();
+        let mut exact_total: u64 = parts.iter().map(|(n, _)| *n).sum();
+        let mut out: Vec<u32> = Vec::with_capacity(parts.iter().map(|(_, v)| v.len()).sum());
+        for (_, v) in parts {
+            out.extend_from_slice(&v);
+        }
+        let mut live_dups: Vec<u32> = live_cands
+            .into_iter()
+            .filter(|&lc| oracle.is_dup_live(lc))
+            .collect();
+        exact_total += live_dups.len() as u64;
+        if live_dups.len() > take_cap {
+            let cmp = |a: &u32, b: &u32| cmp_cand(base, live, *a, *b, sort, branches);
+            live_dups.select_nth_unstable_by(take_cap - 1, cmp);
+            live_dups.truncate(take_cap);
+        }
+        out.extend_from_slice(&live_dups);
+        return (exact_total, out);
+    }
+
+    let kept: Vec<u32> = cands
+        .par_chunks(32_768)
+        .flat_map_iter(|chunk| {
+            let mut local = Vec::new();
+            for &c in chunk {
+                let is_dup = if cand_is_live(c) {
+                    oracle.is_dup_live(c)
+                } else {
+                    oracle.is_dup_base_nid(entries[c as usize].name_id)
+                };
+                if is_dup != negated {
+                    local.push(c);
+                }
+            }
+            local
+        })
+        .collect();
+    (kept.len() as u64, kept)
 }

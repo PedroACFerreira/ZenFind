@@ -385,13 +385,15 @@ detect_arch() {
 resolve_version() {
     if [[ -z "$VERSION" ]]; then
         local eff_url=""
-        eff_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+        eff_url="$(curl -fsSLI --proto '=https' --tlsv1.2 -o /dev/null -w '%{url_effective}' "https://github.com/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+        eff_url="${eff_url%%\?*}"
+        eff_url="${eff_url%%#*}"
         if [[ "$eff_url" == *"/releases/tag/v"* ]]; then
             VERSION="v${eff_url##*/releases/tag/v}"
             VERSION="${VERSION%/}"
         fi
         if [[ -z "$VERSION" ]]; then
-            VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+            VERSION="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
         fi
         if [[ -z "$VERSION" ]]; then
             echo "Could not determine latest ZenFind release; pass --version v0.9.0 or install from source." >&2
@@ -399,6 +401,10 @@ resolve_version() {
         fi
     elif [[ "$VERSION" != v* ]]; then
         VERSION="v${VERSION}"
+    fi
+    if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+        echo "Invalid release version tag: ${VERSION}" >&2
+        exit 1
     fi
     VER_NUM="${VERSION#v}"
 }
@@ -410,16 +416,24 @@ prepare_download() {
     mkdir -p "$CACHE_PARENT"
     TMP_BASE="$(mktemp -d "${CACHE_PARENT}/zenfind-install.XXXXXX")"
     trap 'rm -rf "$TMP_BASE"' EXIT
-    curl -fsSL "${BASE_URL}/SHA256SUMS" -o "${TMP_BASE}/SHA256SUMS"
+    curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/SHA256SUMS" -o "${TMP_BASE}/SHA256SUMS"
 }
 
 # Download an archive of the release, check it and unpack it into TMP_BASE.
 fetch_archive() {
-    local archive="$1" check=(sha256sum -c -)
+    local archive="$1" check=(sha256sum -c -) listing verbose
     command -v sha256sum >/dev/null 2>&1 || check=(shasum -a 256 -c -)
-    curl -fsSL "${BASE_URL}/${archive}" -o "${TMP_BASE}/${archive}"
+    curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${archive}" -o "${TMP_BASE}/${archive}"
     (cd "$TMP_BASE" && grep "  ${archive}$" SHA256SUMS | "${check[@]}")
-    tar xzf "${TMP_BASE}/${archive}" -C "$TMP_BASE"
+    listing="$(tar -tzf "${TMP_BASE}/${archive}")"
+    verbose="$(tar -tvzf "${TMP_BASE}/${archive}")"
+    if [[ -z "$listing" ]] \
+        || printf '%s\n' "$listing" | LC_ALL=C grep -Eq '(^/|\\|:|(^|/)\.\.(/|$))' \
+        || printf '%s\n' "$verbose" | LC_ALL=C grep -Eq '^[^-d]'; then
+        echo "Refusing release archive with unsafe path or link entries: ${archive}" >&2
+        exit 1
+    fi
+    tar -xzf "${TMP_BASE}/${archive}" -C "$TMP_BASE"
 }
 
 # A path may hold what XML reads as markup.

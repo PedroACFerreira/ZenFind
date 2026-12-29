@@ -1582,11 +1582,21 @@ impl<'a> NameDupeBuilder<'a> {
 
 impl NameDupeOracle<'_> {
     #[inline(always)]
-    pub fn is_dup_base_nid(&self, nid: u32) -> bool {
-        let c = match self.aliases {
+    pub fn canon_nid(&self, nid: u32) -> u32 {
+        match self.aliases {
             Some(a) => a.canonical_of(nid),
             None => nid,
-        } as usize;
+        }
+    }
+
+    #[inline(always)]
+    pub fn dup_canon_bits(&self) -> &[u64] {
+        &self.dup_canon_bits
+    }
+
+    #[inline(always)]
+    pub fn is_dup_base_nid(&self, nid: u32) -> bool {
+        let c = self.canon_nid(nid) as usize;
         self.dup_canon_bits
             .get(c >> 6)
             .is_some_and(|&w| ((w >> (c & 63)) & 1) != 0)

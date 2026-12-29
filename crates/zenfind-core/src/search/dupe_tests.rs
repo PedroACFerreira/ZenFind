@@ -1418,3 +1418,93 @@ fn zfncfld2_sizedupe_and_dmdupe_exact_parity_across_sorts_and_live_delta() {
     live_oracle.remove_path(&root.join("sub"));
     assert_all_match(&live_fast, &live_oracle);
 }
+
+#[test]
+fn large_filtered_name_dupe_top_k_matches_oracle_across_sorts_and_delta() {
+    let dir = crate::test_scratch_dir("zenfind-test", "large_ext_dupe");
+    let root = crate::paths::index_path(&dir.join("ws")).into_owned();
+    std::fs::create_dir_all(&root).unwrap();
+    let r = root.to_string_lossy().to_string();
+
+    // Generate >16,384 `.rs` files in memory via `mk_dir` so `filter_and_bound_dupes_by_name`
+    // exercises the parallel `dup_canon_bits` top-K pushdown (`cands.len() >= 16_384`), including
+    // case-fold aliases (`dup_NNN.rs` vs `DUP_NNN.rs`)!
+    let mut sub_nodes = Vec::with_capacity(34);
+    for sub in 0..34u32 {
+        let mut files_owned: Vec<(String, u64, i64)> = Vec::with_capacity(520);
+        for f in 0..520u32 {
+            let fname = if f < 40 {
+                if sub % 2 == 0 {
+                    format!("dup_{f:03}.rs")
+                } else {
+                    format!("DUP_{f:03}.rs")
+                }
+            } else {
+                format!("uniq_{sub:02}_{f:03}.rs")
+            };
+            files_owned.push((fname, 10, 100));
+        }
+        let refs: Vec<(&str, u64, i64)> = files_owned
+            .iter()
+            .map(|(n, sz, mt)| (n.as_str(), *sz, *mt))
+            .collect();
+        sub_nodes.push(mk_dir(&format!("crate_{sub:02}"), 1, &refs, vec![]));
+    }
+    let tree = mk_dir(&r, 1, &[], sub_nodes);
+    let (live, _idx) = build_root_live("large_ext_dupe", &r, tree);
+
+    // Add a live duplicate ahead of `dup_000.rs` (`00_live_dup.rs` x2).
+    for k in ["a", "b"] {
+        let kd = root.join(format!("live_{k}"));
+        std::fs::create_dir_all(&kd).unwrap();
+        let p = kd.join("00_live_dup.rs");
+        std::fs::write(&p, b"// live\n").unwrap();
+        live.upsert_path(&p);
+    }
+
+    let expected_dup_total: u64 = 40 * 34 + 2;
+    let pq = ParsedQuery::parse("dupe: *.rs");
+    for sort in [
+        SortBy::Relevance,
+        SortBy::NameAsc,
+        SortBy::NameDesc,
+        SortBy::PathAsc,
+    ] {
+        let bounded = execute_live_search(
+            &live,
+            &pq,
+            &SearchOptions {
+                limit: 20,
+                offset: 0,
+                sort,
+                ..SearchOptions::default()
+            },
+        );
+        let full = execute_live_search(
+            &live,
+            &pq,
+            &SearchOptions {
+                limit: 100_000,
+                offset: 0,
+                sort,
+                ..SearchOptions::default()
+            },
+        );
+        assert_eq!(bounded.total_matches, expected_dup_total);
+        assert_eq!(full.total_matches, expected_dup_total);
+        let b_paths: Vec<&str> = bounded.hits.iter().map(|h| h.path.as_str()).collect();
+        let f_paths: Vec<&str> = full.hits.iter().take(20).map(|h| h.path.as_str()).collect();
+        assert_eq!(b_paths, f_paths, "mismatch for sort={sort:?}");
+    }
+
+    let count_only = execute_live_search(
+        &live,
+        &pq,
+        &SearchOptions {
+            limit: 0,
+            ..SearchOptions::default()
+        },
+    );
+    assert_eq!(count_only.total_matches, expected_dup_total);
+    assert!(count_only.hits.is_empty());
+}

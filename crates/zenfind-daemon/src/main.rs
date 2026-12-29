@@ -941,7 +941,7 @@ fn main() -> io::Result<()> {
             && last_autoupdate_probe.elapsed() >= Duration::from_secs(600)
         {
             last_autoupdate_probe = Instant::now();
-            zenfind_core::autoupdate::maybe_spawn_background_autoupdate();
+            zenfind_core::autoupdate::maybe_spawn_background_autoupdate_reaped();
         }
         let idle_sec = now_sec.saturating_sub(ctx.track.last_mmap_sec.load(Ordering::Relaxed));
         let heavy_idle_sec =

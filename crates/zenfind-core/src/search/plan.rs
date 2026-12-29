@@ -941,6 +941,30 @@ fn verify_or_bound_cands(
     };
     let skip_hidden = !flags.include_hidden && branch.hidden_filter.is_none();
     let do_skip_watermark = flags.skip_ignored || skip_hidden;
+    if preverified
+        && bitmap.is_none()
+        && !do_skip_watermark
+        && extf.excluded_ranges.is_empty()
+        && size_pre.is_none()
+        && mtime_pre.is_none()
+        && !delta.has_deletions()
+    {
+        let total = cands.len() as u64;
+        if take_cap == 0 {
+            return (total, Vec::new());
+        }
+        if take_cap >= cands.len() {
+            return (total, cands);
+        }
+        if matches!(sort, SortBy::PathAsc) {
+            cands.truncate(take_cap);
+            return (total, cands);
+        }
+        if matches!(sort, SortBy::PathDesc) {
+            let out = cands.iter().rev().take(take_cap).copied().collect();
+            return (total, out);
+        }
+    }
     let inner_flags = VerifyFlags {
         include_hidden: flags.include_hidden || skip_hidden,
         skip_ignored: false,

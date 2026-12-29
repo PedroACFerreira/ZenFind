@@ -123,8 +123,8 @@ function Get-Release([string]$Into) {
     $tag = $Version
     if (-not $tag) {
         if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
-            $eff = & curl.exe -fsSLI -o NUL -w '%{url_effective}' "https://github.com/$RepoSlug/releases/latest" 2>$null
-            if ($eff -match '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)') { $tag = $Matches[1] }
+            $eff = & curl.exe -fsSLI --proto '=https' --tlsv1.2 -o NUL -w '%{url_effective}' "https://github.com/$RepoSlug/releases/latest" 2>$null
+            if ($eff -match '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)') { $tag = $Matches[1] }
         }
         if (-not $tag) {
             $tag = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$RepoSlug/releases/latest").tag_name
@@ -132,6 +132,9 @@ function Get-Release([string]$Into) {
         if (-not $tag) { throw 'Could not determine the latest ZenFind release; pass -Version v0.9.0.' }
     } elseif (-not $tag.StartsWith('v')) {
         $tag = "v$tag"
+    }
+    if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
+        throw "Invalid ZenFind release tag: $tag"
     }
     $stage = "zenfind-$($tag.Substring(1))-$arch-pc-windows-msvc"
     $url = "https://github.com/$RepoSlug/releases/download/$tag"
@@ -147,7 +150,22 @@ function Get-Release([string]$Into) {
     Invoke-WebRequest -UseBasicParsing "$url/$stage.zip" -OutFile $zip
     $got = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
     if ($got -ne $want) { throw "SHA-256 mismatch for $stage.zip: expected $want, got $got" }
-    Expand-Archive -LiteralPath $zip -DestinationPath $Into -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $intoFull = [IO.Path]::GetFullPath($Into)
+    $intoPrefix = $intoFull.TrimEnd('\') + '\'
+    $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($entry in $archive.Entries) {
+            if ([string]::IsNullOrWhiteSpace($entry.FullName)) { continue }
+            $entryDest = [IO.Path]::GetFullPath((Join-Path $intoFull $entry.FullName))
+            if (-not $entryDest.StartsWith($intoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw "Refusing to extract $stage.zip with unsafe path '$($entry.FullName)'"
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $intoFull)
     return Join-Path $Into $stage
 }
 
