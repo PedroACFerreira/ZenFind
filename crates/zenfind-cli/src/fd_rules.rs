@@ -3,8 +3,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::fs;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -207,10 +206,17 @@ impl FdRules {
         {
             return None;
         }
-        let dot_git = fs::metadata(dir.join(".git")).ok();
+        let dot_git = match fs::symlink_metadata(dir.join(".git")) {
+            Ok(m) if m.file_type().is_symlink() => {
+                self.unsure = true;
+                None
+            }
+            Ok(m) => Some(m),
+            Err(_) => None,
+        };
         let exclude = dot_git
             .as_ref()
-            .and_then(|m| git_common_dir(dir, m.is_file()))
+            .and_then(|m| git_common_dir(dir, m.is_file(), &mut self.unsure))
             .map(|d| d.join("info/exclude"));
         let files = [
             self.parse(dir, Some(dir.join(".fdignore"))),
@@ -223,20 +229,70 @@ impl FdRules {
     }
 
     fn parse(&mut self, dir: &Path, file: Option<PathBuf>) -> Gitignore {
-        let Some((f, text)) = file.and_then(|f| fs::read(&f).ok().map(|t| (f, t))) else {
+        let Some(f) = file else {
             return Gitignore::empty();
         };
-        self.unsure |= std::str::from_utf8(&text).is_err()
-            || text.split(|&b| b == b'\n').any(|line| {
-                let line = line.strip_suffix(b"\r").unwrap_or(line);
-                matches!(line.trim_ascii(), b"!" | b"/" | b"!/")
-                    || line.last().is_some_and(u8::is_ascii_whitespace)
-                        && (line.contains(&b'\\') || !line.ends_with(b" "))
-            });
+        let Some(text) = read_safe_ignore_bytes(&f, &mut self.unsure) else {
+            return Gitignore::empty();
+        };
+        let Ok(utf8) = std::str::from_utf8(&text) else {
+            self.unsure = true;
+            return Gitignore::empty();
+        };
+        if text.split(|&b| b == b'\n').any(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            matches!(line.trim_ascii(), b"!" | b"/" | b"!/")
+                || line.last().is_some_and(u8::is_ascii_whitespace)
+                    && (line.contains(&b'\\') || !line.ends_with(b" "))
+        }) {
+            self.unsure = true;
+        }
         let mut builder = GitignoreBuilder::new(dir);
-        builder.add(f);
+        for line in utf8.lines() {
+            if builder.add_line(Some(dir.to_path_buf()), line).is_err() {
+                self.unsure = true;
+                return Gitignore::empty();
+            }
+        }
         builder.build().unwrap_or_else(|_| Gitignore::empty())
     }
+}
+
+fn read_safe_ignore_bytes(path: &Path, unsure: &mut bool) -> Option<Vec<u8>> {
+    const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        // An in-repo symlinked ignore file falls back safely instead of acting as an oracle or
+        // opening FIFOs/devices outside the repository.
+        *unsure = true;
+        return None;
+    }
+    if !meta.file_type().is_file() || meta.len() > MAX_IGNORE_BYTES {
+        *unsure = true;
+        return None;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let f = opts.open(path).ok()?;
+    let fmeta = f.metadata().ok()?;
+    if !fmeta.file_type().is_file() || fmeta.len() > MAX_IGNORE_BYTES {
+        *unsure = true;
+        return None;
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
+    use std::io::Read;
+    if f.take(MAX_IGNORE_BYTES + 1).read_to_end(&mut buf).is_err()
+        || (buf.len() as u64) > MAX_IGNORE_BYTES
+    {
+        *unsure = true;
+        return None;
+    }
+    Some(buf)
 }
 
 fn verdict(rules: &Gitignore, p: &Path, is_dir: bool) -> Option<bool> {
@@ -247,18 +303,50 @@ fn verdict(rules: &Gitignore, p: &Path, is_dir: bool) -> Option<bool> {
     }
 }
 
-/// Where a repository or linked worktree keeps `info/exclude`.
-fn git_common_dir(dir: &Path, dot_git_is_file: bool) -> Option<PathBuf> {
-    let first_line = |p: PathBuf| BufReader::new(File::open(p).ok()?).lines().next()?.ok();
+/// Where a repository, submodule, or linked `git worktree` keeps `info/exclude`.
+fn git_common_dir(dir: &Path, dot_git_is_file: bool, unsure: &mut bool) -> Option<PathBuf> {
+    let first_line = |p: &Path, uns: &mut bool| {
+        let bytes = read_safe_ignore_bytes(p, uns)?;
+        let line = bytes.split(|&b| b == b'\n').next()?;
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        std::str::from_utf8(line).ok().map(str::to_owned)
+    };
     let dot_git = dir.join(".git");
     if !dot_git_is_file {
         return Some(dot_git);
     }
-    let git_dir = PathBuf::from(first_line(dot_git)?.strip_prefix("gitdir: ")?);
-    let common = first_line(git_dir.join("commondir"))?;
-    Some(if common.starts_with('.') {
-        git_dir.join(common)
+    let gd_line = first_line(&dot_git, unsure)?;
+    let raw_gd = gd_line.strip_prefix("gitdir: ")?.trim();
+    if raw_gd.is_empty() || raw_gd.starts_with(r"\\") {
+        *unsure = true;
+        return None;
+    }
+    let raw_gitdir = PathBuf::from(raw_gd);
+    let git_dir = if raw_gitdir.is_relative() {
+        dir.join(raw_gitdir)
     } else {
-        PathBuf::from(common)
-    })
+        raw_gitdir
+    };
+    let common_file = git_dir.join("commondir");
+    let resolved = if fs::symlink_metadata(&common_file).is_ok() {
+        let common = first_line(&common_file, unsure)?;
+        let trimmed = common.trim();
+        if trimmed.is_empty() || trimmed.starts_with(r"\\") {
+            *unsure = true;
+            return None;
+        }
+        let common_pb = PathBuf::from(trimmed);
+        if common_pb.is_relative() {
+            git_dir.join(common_pb)
+        } else {
+            common_pb
+        }
+    } else {
+        git_dir
+    };
+    if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
+        *unsure = true;
+        return None;
+    }
+    resolved.is_dir().then_some(resolved)
 }

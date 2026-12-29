@@ -2347,3 +2347,196 @@ mod linux_watcher_integration {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+/// Deterministic `u64`-seeded state-machine simulation (`ZENFIND_SIM_SEED=<u64>` replayable):
+/// interleaves file/dir creates, edits, deletes, subtree replacements, delta compactions, and
+/// journaled concurrent rebuilds on `LiveIndex`, verifying that `execute_live_search` matches a
+/// raw filesystem walk oracle byte-for-byte after every schedule step.
+#[test]
+fn live_index_rebuild_and_vouch_match_disk_oracle_across_seeded_schedules() {
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next_u64() as usize) % n
+        }
+    }
+
+    fn norm_index_path(p: &std::path::Path) -> String {
+        let s = p.to_string_lossy();
+        if cfg!(windows) {
+            s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/")
+        } else {
+            s.into_owned()
+        }
+    }
+
+    fn walk_oracle(root: &std::path::Path) -> Vec<(String, bool, u64)> {
+        let mut out = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(meta) = fs::symlink_metadata(&dir) else {
+                continue;
+            };
+            let p_str = norm_index_path(&dir);
+            out.push((p_str, true, 0));
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let Ok(rd) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for ent in rd.flatten() {
+                    let ep = ent.path();
+                    let Ok(em) = fs::symlink_metadata(&ep) else {
+                        continue;
+                    };
+                    if em.is_dir() {
+                        stack.push(ep);
+                    } else {
+                        out.push((norm_index_path(&ep), false, em.len()));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    let seeds: Vec<u64> = match std::env::var("ZENFIND_SIM_SEED") {
+        Ok(s) => vec![s.parse::<u64>().expect("ZENFIND_SIM_SEED must be u64")],
+        Err(_) => vec![
+            0x5EED_0001_CAFE_BEEF,
+            0xA11C_E002_DEAD_C0DE,
+            0x2026_1229_0003_7777,
+        ],
+    };
+
+    for seed in seeds {
+        let scratch = zenfind_core::TestScratchDir::new("zf-sim", &format!("{seed:x}"));
+        let root = scratch.path().join("ws");
+        fs::create_dir_all(&root).unwrap();
+        let idx_a = scratch.path().join("base_a.zfn");
+        let idx_b = scratch.path().join("base_b.zfn");
+
+        for sub in ["alpha", "beta", "gamma"] {
+            fs::create_dir_all(root.join(sub)).unwrap();
+            fs::write(root.join(sub).join("init.rs"), b"fn init() {}\n").unwrap();
+        }
+        zenfind_core::index::build_index_with_logging(
+            std::slice::from_ref(&root),
+            Some(&idx_a),
+            false,
+        )
+        .unwrap();
+        let live = LiveIndex::new(MmapIndex::open(&idx_a).unwrap());
+        let mut rng = Rng(seed.max(1));
+        let mut use_b = true;
+        let subdirs = ["alpha", "beta", "gamma", "delta", "nested/inner"];
+        let names = ["a.rs", "b.ts", "c.py", "d.md", "e.toml", "f.json"];
+
+        for step in 0..48usize {
+            let op = rng.pick(6);
+            match op {
+                0 | 1 => {
+                    // Create or overwrite a file (creating intermediate dir if needed).
+                    let sub = root.join(subdirs[rng.pick(subdirs.len())]);
+                    if !sub.exists() {
+                        fs::create_dir_all(&sub).unwrap();
+                        if let Some(parent) = sub.parent() {
+                            live.upsert_path(parent);
+                        }
+                        live.upsert_path(&sub);
+                    }
+                    let fp = sub.join(names[rng.pick(names.len())]);
+                    let len = 1 + rng.pick(64);
+                    fs::write(&fp, vec![b'x'; len]).unwrap();
+                    live.upsert_path(&fp);
+                }
+                2 => {
+                    // Delete a file if present.
+                    let sub = root.join(subdirs[rng.pick(subdirs.len())]);
+                    let fp = sub.join(names[rng.pick(names.len())]);
+                    if fp.is_file() {
+                        fs::remove_file(&fp).unwrap();
+                        live.remove_path(&fp);
+                    }
+                }
+                3 => {
+                    // Remove and optionally recreate an entire subdir (`remove_path` prunes descendants).
+                    let sub = root.join(subdirs[rng.pick(subdirs.len())]);
+                    if sub.exists() {
+                        fs::remove_dir_all(&sub).unwrap();
+                        live.remove_path(&sub);
+                    }
+                }
+                4 => {
+                    // Concurrent journaled rebuild: mutations happen *while* the rebuild journal is armed!
+                    let (_base_snap, _delta_snap) = live.begin_rebuild_and_snapshot_with_base();
+                    let out_idx = if use_b { &idx_b } else { &idx_a };
+                    use_b = !use_b;
+                    zenfind_core::index::build_index_with_logging(
+                        std::slice::from_ref(&root),
+                        Some(out_idx),
+                        false,
+                    )
+                    .unwrap();
+                    // Interleave mid-rebuild mutations AFTER the disk crawl but BEFORE `finish_rebuild`:
+                    let mid_dir = root.join("alpha");
+                    fs::create_dir_all(&mid_dir).unwrap();
+                    live.upsert_path(&mid_dir);
+                    let mid_file = mid_dir.join("mid_flight.rs");
+                    let body = vec![b'm'; 7 + (step % 19)];
+                    fs::write(&mid_file, &body).unwrap();
+                    live.upsert_path(&mid_file);
+                    live.finish_rebuild(MmapIndex::open(out_idx).unwrap());
+                }
+                _ => {
+                    // Zero-crawl delta compaction round-trip (`write_delta_snapshot` -> `DeltaSnapshot`).
+                    let (_base_snap, _delta_snap) = live.begin_rebuild_and_snapshot_with_base();
+                    let delta_file = scratch.path().join("sim.delta");
+                    live.write_delta_snapshot(&delta_file).unwrap();
+                    let snap =
+                        zenfind_core::index::DeltaSnapshot::read_from_file(&delta_file).unwrap();
+                    let prev_idx = if use_b { &idx_a } else { &idx_b };
+                    let out_idx = if use_b { &idx_b } else { &idx_a };
+                    use_b = !use_b;
+                    fs::copy(prev_idx, out_idx).unwrap();
+                    zenfind_core::index::build_index_selective_with_delta(
+                        std::slice::from_ref(&root),
+                        Some(out_idx),
+                        Some(&[]),
+                        Some(&snap),
+                        false,
+                    )
+                    .unwrap();
+                    live.finish_rebuild(MmapIndex::open(out_idx).unwrap());
+                }
+            }
+
+            let opts = SearchOptions {
+                sort: SortBy::PathAsc,
+                limit: 10_000,
+                include_hidden: true,
+                skip_ignored: false,
+                ..Default::default()
+            };
+            let got: Vec<(String, bool, u64)> =
+                zenfind_core::search::execute_live_search(&live, &ParsedQuery::parse(""), &opts)
+                    .hits
+                    .into_iter()
+                    .map(|h| (h.path, h.is_dir, if h.is_dir { 0 } else { h.size }))
+                    .collect();
+            let expected = walk_oracle(&root);
+            assert_eq!(
+                got, expected,
+                "ZENFIND_SIM_SEED={seed} diverged at step {step} (op={op})"
+            );
+        }
+    }
+}

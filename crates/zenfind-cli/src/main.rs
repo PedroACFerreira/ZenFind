@@ -540,18 +540,39 @@ fn run_reindex(roots: &[PathBuf]) -> io::Result<()> {
                 format!("root path {reason}: {}", r.display()),
             ));
         }
-        match send_request(
-            &preferred_socket_path(),
-            &Request::Reindex { roots: abs_roots },
-            Duration::from_secs(2),
-        ) {
-            Ok(Response::Ack(msg)) => {
-                return write_line_safe(&format!(
-                    "Triggered live daemon reindex: {msg}\nRun `zf --status` to monitor progress."
-                ));
+        let sock = preferred_socket_path();
+        let excludes: Vec<String> = std::env::var_os("ZENFIND_EXCLUDE")
+            .as_deref()
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| resolve_abs_path(&p).to_string_lossy().into_owned())
+            .collect();
+        let req = Request::Reindex {
+            roots: abs_roots,
+            excludes,
+        };
+        let retry_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match send_request(&sock, &req, Duration::from_secs(2)) {
+                Ok(Response::Ack(msg)) if msg == "reindex already in progress" => {
+                    if Instant::now() < retry_deadline {
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "daemon reindex already in progress after 15s; retry once `zf --status` shows idle",
+                    ));
+                }
+                Ok(Response::Ack(msg)) => {
+                    return write_line_safe(&format!(
+                        "Triggered live daemon reindex: {msg}\nRun `zf --status` to monitor progress."
+                    ));
+                }
+                Ok(Response::Error(err)) => return Err(io::Error::other(err)),
+                _ => break,
             }
-            Ok(Response::Error(err)) => return Err(io::Error::other(err)),
-            _ => {}
         }
     }
 

@@ -1003,11 +1003,20 @@ fn ensure_agent_skills(home: &Path, fix: bool) -> (usize, usize, usize, usize) {
     let (mut present_roots, mut installed, mut fixed, mut errors) =
         (0usize, 0usize, 0usize, 0usize);
     for &agent_root in SKILL_ROOTS {
-        if !home.join(agent_root).is_dir() {
+        // `.agents/skills/` is the universal cross-agent skill standard (Grok Build, Codex, etc.):
+        // always provision it during `--fix` even if `~/.agents` was not created beforehand.
+        let is_universal = agent_root == ".agents";
+        if !home.join(agent_root).is_dir() && !(fix && is_universal) {
             continue;
         }
         present_roots += 1;
-        let sf = skill_file(home, agent_root);
+        let sf_raw = skill_file(home, agent_root);
+        let Some(sf) = resolve_safe_user_file(home, &sf_raw) else {
+            if fix {
+                errors += 1;
+            }
+            continue;
+        };
         if sf.is_file() {
             installed += 1;
             if fix {
@@ -1241,11 +1250,15 @@ pub fn run_audit_agents(fix: bool) -> i32 {
         );
     }
 
-    let wiring_ok =
-        all_shims_ok && shell_ok && (!claude_present || claude_ok) && repair_errors == 0;
+    let skills_ok = skill_roots == 0 || skill_installed == skill_roots;
+    let wiring_ok = all_shims_ok
+        && shell_ok
+        && (!claude_present || claude_ok)
+        && skills_ok
+        && repair_errors == 0;
     if fix && repairs > 0 {
         let _ = writeln!(out, "\nApplied {repairs} atomic wiring repair(s).");
-    } else if !all_shims_ok || !shell_ok || (claude_present && !claude_ok) {
+    } else if !all_shims_ok || !shell_ok || (claude_present && !claude_ok) || !skills_ok {
         out.push_str(
             "\nRun `zf --audit-agents --fix` to wire shims and agent environments automatically.\n",
         );
@@ -1674,7 +1687,8 @@ mod tests {
         );
 
         let (_, _, skill_fixed, skill_errs) = ensure_agent_skills(&home, true);
-        assert_eq!((skill_fixed, skill_errs), (1, 0));
+        assert_eq!((skill_fixed, skill_errs), (2, 0));
+        assert!(skill_file(&home, ".agents").is_file());
         assert_eq!(fs::read(&skill_path).unwrap(), EMBEDDED_SKILL_MD.as_bytes());
         assert_eq!(
             fs::read(with_suffix(&skill_path, ".bak")).unwrap(),

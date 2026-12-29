@@ -162,7 +162,9 @@ pub fn bind_ipc(socket_path: &Path) -> io::Result<IpcListener> {
     unsafe {
         let _ = libc::fchmod(listener.as_raw_fd(), 0o600);
     }
-    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    if std::fs::symlink_metadata(socket_path).is_ok_and(|m| !m.file_type().is_symlink()) {
+        let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(listener)
 }
 
@@ -368,6 +370,8 @@ pub enum Request {
     },
     Reindex {
         roots: Vec<String>,
+        #[serde(default)]
+        excludes: Vec<String>,
     },
     SetWatchLimit {
         spec: String,
@@ -470,6 +474,8 @@ fn remaining_write_budget(deadline: std::time::Instant) -> io::Result<Duration> 
     }
 }
 
+const MAX_WRITE_CHUNK: usize = 64 * 1024;
+
 fn write_all_before(
     stream: &mut IpcStream,
     mut buf: &[u8],
@@ -478,7 +484,8 @@ fn write_all_before(
     while !buf.is_empty() {
         let rem = remaining_write_budget(deadline)?;
         stream.set_write_timeout(Some(rem))?;
-        match stream.write(buf) {
+        let chunk = &buf[..buf.len().min(MAX_WRITE_CHUNK)];
+        match stream.write(chunk) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
             Ok(n) => buf = &buf[n..],
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -549,9 +556,12 @@ fn write_two_slices_before(
         let rem = remaining_write_budget(deadline)?;
         stream.set_write_timeout(Some(rem))?;
         let res = if !a.is_empty() {
-            stream.write_vectored(&[io::IoSlice::new(a), io::IoSlice::new(b)])
+            let ca = &a[..a.len().min(MAX_WRITE_CHUNK)];
+            let b_budget = MAX_WRITE_CHUNK.saturating_sub(ca.len());
+            let cb = &b[..b.len().min(b_budget)];
+            stream.write_vectored(&[io::IoSlice::new(ca), io::IoSlice::new(cb)])
         } else {
-            stream.write(b)
+            stream.write(&b[..b.len().min(MAX_WRITE_CHUNK)])
         };
         let n = match res {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
@@ -1324,16 +1334,23 @@ pub fn stats_daemon_or_local(
 #[cfg(windows)]
 pub fn peer_credentials(mut stream: &IpcStream) -> io::Result<(u32, u32)> {
     let [theirs, ours] = OWN_SECRET.get().ok_or(io::ErrorKind::PermissionDenied)?;
+    let prev_rd = stream.read_timeout().ok().flatten();
+    let prev_wr = stream.write_timeout().ok().flatten();
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(150)))?;
     let mut shown = [0u8; 16];
-    stream.read_exact(&mut shown)?;
+    let rd_res = stream.read_exact(&mut shown);
+    let _ = stream.set_read_timeout(prev_rd);
+    rd_res?;
     // Looks at every byte, so the time taken says nothing about where they differ.
     let differing = shown.iter().zip(theirs).fold(0, |d, (a, b)| d | (a ^ b));
     if differing != 0 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    stream.write_all(ours)?;
+    stream.set_write_timeout(Some(Duration::from_millis(150)))?;
+    let wr_res = stream.write_all(ours);
+    let _ = stream.set_write_timeout(prev_wr);
+    wr_res?;
     Ok((0, 0))
 }
 
@@ -1846,19 +1863,20 @@ mod tests {
             const SOL_SOCKET: i32 = 0xFFFF;
             const SO_SNDBUF: i32 = 0x1001;
             const SO_RCVBUF: i32 = 0x1002;
-            let small: i32 = 4_096;
+            let zero_snd: i32 = 0;
+            let small_rcv: i32 = 4_096;
             setsockopt(
                 tx.as_raw_socket() as usize,
                 SOL_SOCKET,
                 SO_SNDBUF,
-                (&raw const small).cast(),
+                (&raw const zero_snd).cast(),
                 std::mem::size_of::<i32>() as i32,
             );
             setsockopt(
                 rx.as_raw_socket() as usize,
                 SOL_SOCKET,
                 SO_RCVBUF,
-                (&raw const small).cast(),
+                (&raw const small_rcv).cast(),
                 std::mem::size_of::<i32>() as i32,
             );
         }

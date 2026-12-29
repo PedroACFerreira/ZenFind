@@ -522,6 +522,10 @@ pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
         if is_excluded_path(&mount_lossy) {
             continue;
         }
+        // Ignore single-file bind mounts (such as `/etc/hosts` or `/etc/resolv.conf` in containers).
+        if !std::fs::metadata(&pb).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
         if !seen_paths.insert(pb.clone()) {
             continue;
         }
@@ -529,8 +533,9 @@ pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
         raw_mounts.push((pb, fstype.to_string(), dev_id, dev_major_minor, fs_root));
     }
 
-    // Container / immutable-OS fallback (e.g. root on `overlay` / `composefs`).
-    if raw_mounts.is_empty() {
+    // Container / immutable-OS fallback (e.g. `/` on `overlay` / `composefs` even when child volumes
+    // or `/etc` mounts exist on `ext4`/`xfs`).
+    if !seen_paths.contains(Path::new("/")) {
         let root_pb = PathBuf::from("/");
         let dev_id = stat_dev(&root_pb).unwrap_or(0);
         raw_mounts.push((root_pb, "overlay".into(), dev_id, String::new(), "/".into()));

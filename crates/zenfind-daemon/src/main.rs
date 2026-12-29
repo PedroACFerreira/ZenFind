@@ -385,41 +385,9 @@ struct RebuildTracking {
     mount_returned: Arc<AtomicBool>,
     storm_hibernating: Arc<AtomicBool>,
     excludes_fp: Arc<AtomicU64>,
-    queued_explicit_reindex: Arc<Mutex<Option<Vec<PathBuf>>>>,
 }
 
 impl RebuildTracking {
-    fn has_queued_explicit_reindex(&self) -> bool {
-        self.queued_explicit_reindex
-            .lock()
-            .is_ok_and(|g| g.is_some())
-    }
-
-    fn queue_explicit_reindex(&self, target_roots: Vec<PathBuf>) {
-        if let Ok(mut g) = self.queued_explicit_reindex.lock() {
-            match g.as_mut() {
-                None => *g = Some(target_roots),
-                Some(existing) if existing.is_empty() || target_roots.is_empty() => {
-                    existing.clear();
-                }
-                Some(existing) => {
-                    for r in target_roots {
-                        if !existing.contains(&r) {
-                            existing.push(r);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn take_queued_explicit_reindex(&self) -> Option<Vec<PathBuf>> {
-        self.queued_explicit_reindex
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-    }
-
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis().max(1) as u64
     }
@@ -512,6 +480,36 @@ fn main() -> io::Result<()> {
     let low_ram = zenfind_core::is_low_ram_host();
 
     if cfg.build_worker {
+        // In user mode (`!cfg.system_mode`), drop any inherited/file capabilities (such as
+        // `cap_dac_read_search` set on `zenfindd` for `fanotify`) before scanning disk so a
+        // user-mode index never crawls `/root` or another local user's private `0700` home!
+        #[cfg(target_os = "linux")]
+        if !cfg.system_mode && unsafe { libc::geteuid() } != 0 {
+            #[repr(C)]
+            struct CapHeader {
+                version: u32,
+                pid: i32,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy)]
+            struct CapData {
+                effective: u32,
+                permitted: u32,
+                inheritable: u32,
+            }
+            let hdr = CapHeader {
+                version: 0x2008_0522, // _LINUX_CAPABILITY_VERSION_3
+                pid: 0,
+            };
+            let zero = [CapData {
+                effective: 0,
+                permitted: 0,
+                inheritable: 0,
+            }; 2];
+            unsafe {
+                let _ = libc::syscall(libc::SYS_capset, &raw const hdr, zero.as_ptr());
+            }
+        }
         if cfg.background {
             lower_background_priority();
         }
@@ -751,7 +749,6 @@ fn main() -> io::Result<()> {
         mount_returned: Arc::new(AtomicBool::new(false)),
         storm_hibernating: Arc::new(AtomicBool::new(false)),
         excludes_fp: Arc::new(AtomicU64::new(init_excludes_fp)),
-        queued_explicit_reindex: Arc::new(Mutex::new(None)),
     };
     let ctx = Arc::new(ServerCtx {
         #[cfg(unix)]
@@ -815,7 +812,6 @@ fn main() -> io::Result<()> {
             || !armed_pre
             || (needs_reconcile_pre && !storm_quiet)
             || ctx.indexing.load(Ordering::Acquire)
-            || ctx.track.has_queued_explicit_reindex()
             || ctx.track.dirty_heap.load(Ordering::Relaxed)
             || ctx.track.pages_hot.load(Ordering::Relaxed)
             || (low_ram && !deep_idle_trimmed)
@@ -1161,28 +1157,7 @@ fn main() -> io::Result<()> {
         let reconcile_due = upkeep.reconcile_due;
         let compact_due = upkeep.compact_due;
 
-        if ctx.track.has_queued_explicit_reindex() && !ctx.indexing.swap(true, Ordering::AcqRel) {
-            if let Some(target_roots) = ctx.track.take_queued_explicit_reindex() {
-                let w_armed = watcher
-                    .read()
-                    .ok()
-                    .and_then(|wg| wg.as_ref().map(LiveWatcher::is_armed))
-                    .unwrap_or(false);
-                ctx.spawn_journaled_rebuild(RebuildJob {
-                    target_roots,
-                    explicit_reindex: true,
-                    reconcile_reason: false,
-                    compact_reason: false,
-                    w_armed,
-                    w_blind: true,
-                    cap_hit_periodic_rescan: false,
-                    force_single_thread: false,
-                    dirty_subtrees: Vec::new(),
-                });
-            } else {
-                ctx.indexing.store(false, Ordering::Release);
-            }
-        } else if (reconcile_due || compact_due) && !ctx.indexing.swap(true, Ordering::AcqRel) {
+        if (reconcile_due || compact_due) && !ctx.indexing.swap(true, Ordering::AcqRel) {
             ctx.track.pending_followup.store(false, Ordering::Release);
             ctx.track.mount_returned.store(false, Ordering::Release);
             let (w_armed, w_blind, dirty_subtrees) = watcher
@@ -1202,6 +1177,7 @@ fn main() -> io::Result<()> {
             }
             ctx.spawn_journaled_rebuild(RebuildJob {
                 target_roots,
+                extra_excludes: Vec::new(),
                 explicit_reindex: false,
                 reconcile_reason: reconcile_due,
                 compact_reason: compact_due,
@@ -1268,6 +1244,7 @@ fn accept_clients(listener: &IpcListener, waiting: &mut Vec<Waiting>) {
 
 struct RebuildJob {
     target_roots: Vec<PathBuf>,
+    extra_excludes: Vec<PathBuf>,
     explicit_reindex: bool,
     reconcile_reason: bool,
     compact_reason: bool,
@@ -1358,6 +1335,10 @@ impl ServerCtx {
         } else if let Err(err) = conn_tx.try_send(stream) {
             self.active_ipc.fetch_sub(1, Ordering::Relaxed);
             let mut rejected = err.into_inner();
+            #[cfg(windows)]
+            if zenfind_core::protocol::peer_credentials(&rejected).is_err() {
+                return;
+            }
             let _ = rejected.set_write_timeout(Some(Duration::from_millis(200)));
             let _ = write_frame(
                 &mut rejected,
@@ -1397,6 +1378,17 @@ impl ServerCtx {
             // made while the worker runs are never falsely stamped as already applied!
             let pre_build_excludes_fp = zenfind_core::scanner::active_excludes_fingerprint();
 
+            // Drain any pre-cut kernel/OS watcher queue OUTSIDE `c.watcher.read()` BEFORE arming
+            // the rebuild journal or clearing `needs_reconcile`, so an `IN_Q_OVERFLOW` queued
+            // *before* the disk scan starts is consumed now without blocking `Status` or `write()`!
+            let pre_crawl_fence = c.watcher.read().ok().and_then(|wg| {
+                wg.as_ref()
+                    .filter(|w| w.is_armed())
+                    .map(LiveWatcher::sync_fence)
+            });
+            if let Some(fence) = pre_crawl_fence {
+                fence.drain_before_crawl(Duration::from_millis(50));
+            }
             // Arm rebuild journal AND snapshot `(base, delta)` atomically at the exact causal cut!
             let mut delta_snap_opt = Some(c.live.begin_rebuild_and_snapshot_with_base());
             let (w_armed_now, w_blind_now, dirty_now, unmounted_now) = c
@@ -1800,10 +1792,16 @@ impl ServerCtx {
             let zero_queries =
                 !job.explicit_reindex && c.track.total_queries.load(Ordering::Relaxed) == 0;
             let build_start_unix_sec = zenfind_core::now_unix_sec();
+            let mut merged_excludes = c.excludes.clone();
+            for ex in &job.extra_excludes {
+                if !merged_excludes.contains(ex) {
+                    merged_excludes.push(ex.clone());
+                }
+            }
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 build_index_out_of_process(
                     &job.target_roots,
-                    &c.excludes,
+                    &merged_excludes,
                     scan_only,
                     &c.index_path,
                     !job.explicit_reindex,
@@ -1864,8 +1862,17 @@ impl ServerCtx {
                         .set_compact_wake(WAKE_FD.load(Ordering::Relaxed), next_thresh);
                     let now = c.track.now_ms();
                     c.track.last_rebuild_ms.store(now, Ordering::Release);
-                    if crawled_any {
+                    let still_needs_reconcile = c
+                        .watcher
+                        .read()
+                        .ok()
+                        .and_then(|wg| wg.as_ref().map(LiveWatcher::needs_reconcile))
+                        .unwrap_or(false);
+                    if crawled_any && !(job.explicit_reindex && still_needs_reconcile) {
                         c.track.last_crawl_ms.store(now, Ordering::Release);
+                    }
+                    if still_needs_reconcile {
+                        wake_daemon();
                     }
                     if !worker_res.failed_roots.is_empty() {
                         c.track.record_failure();
@@ -2338,8 +2345,7 @@ fn handle_client(mut stream: IpcStream, ctx: &Arc<ServerCtx>) -> TouchKind {
                     simd_tier: detect_simd_tier().name().to_string(),
                     watcher: winfo,
                     roots: base.roots.clone(),
-                    indexing_in_progress: ctx.indexing.load(Ordering::Acquire)
-                        || ctx.track.has_queued_explicit_reindex(),
+                    indexing_in_progress: ctx.indexing.load(Ordering::Acquire),
                     rss_kib: current_rss_kib(),
                     anon_rss_kib: current_anon_rss_kib(),
                     build_generation: ctx.build_generation.load(Ordering::Acquire),
@@ -2347,13 +2353,29 @@ fn handle_client(mut stream: IpcStream, ctx: &Arc<ServerCtx>) -> TouchKind {
                 TouchKind::None,
             )
         }
-        Request::Reindex { roots } => {
-            let target_roots = if !roots.is_empty() {
-                roots.into_iter().map(PathBuf::from).collect()
+        Request::Reindex { roots, excludes } => {
+            let r = if ctx.indexing.swap(true, Ordering::AcqRel) {
+                Response::Ack("reindex already in progress".into())
             } else {
-                ctx.default_roots.clone()
-            };
-            let spawn_explicit = |target_roots: Vec<PathBuf>| {
+                let target_roots = if !roots.is_empty() {
+                    roots
+                        .into_iter()
+                        .map(|s| {
+                            let p = PathBuf::from(s);
+                            canonicalize(&p).unwrap_or(p)
+                        })
+                        .collect()
+                } else {
+                    ctx.default_roots.clone()
+                };
+                let extra_excludes = excludes
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        let p = PathBuf::from(s);
+                        canonicalize(&p).unwrap_or(p)
+                    })
+                    .collect();
                 let w_armed = ctx
                     .watcher
                     .read()
@@ -2362,6 +2384,7 @@ fn handle_client(mut stream: IpcStream, ctx: &Arc<ServerCtx>) -> TouchKind {
                     .unwrap_or(false);
                 ctx.spawn_journaled_rebuild(RebuildJob {
                     target_roots,
+                    extra_excludes,
                     explicit_reindex: true,
                     reconcile_reason: false,
                     compact_reason: false,
@@ -2371,20 +2394,6 @@ fn handle_client(mut stream: IpcStream, ctx: &Arc<ServerCtx>) -> TouchKind {
                     force_single_thread: false,
                     dirty_subtrees: Vec::new(),
                 });
-            };
-            let r = if ctx.indexing.swap(true, Ordering::AcqRel) {
-                ctx.track.queue_explicit_reindex(target_roots);
-                wake_daemon();
-                if !ctx.indexing.swap(true, Ordering::AcqRel) {
-                    if let Some(queued) = ctx.track.take_queued_explicit_reindex() {
-                        spawn_explicit(queued);
-                    } else {
-                        ctx.indexing.store(false, Ordering::Release);
-                    }
-                }
-                Response::Ack("reindex queued behind active build".into())
-            } else {
-                spawn_explicit(target_roots);
                 Response::Ack("reindex started".into())
             };
             (r, TouchKind::None)

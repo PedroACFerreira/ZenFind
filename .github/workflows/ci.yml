@@ -5,6 +5,7 @@ on:
       - "**.md"
       - "LICENSE*"
       - "skills/**"
+      - ".agents/**"
       - "site/**"
   push:
     branches:
@@ -13,11 +14,14 @@ on:
       - "**.md"
       - "LICENSE*"
       - "skills/**"
+      - ".agents/**"
       - "site/**"
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CI: "true"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 permissions:
   contents: read
@@ -55,8 +59,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y fd-find plocate
-          if [ ! -e /usr/local/bin/fd ] && [ -x /usr/bin/fdfind ]; then
-            sudo ln -s /usr/bin/fdfind /usr/local/bin/fd
+          if [ -x /usr/bin/fdfind ]; then
+            [ -e /usr/local/bin/fd ] || sudo ln -s /usr/bin/fdfind /usr/local/bin/fd
+            [ -e /usr/bin/fd ] || sudo ln -s /usr/bin/fdfind /usr/bin/fd
           fi
       - name: Install Linux GUI system libraries
         if: matrix.build_gui
@@ -91,10 +96,18 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install differential parity tools (fd) on macOS
+        if: runner.os == 'macOS'
+        run: |
+          if ! command -v fd >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install fd
+          fi
       - name: Compile everything, tests included
         run: cargo check --locked --workspace --all-targets
-      - name: Test core, CLI, and daemon (including native live watchers)
-        run: cargo test --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon
+      - name: Test core, CLI, daemon, and UI library (including native live watchers)
+        run: |
+          cargo test --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon
+          cargo test --locked -p zenfind-ui --lib
       - name: Install, upgrade and uninstall with install.ps1
         if: runner.os == 'Windows'
         shell: powershell

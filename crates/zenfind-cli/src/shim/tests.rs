@@ -183,6 +183,8 @@ fn only_what_bsd_find_does_alike_is_answered_for_it() {
         (". -type f,d", false),
         (". -name", false),
         ("-L . -name x", false),
+        ("-P . -name x", true),
+        ("a//b -name x", false),
     ] {
         assert_eq!(is_alike_in_bsd_find(&os_words(args)), alike, "{args}");
     }

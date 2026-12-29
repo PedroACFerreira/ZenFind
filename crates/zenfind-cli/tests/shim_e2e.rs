@@ -32,6 +32,24 @@ fn mkfifo_at(path: &Path) {
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
 }
 
+fn real_fd_bin() -> Option<&'static str> {
+    for cand in [
+        "/usr/bin/fd",
+        "/usr/local/bin/fd",
+        "/opt/homebrew/bin/fd",
+        "/usr/bin/fdfind",
+    ] {
+        if Path::new(cand).is_file() {
+            return Some(cand);
+        }
+    }
+    assert!(
+        std::env::var_os("CI").is_none(),
+        "CI=true but no system fd/fdfind binary found in standard paths"
+    );
+    None
+}
+
 fn write_files(base: &Path, files: &[(&str, &str)]) {
     for &(rel, body) in files {
         let dst = base.join(rel);
@@ -193,6 +211,10 @@ impl TestHarness {
     fn cmd(&self, bin: impl AsRef<OsStr>) -> Command {
         let mut c = Command::new(bin);
         c.env("PATH", &self.shimmed_path)
+            .env("XDG_CONFIG_HOME", self.scratch.join("xdg_cfg"))
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_SYSTEM")
             .env("ZENFIND_INDEX", &self.idx_path)
             .env("ZENFIND_SOCKET", &self.sock_path)
             .env("ZENFIND_TELEMETRY", "1")
@@ -243,6 +265,10 @@ impl TestHarness {
             .output()
             .unwrap();
         let sys_out = Command::new(sys_bin)
+            .env("XDG_CONFIG_HOME", self.scratch.join("xdg_cfg"))
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_SYSTEM")
             .args(args)
             .current_dir(cwd)
             .output()
@@ -297,11 +323,11 @@ impl TestHarness {
     }
 
     fn check_fd_raw(&self, cwd: &Path, cases: &[&[&str]]) -> usize {
-        if !Path::new("/usr/bin/fd").exists() {
+        let Some(fd_bin) = real_fd_bin() else {
             return 0;
-        }
+        };
         for args in cases {
-            self.run_pair("fd", "/usr/bin/fd", args, cwd);
+            self.run_pair("fd", fd_bin, args, cwd);
         }
         cases.len()
     }
@@ -760,8 +786,16 @@ fn agents_can_be_wired_to_a_single_installed_binary() {
             text.contains("[SHIMMED]") && !text.contains("[UNWIRED]"),
             "{text}"
         );
-        let version = run("find", &["--version"]);
-        assert!(String::from_utf8_lossy(&version.stdout).contains("GNU findutils"));
+        #[cfg(target_os = "linux")]
+        {
+            let version = run("find", &["--version"]);
+            assert!(String::from_utf8_lossy(&version.stdout).contains("GNU findutils"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let probe = run("find", &[".", "-maxdepth", "0"]);
+            assert!(probe.status.success(), "{probe:?}");
+        }
 
         assert!(run("zf", &["--unwire-agents"]).status.success());
         assert!(fs::symlink_metadata(bin.join("find")).is_err());
@@ -2071,10 +2105,17 @@ fn round4_late_ignore_file_handoff_and_repeated_target_errors() {
     );
     h.start_daemon(&ws);
 
-    if Path::new("/usr/bin/fd").exists() {
+    if let Some(fd_bin) = real_fd_bin() {
         let run = |bin: Command| {
             let mut bin = bin;
-            bin.args(["-e", "rs"]).current_dir(&bulk).output().unwrap()
+            bin.env("XDG_CONFIG_HOME", h.scratch.join("xdg_cfg"))
+                .env_remove("GIT_CONFIG_COUNT")
+                .env_remove("GIT_CONFIG_GLOBAL")
+                .env_remove("GIT_CONFIG_SYSTEM")
+                .args(["-e", "rs"])
+                .current_dir(&bulk)
+                .output()
+                .unwrap()
         };
         let before = h.accelerated();
         let plain = run(h.shim_cmd("fd"));
@@ -2085,7 +2126,7 @@ fn round4_late_ignore_file_handoff_and_repeated_target_errors() {
             fs::write(bulk.join("zzz/.gitignore"), rules).unwrap();
             let _ = fs::remove_file(h.telem_dir.join("events.tsv"));
             let shim = run(h.shim_cmd("fd"));
-            let real = run(Command::new("/usr/bin/fd"));
+            let real = run(Command::new(fd_bin));
             let shown = rules.escape_ascii();
             assert_eq!(
                 (shim.status.code(), real.status.code()),
@@ -2112,6 +2153,7 @@ fn round4_late_ignore_file_handoff_and_repeated_target_errors() {
         }
     }
 
+    #[cfg(target_os = "linux")]
     if unsafe { libc::geteuid() } != 0 {
         let shut = repo.join("src/open/shut");
         fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
@@ -2283,7 +2325,7 @@ fn round3_find_option_operators_and_xdev_parity() {
 /// `fd -p`, `--regex`, `--base-directory` and `--strip-cwd-prefix`.
 #[test]
 fn round5_fd_full_path_base_directory_and_prefix_parity() {
-    if !Path::new("/usr/bin/fd").exists() {
+    if real_fd_bin().is_none() {
         return;
     }
     let mut h = TestHarness::new("test-shim-r5");
@@ -2415,9 +2457,9 @@ fn passthrough_dies_of_the_signal_that_ended_the_real_tool() {
 /// Every marker of a repository ends the ignore rules above it, and lets a `.gitignore` below it count.
 #[test]
 fn round6_fd_ignore_rules_stop_at_repository_boundaries() {
-    if !Path::new("/usr/bin/fd").exists() {
+    let Some(fd_bin) = real_fd_bin() else {
         return;
-    }
+    };
     let mut h = TestHarness::new("test-shim-r6");
     let ws = h.scratch.join("workspace");
     let marker = |dir: &Path, kind: &str| {
@@ -2476,7 +2518,11 @@ fn round6_fd_ignore_rules_stop_at_repository_boundaries() {
     h.start_daemon(&ws);
 
     let real = |args: &[&str], cwd: &Path| {
-        let out = Command::new("/usr/bin/fd")
+        let out = Command::new(fd_bin)
+            .env("XDG_CONFIG_HOME", h.scratch.join("xdg_cfg"))
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_SYSTEM")
             .args(args)
             .current_dir(cwd)
             .output();
@@ -2816,7 +2862,7 @@ fn daemonless_and_excluded_direct_walk_accelerates_find_and_fd_with_exact_parity
     assert_eq!(n_find, 7);
 
     let mut n_fd = 0;
-    if Path::new("/usr/bin/fd").exists() {
+    if real_fd_bin().is_some() {
         n_fd = h.check_fd_lines(&repo, "-e rs\n-t f\n-H -I -e log\n-d 2\nhelper src");
         assert_eq!(n_fd, 5);
     }

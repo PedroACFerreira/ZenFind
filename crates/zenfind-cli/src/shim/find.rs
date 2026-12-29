@@ -1720,12 +1720,18 @@ pub(super) fn is_alike_in_bsd_find(args: &[OsString]) -> bool {
     let Ok(args) = os_args_to_str(args) else {
         return false;
     };
-    let roots = args
+    let sym_flags = args.iter().take_while(|&&a| a == "-P").count();
+    let after_flags = &args[sym_flags..];
+    let roots = after_flags
         .iter()
         .take_while(|a| !a.starts_with(['-', '(', '!']))
         .count();
-    let (roots, mut tests) = args.split_at(roots);
-    if roots.is_empty() || roots.iter().any(|r| r.is_empty() || r.ends_with('/')) {
+    let (roots, mut tests) = after_flags.split_at(roots);
+    if roots.is_empty()
+        || roots
+            .iter()
+            .any(|r| r.is_empty() || r.ends_with('/') || r.contains("//"))
+    {
         return false;
     }
     while let [test, rest @ ..] = tests {

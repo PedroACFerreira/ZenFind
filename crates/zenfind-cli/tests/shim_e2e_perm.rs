@@ -183,6 +183,10 @@ impl TestHarness {
     fn cmd(&self, bin: impl AsRef<OsStr>) -> Command {
         let mut c = Command::new(bin);
         c.env("PATH", &self.shimmed_path)
+            .env("XDG_CONFIG_HOME", self.scratch.join("xdg_cfg"))
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_SYSTEM")
             .env("ZENFIND_INDEX", &self.idx_path)
             .env("ZENFIND_SOCKET", &self.sock_path)
             .env("ZENFIND_TELEMETRY", "1")
@@ -214,6 +218,10 @@ impl TestHarness {
             .output()
             .unwrap();
         let sys_out = Command::new(sys_bin)
+            .env("XDG_CONFIG_HOME", self.scratch.join("xdg_cfg"))
+            .env_remove("GIT_CONFIG_COUNT")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_CONFIG_SYSTEM")
             .args(args)
             .current_dir(cwd)
             .output()
@@ -555,13 +563,27 @@ fn multi_target_partial_fallback_skips_rewalking_served_targets_and_fd_no_ignore
     }
     let _ = fs::remove_file(&h.sock_path);
 
-    if Path::new("/usr/bin/fd").exists() && unsafe { libc::geteuid() } != 0 {
+    let fd_bin_opt = [
+        "/usr/bin/fd",
+        "/usr/local/bin/fd",
+        "/opt/homebrew/bin/fd",
+        "/usr/bin/fdfind",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).is_file());
+    assert!(
+        fd_bin_opt.is_some() || std::env::var_os("CI").is_none(),
+        "CI=true but no system fd/fdfind binary found in standard paths"
+    );
+    if let Some(fd_bin) = fd_bin_opt
+        && unsafe { libc::geteuid() } != 0
+    {
         let locked_git_sub = ws.join("repo/.git/objects/locked_pack");
         fs::create_dir_all(&locked_git_sub).unwrap();
         fs::set_permissions(&locked_git_sub, fs::Permissions::from_mode(0o000)).unwrap();
         let repo = ws.join("repo");
         let before = h.accelerated_total();
-        h.run_pair("fd", "/usr/bin/fd", &["-I", "-e", "rs"], &repo);
+        h.run_pair("fd", fd_bin, &["-I", "-e", "rs"], &repo);
         assert_eq!(
             h.accelerated_total(),
             before + 1,

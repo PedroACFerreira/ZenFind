@@ -90,13 +90,29 @@ fn fd_regex(
     }
 }
 
+fn gitconfig_has_custom_excludes(path: &Path) -> bool {
+    let Ok(f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(4096);
+    if io::Read::read_to_end(&mut io::Read::take(f, 64 * 1024), &mut buf).is_err() {
+        return true;
+    }
+    if buf.len() >= 64 * 1024 {
+        return true;
+    }
+    let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+    lower.contains("excludesfile") || lower.contains("[include")
+}
+
 fn has_unusual_fd_config() -> bool {
     let set = |k: &str| env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let config = set("XDG_CONFIG_HOME").or_else(|| Some(set("HOME")?.join(".config")));
     config.is_none_or(|c| c.join("fd/ignore").exists())
+        || set("GIT_CONFIG_COUNT").is_some()
         || set("GIT_CONFIG_GLOBAL").is_some()
-        || set("GIT_CONFIG_SYSTEM").is_some()
-        || Path::new("/etc/gitconfig").exists()
+        || set("GIT_CONFIG_SYSTEM").is_some_and(|p| p.exists())
+        || gitconfig_has_custom_excludes(Path::new("/etc/gitconfig"))
 }
 
 pub(super) fn parse_fd_args(raw_args: &[OsString]) -> Result<FdPlan, &'static str> {
@@ -315,14 +331,45 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
     };
     let prune_hidden_dirs = should_prune_hidden_dirs(plan, &rules);
     let walk_pruned_fd = |full_path: &[u8], name: &[u8], depth: usize| -> bool {
-        depth > 0
+        if !(depth > 0
             && name.starts_with(b".")
             && !name.ends_with(b".")
             && !plan.targets.iter().any(|o| {
                 let oc = o.canon.as_bytes();
                 oc == full_path
                     || (oc.starts_with(full_path) && oc.get(full_path.len()) == Some(&b'/'))
-            })
+            }))
+        {
+            return false;
+        }
+        if name == b".git" || !flags.skip_ignored {
+            return true;
+        }
+        // Guard against nested `.ignore` / `.fdignore` / `.gitignore` files below `target`
+        // whitelisting a hidden directory (`!.hidden`).
+        let Some(slash) = full_path.iter().rposition(|&b| b == b'/') else {
+            return true;
+        };
+        let parent_bytes = if slash == 0 {
+            &b"/"[..]
+        } else {
+            &full_path[..slash]
+        };
+        #[cfg(unix)]
+        let parent =
+            Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(parent_bytes));
+        #[cfg(not(unix))]
+        let Ok(parent) = std::str::from_utf8(parent_bytes).map(Path::new) else {
+            return false;
+        };
+        for rf in [".fdignore", ".ignore", ".gitignore"] {
+            if let Ok(bytes) = std::fs::read(parent.join(rf))
+                && bytes.contains(&b'!')
+            {
+                return false;
+            }
+        }
+        true
     };
     let mut listing = Listing::for_targets(&plan.targets, &walk_keep_fd);
     if prune_hidden_dirs {

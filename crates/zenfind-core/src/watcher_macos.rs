@@ -13,12 +13,41 @@ struct Context {
     describe: *const c_void,
 }
 
+#[repr(C)]
+struct SourceContext {
+    version: isize,
+    info: *mut c_void,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
+    equal: *const c_void,
+    hash: *const c_void,
+    schedule: *const c_void,
+    cancel: *const c_void,
+    perform: extern "C" fn(*mut c_void),
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFTypeArrayCallBacks: [usize; 5];
+    static kCFRunLoopDefaultMode: Ref;
     fn CFStringCreateWithFileSystemRepresentation(alloc: Ref, path: *const c_char) -> Ref;
     fn CFArrayCreate(alloc: Ref, items: *const Ref, n: isize, callbacks: *const c_void) -> Ref;
+    fn CFRetain(obj: Ref) -> Ref;
     fn CFRelease(obj: Ref);
+    fn CFRunLoopGetCurrent() -> Ref;
+    fn CFRunLoopRunInMode(mode: Ref, seconds: f64, return_after_source_handled: u8) -> i32;
+    fn CFRunLoopStop(rl: Ref);
+    fn CFRunLoopWakeUp(rl: Ref);
+    fn CFRunLoopSourceCreate(alloc: Ref, order: isize, context: *const SourceContext) -> Ref;
+    fn CFRunLoopAddSource(rl: Ref, source: Ref, mode: Ref);
+    fn CFRunLoopRemoveSource(rl: Ref, source: Ref, mode: Ref);
+    fn CFRunLoopSourceInvalidate(source: Ref);
+    fn CFRunLoopSourceSignal(source: Ref);
+}
+
+extern "C" fn wake_perform(_: *mut c_void) {
+    unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
 }
 
 #[link(name = "CoreServices", kind = "framework")]
@@ -32,7 +61,8 @@ unsafe extern "C" {
         latency: f64,
         flags: u32,
     ) -> Ref;
-    fn FSEventStreamSetDispatchQueue(stream: Ref, queue: Ref);
+    fn FSEventStreamScheduleWithRunLoop(stream: Ref, run_loop: Ref, mode: Ref);
+    fn FSEventStreamUnscheduleFromRunLoop(stream: Ref, run_loop: Ref, mode: Ref);
     fn FSEventStreamStart(stream: Ref) -> u8;
     fn FSEventStreamFlushSync(stream: Ref);
     fn FSEventStreamStop(stream: Ref);
@@ -40,14 +70,8 @@ unsafe extern "C" {
     fn FSEventStreamRelease(stream: Ref);
 }
 
-unsafe extern "C" {
-    fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> Ref;
-    fn dispatch_sync_f(queue: Ref, context: *mut c_void, work: extern "C" fn(*mut c_void));
-    fn dispatch_release(queue: Ref);
-}
-
 const SINCE_NOW: u64 = u64::MAX;
-const LATENCY: f64 = 0.1;
+const LATENCY: f64 = 0.05;
 const NO_DEFER: u32 = 0x2;
 const WATCH_ROOT: u32 = 0x4;
 const FILE_EVENTS: u32 = 0x10;
@@ -66,6 +90,10 @@ struct Target {
     feed: Arc<ChangeFeed>,
     roots: Vec<(PathBuf, PathBuf)>,
     healthy: AtomicBool,
+    stop: AtomicBool,
+    flush_req: AtomicU64,
+    flush_done: Mutex<u64>,
+    flush_cv: Condvar,
 }
 
 impl Target {
@@ -108,10 +136,14 @@ impl Target {
     }
 }
 
+struct SendPtr(Ref);
+unsafe impl Send for SendPtr {}
+
 pub(super) struct Watch {
-    stream: Ref,
-    queue: Ref,
+    run_loop: Ref,
+    wake_src: Ref,
     target: *mut Target,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 unsafe impl Send for Watch {}
@@ -132,6 +164,10 @@ impl Watch {
             feed,
             roots,
             healthy: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+            flush_req: AtomicU64::new(0),
+            flush_done: Mutex::new(0),
+            flush_cv: Condvar::new(),
         }));
         let context = Context {
             version: 0,
@@ -140,7 +176,7 @@ impl Watch {
             release: std::ptr::null(),
             describe: std::ptr::null(),
         };
-        unsafe {
+        let stream = unsafe {
             let names: Vec<Ref> = names
                 .iter()
                 .map(|p| CFStringCreateWithFileSystemRepresentation(null, p.as_ptr()))
@@ -168,42 +204,157 @@ impl Watch {
                 drop(Box::from_raw(target));
                 return None;
             }
-            let queue = dispatch_queue_create(c"io.zenfind.changes".as_ptr(), std::ptr::null());
-            FSEventStreamSetDispatchQueue(stream, queue);
-            let watch = Self {
-                stream,
-                queue,
+            stream
+        };
+
+        // Apple's FSEvents contract requires `FSEventStreamFlushSync` to run on a stream scheduled
+        // with a `CFRunLoop` (calling it against a dispatch-queue stream deadlocks inside FSEvents).
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Option<(SendPtr, SendPtr)>>(1);
+        let stream_send = SendPtr(stream);
+        let target_addr = target as usize;
+        let handle = thread::Builder::new()
+            .name("zenfind-fsevents".into())
+            .spawn(move || unsafe {
+                let stream = stream_send.0;
+                let target = &*(target_addr as *const Target);
+                let rl = CFRunLoopGetCurrent();
+                if rl.is_null() {
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    let _ = tx.send(None);
+                    return;
+                }
+                let src_ctx = SourceContext {
+                    version: 0,
+                    info: std::ptr::null_mut(),
+                    retain: std::ptr::null(),
+                    release: std::ptr::null(),
+                    copy_description: std::ptr::null(),
+                    equal: std::ptr::null(),
+                    hash: std::ptr::null(),
+                    schedule: std::ptr::null(),
+                    cancel: std::ptr::null(),
+                    perform: wake_perform,
+                };
+                let src = CFRunLoopSourceCreate(std::ptr::null_mut(), 0, &src_ctx);
+                if src.is_null() {
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    let _ = tx.send(None);
+                    return;
+                }
+                let rl = CFRetain(rl);
+                CFRunLoopAddSource(rl, src, kCFRunLoopDefaultMode);
+                FSEventStreamScheduleWithRunLoop(stream, rl, kCFRunLoopDefaultMode);
+                if FSEventStreamStart(stream) == 0 {
+                    FSEventStreamUnscheduleFromRunLoop(stream, rl, kCFRunLoopDefaultMode);
+                    CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
+                    CFRunLoopSourceInvalidate(src);
+                    CFRelease(src);
+                    FSEventStreamInvalidate(stream);
+                    FSEventStreamRelease(stream);
+                    CFRelease(rl);
+                    let _ = tx.send(None);
+                    return;
+                }
+                let _ = tx.send(Some((SendPtr(rl), SendPtr(src))));
+
+                while !target.stop.load(Ordering::Acquire) {
+                    let req = target.flush_req.load(Ordering::Acquire);
+                    let done_now = *target.flush_done.lock().unwrap();
+                    if req > done_now {
+                        FSEventStreamFlushSync(stream);
+                        let mut done = target.flush_done.lock().unwrap();
+                        if req > *done {
+                            *done = req;
+                        }
+                        target.flush_cv.notify_all();
+                    }
+                    if target.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
+                }
+
+                FSEventStreamStop(stream);
+                FSEventStreamUnscheduleFromRunLoop(stream, rl, kCFRunLoopDefaultMode);
+                CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
+                CFRunLoopSourceInvalidate(src);
+                CFRelease(src);
+                FSEventStreamInvalidate(stream);
+                FSEventStreamRelease(stream);
+                target.flush_cv.notify_all();
+                CFRelease(rl);
+            })
+            .ok();
+
+        let Some(handle) = handle else {
+            unsafe {
+                FSEventStreamInvalidate(stream);
+                FSEventStreamRelease(stream);
+                drop(Box::from_raw(target));
+            }
+            return None;
+        };
+
+        match rx.recv() {
+            Ok(Some((SendPtr(run_loop), SendPtr(wake_src)))) => Some(Self {
+                run_loop,
+                wake_src,
                 target,
-            };
-            (FSEventStreamStart(stream) != 0).then_some(watch)
+                thread: Some(handle),
+            }),
+            _ => {
+                let _ = handle.join();
+                unsafe { drop(Box::from_raw(target)) };
+                None
+            }
         }
     }
 }
 
 impl ChangeSource for Watch {
     fn flush(&self) -> bool {
-        extern "C" fn drain_barrier(_: *mut c_void) {}
-        if self.stream.is_null() || self.queue.is_null() || self.target.is_null() {
+        if self.run_loop.is_null() || self.wake_src.is_null() || self.target.is_null() {
             return false;
         }
         unsafe {
-            FSEventStreamFlushSync(self.stream);
-            dispatch_sync_f(self.queue, std::ptr::null_mut(), drain_barrier);
             let target = &*self.target;
-            target.healthy.load(Ordering::Acquire) && target.feed.queue.lock().unwrap().is_some()
+            if target.stop.load(Ordering::Acquire) || !target.healthy.load(Ordering::Acquire) {
+                return false;
+            }
+            let ticket = target.flush_req.fetch_add(1, Ordering::AcqRel) + 1;
+            CFRunLoopSourceSignal(self.wake_src);
+            CFRunLoopWakeUp(self.run_loop);
+            let done = target.flush_done.lock().unwrap();
+            let (done, _) = target
+                .flush_cv
+                .wait_timeout_while(done, Duration::from_secs(2), |d| {
+                    *d < ticket
+                        && !target.stop.load(Ordering::Acquire)
+                        && target.healthy.load(Ordering::Acquire)
+                })
+                .unwrap();
+            *done >= ticket
+                && target.healthy.load(Ordering::Acquire)
+                && target.feed.queue.lock().unwrap().is_some()
         }
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        extern "C" fn nothing(_: *mut c_void) {}
         unsafe {
-            FSEventStreamStop(self.stream);
-            FSEventStreamInvalidate(self.stream);
-            FSEventStreamRelease(self.stream);
-            dispatch_sync_f(self.queue, std::ptr::null_mut(), nothing);
-            dispatch_release(self.queue);
+            let target = &*self.target;
+            target.stop.store(true, Ordering::Release);
+            if !self.run_loop.is_null() && !self.wake_src.is_null() {
+                CFRunLoopSourceSignal(self.wake_src);
+                CFRunLoopWakeUp(self.run_loop);
+            }
+            target.flush_cv.notify_all();
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
             drop(Box::from_raw(self.target));
         }
     }

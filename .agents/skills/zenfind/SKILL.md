@@ -1,0 +1,1 @@
+../../../skills/zenfind/SKILL.md

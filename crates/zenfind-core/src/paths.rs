@@ -414,9 +414,27 @@ pub fn ensure_dir_mode(dir: &Path, mode: u32) -> std::io::Result<()> {
     }
 }
 
-/// Create a private (`0700`) directory tree if missing.
+/// Create a private (`0700`) directory tree if missing, verifying ownership on Unix.
 pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    ensure_dir_mode(dir, 0o700)
+    ensure_dir_mode(dir, 0o700)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::symlink_metadata(dir)?;
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing private directory owned by uid {} (expected {}): {}",
+                    meta.uid(),
+                    my_uid,
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Atomically write a private (`0600`) file via a sibling `.tmp.<pid>.<n>` + `rename`: after a crash or

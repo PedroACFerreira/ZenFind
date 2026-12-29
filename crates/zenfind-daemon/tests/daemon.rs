@@ -293,6 +293,7 @@ fn status_never_deadlocks_against_reindex_with_changing_roots() {
             let target = if i % 2 == 0 { &other } else { &root };
             let req = Request::Reindex {
                 roots: vec![target.to_string_lossy().into_owned()],
+                excludes: Vec::new(),
             };
             wait_until(
                 "reindex accepted",

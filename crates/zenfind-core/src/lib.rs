@@ -400,22 +400,29 @@ pub fn test_scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
             let s = paths::index_string(p);
             !s.is_empty()
                 && !paths::str_is_under_dir(&s, "/tmp")
+                && !paths::str_is_under_dir(&s, "/private/tmp")
+                // On macOS, `/var/folders/...` expands to `/private/var/folders/...` (~65+ bytes),
+                // risking the 104-byte Unix domain socket `SUN_LEN` ceiling during daemon tests.
+                && !(cfg!(target_os = "macos")
+                    && (paths::str_is_under_dir(&s, "/var/folders")
+                        || paths::str_is_under_dir(&s, "/private/var/folders")))
                 && (user_cache.is_empty() || !paths::str_is_under_dir(&s, &user_cache))
         });
     let base = valid_tmpdir.unwrap_or_else(|| {
         paths::home_dir()
-            .map(|h| h.join(".cache/scratch/zenfind-tests"))
+            .map(|h| h.join(".cache/scratch/zf-t"))
             .unwrap_or_else(|| {
                 std::env::current_dir()
                     .unwrap_or_else(|_| std::path::PathBuf::from("."))
-                    .join(".zenfind-test-scratch")
+                    .join(".zf-t")
             })
     });
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let dir = base.join(format!("{prefix}-{tag}-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    paths::index_path(&dir).into_owned()
+    let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
+    paths::index_path(&canon).into_owned()
 }
 
 /// Ephemeral test scratch directory (never `/tmp` and never `~/.cache/zenfind`) removed on `Drop`.

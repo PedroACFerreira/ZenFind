@@ -1399,6 +1399,25 @@ impl SyncFence {
         *done >= ticket && !lost()
     }
 
+    /// Drain all currently queued kernel/OS watcher events (including any pending `IN_Q_OVERFLOW`)
+    /// BEFORE starting a disk crawl or clearing `needs_reconcile`, without holding any `RwLock`
+    /// and without aborting early when `blind` is set.
+    pub fn drain_before_crawl(&self, budget: Duration) {
+        let st = &self.st;
+        let can_run = || {
+            st.is_active() && st.armed.load(Ordering::Acquire) && !st.rearm.load(Ordering::Acquire)
+        };
+        if !self.kind.can_sync() || !can_run() {
+            return;
+        }
+        let ticket = st.sync_req.fetch_add(1, Ordering::AcqRel) + 1;
+        st.wake();
+        let done = st.sync_done.lock().unwrap();
+        let _ = st
+            .sync_cv
+            .wait_timeout_while(done, budget, |d| *d < ticket && can_run());
+    }
+
     /// Whether `watcher` is the one this waited for, and not one started since.
     pub fn is_of(&self, watcher: &LiveWatcher) -> bool {
         Arc::ptr_eq(&self.st, &watcher.st)

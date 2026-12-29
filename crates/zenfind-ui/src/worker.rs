@@ -1835,7 +1835,10 @@ impl StatusPoller {
             });
             return;
         }
-        let req = Request::Reindex { roots: Vec::new() };
+        let req = Request::Reindex {
+            roots: Vec::new(),
+            excludes: Vec::new(),
+        };
         match call_daemon(sock, &req, Duration::from_secs(2)) {
             DaemonCall::Ok(Response::Ack(msg)) => {
                 self.indexing_fast = true;

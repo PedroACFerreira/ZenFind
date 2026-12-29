@@ -997,6 +997,45 @@ fn search_file_contents_builtin(
         if !meta.file_type().is_file() {
             continue;
         }
+        // When running unprivileged with file capabilities (`AT_SECURE != 0`, e.g. `cap_dac_read_search`
+        // for `fanotify`), never allow content search to read files unreadable by the real user/group
+        // or inside ancestor directories lacking real-UID/GID search (`+x`) permission.
+        #[cfg(target_os = "linux")]
+        if unsafe { libc::geteuid() != 0 && libc::getauxval(libc::AT_SECURE) != 0 } {
+            use std::os::unix::fs::MetadataExt;
+            let uid = unsafe { libc::getuid() };
+            let gid = unsafe { libc::getgid() };
+            let has_perm = |m: &std::fs::Metadata, u_bit: u32, g_bit: u32, o_bit: u32| -> bool {
+                let mode = m.mode();
+                if m.uid() == uid {
+                    (mode & u_bit) != 0
+                } else if m.gid() == gid {
+                    (mode & g_bit) != 0
+                } else {
+                    (mode & o_bit) != 0
+                }
+            };
+            if !has_perm(&meta, 0o400, 0o040, 0o004) {
+                continue;
+            }
+            let mut anc_ok = true;
+            for anc in path.ancestors().skip(1) {
+                if anc.as_os_str().is_empty() {
+                    break;
+                }
+                let Ok(dm) = std::fs::metadata(anc) else {
+                    anc_ok = false;
+                    break;
+                };
+                if !has_perm(&dm, 0o100, 0o010, 0o001) {
+                    anc_ok = false;
+                    break;
+                }
+            }
+            if !anc_ok {
+                continue;
+            }
+        }
         if meta.len() > MAX_ZRG_STDOUT_BYTES {
             hit_cap_reached = true;
         }

@@ -8,6 +8,8 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CI: "true"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 permissions:
   contents: read
@@ -43,8 +45,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y shellcheck fd-find plocate pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev
-          if [ ! -e /usr/local/bin/fd ] && [ -x /usr/bin/fdfind ]; then
-            sudo ln -s /usr/bin/fdfind /usr/local/bin/fd
+          if [ -x /usr/bin/fdfind ]; then
+            [ -e /usr/local/bin/fd ] || sudo ln -s /usr/bin/fdfind /usr/local/bin/fd
+            [ -e /usr/bin/fd ] || sudo ln -s /usr/bin/fdfind /usr/bin/fd
           fi
       - name: Run shellcheck, full test suite, & strict clippy
         run: |

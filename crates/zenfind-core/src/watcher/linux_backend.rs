@@ -144,6 +144,46 @@ pub(super) fn init_fanotify_for_mounts(roots: &[PathBuf]) -> io::Result<(i32, us
         ));
     }
 
+    // Drop `CAP_SYS_ADMIN` immediately after `fanotify_mark` when running unprivileged via file
+    // capabilities; `open_by_handle_at` only needs `CAP_DAC_READ_SEARCH` (bit 2).
+    if unsafe { libc::geteuid() != 0 && libc::getauxval(libc::AT_SECURE) != 0 } {
+        #[repr(C)]
+        struct CapHeader {
+            version: u32,
+            pid: i32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct CapData {
+            effective: u32,
+            permitted: u32,
+            inheritable: u32,
+        }
+        let mut hdr = CapHeader {
+            version: 0x2008_0522,
+            pid: 0,
+        };
+        let keep_dac_read_search = 1u32 << 2;
+        let mut data = [CapData {
+            effective: 0,
+            permitted: 0,
+            inheritable: 0,
+        }; 2];
+        unsafe {
+            if libc::syscall(libc::SYS_capget, &mut hdr as *mut _, data.as_mut_ptr()) == 0 {
+                data[0].effective &= keep_dac_read_search;
+                data[0].permitted &= keep_dac_read_search;
+                data[0].inheritable = 0;
+                data[1] = CapData {
+                    effective: 0,
+                    permitted: 0,
+                    inheritable: 0,
+                };
+                let _ = libc::syscall(libc::SYS_capset, &mut hdr as *mut _, data.as_ptr());
+            }
+        }
+    }
+
     Ok((fd, armed))
 }
 
@@ -336,7 +376,30 @@ pub(super) fn run_fanotify_loop(fan_fd: i32, live: Arc<LiveIndex>, st: &Arc<Watc
                                             invalidate_handle_prefix(&mut handle_cache, &child);
                                         }
                                         let child_str = child.to_string_lossy();
-                                        if is_under_any_root(&child_str, &root_prefixes) {
+                                        let real_user_can_traverse = unsafe {
+                                            libc::geteuid() == 0
+                                                || libc::getauxval(libc::AT_SECURE) == 0
+                                        } || {
+                                            use std::os::unix::fs::MetadataExt;
+                                            let uid = unsafe { libc::getuid() };
+                                            let gid = unsafe { libc::getgid() };
+                                            dir_path.ancestors().all(|anc| {
+                                                anc.as_os_str().is_empty()
+                                                    || std::fs::metadata(anc).is_ok_and(|dm| {
+                                                        let mode = dm.mode();
+                                                        if dm.uid() == uid {
+                                                            (mode & 0o100) != 0
+                                                        } else if dm.gid() == gid {
+                                                            (mode & 0o010) != 0
+                                                        } else {
+                                                            (mode & 0o001) != 0
+                                                        }
+                                                    })
+                                            })
+                                        };
+                                        if real_user_can_traverse
+                                            && is_under_any_root(&child_str, &root_prefixes)
+                                        {
                                             if is_excluded_path(&child_str) {
                                                 if cls.created_or_moved_in {
                                                     maybe_record_skipped_path(
