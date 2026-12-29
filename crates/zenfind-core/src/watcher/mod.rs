@@ -117,8 +117,13 @@ pub(super) const QUEUED_WATCH_SLICE: usize = 256;
 pub(super) const VERIFY_BUDGET: Duration = Duration::from_millis(100);
 /// Longest a freshness check waits for the watcher thread to apply already queued events. Unit tests
 /// check what `sync` promises, however busy the machine they run on is.
-pub(super) const SYNC_TIMEOUT: Duration =
-    Duration::from_millis(if cfg!(test) { 5_000 } else { 60 });
+pub(super) const SYNC_TIMEOUT: Duration = Duration::from_millis(if cfg!(test) {
+    5_000
+} else if cfg!(target_os = "macos") {
+    250
+} else {
+    100
+});
 
 /// Fields after `active` default when absent, so older and newer clients and daemons interoperate.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]

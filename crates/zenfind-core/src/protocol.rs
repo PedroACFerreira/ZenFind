@@ -474,6 +474,29 @@ fn remaining_write_budget(deadline: std::time::Instant) -> io::Result<Duration> 
     }
 }
 
+#[inline]
+fn set_read_timeout_connected(stream: &IpcStream, dur: Duration) -> io::Result<()> {
+    match stream.set_read_timeout(Some(dur.max(Duration::from_millis(1)))) {
+        Ok(()) => Ok(()),
+        // On macOS/BSD XNU, `setsockopt(SO_RCVTIMEO)` returns `EINVAL` (`InvalidInput`) once the
+        // peer has finished writing and closed its end of an `AF_UNIX` socket, even while unread
+        // response bytes sit in our receive buffer. A peer-closed socket cannot block in `read()`.
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+#[inline]
+fn set_write_timeout_connected(stream: &IpcStream, dur: Duration) -> io::Result<()> {
+    match stream.set_write_timeout(Some(dur.max(Duration::from_millis(1)))) {
+        Ok(()) => Ok(()),
+        // Let `write()`/`flush()` surface the underlying `BrokenPipe`/`ConnectionReset` or no-op
+        // instead of failing early on XNU `setsockopt` `EINVAL` when the peer has already closed.
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 const MAX_WRITE_CHUNK: usize = 64 * 1024;
 
 fn write_all_before(
@@ -483,7 +506,7 @@ fn write_all_before(
 ) -> io::Result<()> {
     while !buf.is_empty() {
         let rem = remaining_write_budget(deadline)?;
-        stream.set_write_timeout(Some(rem))?;
+        set_write_timeout_connected(stream, rem)?;
         let chunk = &buf[..buf.len().min(MAX_WRITE_CHUNK)];
         match stream.write(chunk) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
@@ -498,7 +521,7 @@ fn write_all_before(
 fn flush_before(stream: &mut IpcStream, deadline: std::time::Instant) -> io::Result<()> {
     loop {
         let rem = remaining_write_budget(deadline)?;
-        stream.set_write_timeout(Some(rem))?;
+        set_write_timeout_connected(stream, rem)?;
         match stream.flush() {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -554,7 +577,7 @@ fn write_two_slices_before(
 ) -> io::Result<()> {
     while !a.is_empty() || !b.is_empty() {
         let rem = remaining_write_budget(deadline)?;
-        stream.set_write_timeout(Some(rem))?;
+        set_write_timeout_connected(stream, rem)?;
         let res = if !a.is_empty() {
             let ca = &a[..a.len().min(MAX_WRITE_CHUNK)];
             let b_budget = MAX_WRITE_CHUNK.saturating_sub(ca.len());
@@ -839,7 +862,7 @@ fn read_exact_before(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::TimedOut, "request read deadline exceeded")
             })?;
-        stream.set_read_timeout(Some(rem))?;
+        set_read_timeout_connected(stream, rem)?;
         match stream.read(buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
             Ok(n) => buf = &mut buf[n..],
@@ -888,8 +911,8 @@ pub fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut IpcStream) -> io:
 }
 
 fn set_rw_timeout(stream: &IpcStream, timeout: Duration) -> io::Result<()> {
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))
+    set_read_timeout_connected(stream, timeout)?;
+    set_write_timeout_connected(stream, timeout)
 }
 
 fn send_request_connected(
@@ -1912,5 +1935,26 @@ mod tests {
         );
         drop(tx);
         let _ = slow_reader.join();
+    }
+
+    #[test]
+    fn read_raw_paths_succeeds_after_peer_writes_and_closes_immediately() {
+        let (mut tx, rx) = pair();
+        let hdr = raw_header(RAW_PATHS_TAGS[0], 12, [2, 42, 100], 2);
+        write_two_slices_before(
+            &mut tx,
+            &hdr,
+            b"a/x.rs\0b/z\0\0",
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        let _ = tx.shutdown(std::net::Shutdown::Write);
+        drop(tx);
+
+        let dl = std::time::Instant::now() + Duration::from_secs(2);
+        let stream = read_raw_paths(rx, Some(dl)).unwrap();
+        assert_eq!((stream.total_matches, stream.count), (2, 2));
+        let chunks: Vec<Vec<u8>> = stream.chunks.map(Result::unwrap).collect();
+        assert_eq!(chunks, vec![b"a/x.rs\0b/z\0\0".to_vec()]);
     }
 }

@@ -287,8 +287,16 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(absolute_scope("."), cwd);
-        assert_eq!(absolute_scope("src/"), format!("{cwd}/src"));
+        assert_eq!(
+            absolute_scope("src/"),
+            std::path::Path::new(&cwd).join("src").to_string_lossy()
+        );
+        #[cfg(unix)]
         for same in ["/", "/w/docs", "~/docs", ""] {
+            assert_eq!(absolute_scope(same), same);
+        }
+        #[cfg(windows)]
+        for same in [r"C:\", r"C:\w\docs", "~/docs", ""] {
             assert_eq!(absolute_scope(same), same);
         }
     }

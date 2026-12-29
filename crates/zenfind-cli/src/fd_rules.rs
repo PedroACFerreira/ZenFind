@@ -172,8 +172,7 @@ impl FdRules {
             return ignored;
         }
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
-        // The library behind `fd` takes names ending in a dot for `.` or `..`, never for hidden ones.
-        !self.show_hidden && name.starts_with(b".") && !name.ends_with(b".")
+        !self.show_hidden && name.starts_with(b".") && name != b"." && name != b".."
     }
 
     fn by_ignore_files(&self, p: &Path, is_dir: bool) -> Option<bool> {

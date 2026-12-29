@@ -626,13 +626,16 @@ mod file_clipboard {
                     (DRAGDROP_S_USEDEFAULTCURSORS, 0)
                 );
             }
-            let res = start_drag(&paths);
-            assert!(
-                res.is_ok()
-                    || res.as_ref().err().map(String::as_str)
-                        == Some("Drag-and-drop failed (0x80004005)"),
-                "{res:?}"
-            );
+            // Headless Windows CI runners have no interactive desktop input queue to exit modal `DoDragDrop`.
+            if std::env::var_os("CI").is_none() {
+                let res = start_drag(&paths);
+                assert!(
+                    res.is_ok()
+                        || res.as_ref().err().map(String::as_str)
+                            == Some("Drag-and-drop failed (0x80004005)"),
+                    "{res:?}"
+                );
+            }
         }
     }
 }

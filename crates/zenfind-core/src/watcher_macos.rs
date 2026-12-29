@@ -260,11 +260,15 @@ impl Watch {
                 }
                 let _ = tx.send(Some((SendPtr(rl), SendPtr(src))));
 
+                let mut done_now = 0u64;
                 while !target.stop.load(Ordering::Acquire) {
-                    let req = target.flush_req.load(Ordering::Acquire);
-                    let done_now = *target.flush_done.lock().unwrap();
-                    if req > done_now {
+                    loop {
+                        let req = target.flush_req.load(Ordering::Acquire);
+                        if req <= done_now || target.stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         FSEventStreamFlushSync(stream);
+                        done_now = req;
                         let mut done = target.flush_done.lock().unwrap();
                         if req > *done {
                             *done = req;
@@ -274,7 +278,7 @@ impl Watch {
                     if target.stop.load(Ordering::Acquire) {
                         break;
                     }
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, 0);
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 1);
                 }
 
                 FSEventStreamStop(stream);

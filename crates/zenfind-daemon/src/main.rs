@@ -1039,6 +1039,7 @@ fn main() -> io::Result<()> {
         };
         let last_noop_ms = ctx.track.last_noop_ms.load(Ordering::Acquire);
         let noop_gap_ok = excludes_changed
+            || pending_followup
             || last_noop_ms == 0
             || Duration::from_millis(now_ms.saturating_sub(last_noop_ms)) >= NOOP_RECONCILE_GAP;
         let reconcile_due = (needs_reconcile || periodic_candidate || excludes_changed)
@@ -1387,7 +1388,12 @@ impl ServerCtx {
                     .map(LiveWatcher::sync_fence)
             });
             if let Some(fence) = pre_crawl_fence {
-                fence.drain_before_crawl(Duration::from_millis(50));
+                let drain_budget = if job.explicit_reindex {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_millis(50)
+                };
+                fence.drain_before_crawl(drain_budget);
             }
             // Arm rebuild journal AND snapshot `(base, delta)` atomically at the exact causal cut!
             let mut delta_snap_opt = Some(c.live.begin_rebuild_and_snapshot_with_base());
@@ -1872,6 +1878,10 @@ impl ServerCtx {
                         c.track.last_crawl_ms.store(now, Ordering::Release);
                     }
                     if still_needs_reconcile {
+                        if job.explicit_reindex {
+                            c.track.pending_followup.store(true, Ordering::Release);
+                            c.track.queries_since_rebuild.store(1, Ordering::SeqCst);
+                        }
                         wake_daemon();
                     }
                     if !worker_res.failed_roots.is_empty() {

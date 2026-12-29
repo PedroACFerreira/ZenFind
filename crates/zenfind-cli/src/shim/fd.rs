@@ -361,7 +361,8 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
     let walk_pruned_fd = |full_path: &[u8], name: &[u8], depth: usize| -> bool {
         if !(depth > 0
             && name.starts_with(b".")
-            && !name.ends_with(b".")
+            && name != b"."
+            && name != b".."
             && !plan.targets.iter().any(|o| {
                 let oc = o.canon.as_bytes();
                 oc == full_path

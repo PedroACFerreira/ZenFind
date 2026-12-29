@@ -758,9 +758,7 @@ mod tests {
         let mut verified_rounds = 0usize;
         let mut last_created: Option<std::path::PathBuf> = None;
         for attempt in 0..400usize {
-            let Some(saved) = sync_and_read_btrfs_generation(&scratch)
-                .or_else(|| read_btrfs_generation_unprivileged(&scratch))
-            else {
+            let Some(saved) = sync_and_read_btrfs_generation(&scratch) else {
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 continue;
             };

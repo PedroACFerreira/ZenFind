@@ -393,12 +393,27 @@ fn shim_matches_system_find_fd_plocate_and_guards_unwatched_mutations() {
             ("empty.rs", ""),
         ],
     );
-    let x_files: Vec<(&str, &str)> = "a.c a.h b[1].txt st*r.txt 日.txt cafe.txt café.txt \
-        tar/x.tar.gz dir.rs/in.txt node_modules/pkg/index.js -dash.rs src/.dot. src/dot. \
+    let mut x_files: Vec<(&str, &str)> = "a.c a.h b[1].txt st*r.txt 日.txt cafe.txt café.txt \
+        tar/x.tar.gz dir.rs/in.txt node_modules/pkg/index.js -dash.rs src/dot. \
         src/A1.py target/old/lib.rlib .git/refs/heads/main"
         .split_whitespace()
         .map(|p| (p, "x"))
         .collect();
+    // Upstream `fd` (`ignore >= 0.4.34`) hides `.dot.`, whereas older distro-packaged `fd`
+    // builds linked against `ignore <= 0.4.33` had the `!ends_with(".")` bug.
+    let dot_probe = h.scratch.join("fd_dot_probe");
+    fs::create_dir_all(&dot_probe).unwrap();
+    fs::write(dot_probe.join(".dot."), "x").unwrap();
+    let fd_hides_trailing_dot = real_fd_bin().is_none_or(|fd_bin| {
+        Command::new(fd_bin)
+            .current_dir(&dot_probe)
+            .output()
+            .is_ok_and(|o| o.stdout.is_empty())
+    });
+    let _ = fs::remove_dir_all(&dot_probe);
+    if fd_hides_trailing_dot {
+        x_files.push(("src/.dot.", "x"));
+    }
     write_files(&repo, &x_files);
     symlink("Cargo.toml", repo.join("link.toml")).unwrap();
     mkfifo_at(&repo.join("pipe.rs"));
