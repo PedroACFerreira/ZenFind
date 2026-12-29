@@ -30,7 +30,7 @@ ZenFind (`zf`) brings instant, Everything-style file search to **Linux, macOS, a
 
 - **Milliseconds across whole drives.** Across 38 million files (7.7 TB over five drives), extension and name lookups finish in under a millisecond, duplicate checks and folder size breakdowns take about 2 ms, and broad path or date filters finish in under 10 ms without touching the disk.
 - **Quiet in the background.** A tiny watcher (~9 MiB of private memory on 1.5 million watched folders) keeps the index up to date as files change, pauses background work during heavy builds until you actually search, and runs full refreshes in a short-lived helper so build memory goes straight back to the OS.
-- **Works automatically with your shell, SSH, and coding agents.** Installing ZenFind accelerates read-only `find`, `fd`, and `plocate` calls across interactive terminals, remote SSH commands, and coding agents (Claude Code, Codex, Cursor, Grok Build, Antigravity, and OpenCode) while preserving exact command behavior and handing any file-modifying flags back to the system tool.
+- **Coding agents use it automatically, even when they forget.** Installing ZenFind adds skill files for Claude Code, Codex, Cursor, Grok Build, Antigravity, and OpenCode, and also routes standard read-only `find`, `fd`, and `plocate` commands through ZenFind underneath. Even if an agent forgets `zf` exists and falls back to plain `find` or `fd`, it still gets instant indexed results with exact command compatibility (while any file-modifying flags go straight to the system tool).
 
 ## Desktop App
 
@@ -64,7 +64,7 @@ On **Windows** (PowerShell):
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.ps1 | iex
 ```
 
-The installer places `zf`, `zfd`, `zenfindd`, and `zenfind-ui` in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), sets up the background watcher service (`systemctl --user enable --now zenfindd-user.service` on Linux; automatic on macOS, or `-StartAtLogon` on Windows), and wires shell and coding-agent integration. Pass `--no-gui` on headless servers, `--no-wire-agents` (`-NoWireAgents` on Windows) if you want `zf` without touching `find` or `fd`, and `--uninstall` (`-Uninstall`) to remove everything cleanly. Prebuilt archives for all eight Linux, macOS, and Windows targets are also on the [Releases](https://github.com/PedroACFerreira/ZenFind/releases) page, along with source (`Cargo.toml`) and Linux Nix (`flake.nix`) builds.
+The installer places `zf`, `zfd`, `zenfindd`, and `zenfind-ui` in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), sets up the background watcher service (`systemctl --user enable --now zenfindd-user.service` on Linux; automatic on macOS, or `-StartAtLogon` on Windows), and wires both agent skill files and transparent `find`, `fd`, and `plocate` routing so you and your coding agents use ZenFind automatically, even when an agent forgets and runs standard `find` or `fd`. Pass `--no-gui` on headless servers, `--no-wire-agents` (`-NoWireAgents` on Windows) if you want `zf` without touching `find` or `fd`, and `--uninstall` (`-Uninstall`) to remove everything cleanly. Prebuilt archives for all eight Linux, macOS, and Windows targets are also on the [Releases](https://github.com/PedroACFerreira/ZenFind/releases) page, along with source (`Cargo.toml`) and Linux Nix (`flake.nix`) builds.
 
 ## Everyday Searches
 

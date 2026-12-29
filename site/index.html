@@ -568,8 +568,8 @@
           <h1>Find any file across 38 million entries in milliseconds.</h1>
           <p class="lead">
             ZenFind indexes your drives into one compact file (~25 to 31 bytes per entry),
-            keeps it current in a lightweight background watcher, accelerates <code>find</code>, <code>fd</code>, and <code>plocate</code>
-            for shells and coding agents, and includes a desktop app across Linux, macOS, and Windows.
+            keeps it current in a quiet background watcher, includes a native desktop app across Linux, macOS, and Windows,
+            and routes <code>find</code>, <code>fd</code>, and <code>plocate</code> automatically so your shells and coding agents use it even when an agent forgets.
           </p>
 
           <div class="install-box">
@@ -623,12 +623,12 @@
 
           <div class="plan-meta">
             <div class="plan-pill">
-              <strong id="metaSubtree" class="mono">DFS [412,080..1,024,358)</strong>
-              <span>Contiguous folder interval</span>
+              <strong id="metaSubtree" class="mono">Files 412,080..1,024,358</strong>
+              <span>Folder slice checked</span>
             </div>
             <div class="plan-pill">
-              <strong id="metaPostings" class="mono">ext:so posting intersect</strong>
-              <span>Candidate driver</span>
+              <strong id="metaPostings" class="mono">*.so extension lookup</strong>
+              <span>How it narrows</span>
             </div>
             <div class="plan-pill">
               <strong id="metaSurvivors" class="mono">6 / 256 blocks touched</strong>
@@ -714,10 +714,10 @@
     <section id="desktop">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Native Desktop App for Linux, macOS &amp; Windows (zenfind-ui)</h2>
+          <h2>Desktop App for Linux, macOS &amp; Windows</h2>
           <p class="sec-desc">
-            Four dedicated lenses, Folder Scope Picker (<code>Ctrl+O</code>) with <code>Tab</code> drill-in and Back/Forward navigation (<code>Alt+Left</code>/<code>Alt+Right</code>),
-            code, Archive (<code>.zip</code>/<code>.tar</code>/<code>.tar.gz</code>), CSV/TSV, and 64 MP image previews, Grouped Duplicates, and native Wayland, X11, Win32 OLE, and macOS AppKit file drag-and-drop plus cross-platform <code>Ctrl+Shift+C</code> clipboard file/image copy.
+            Four focused views, Folder Scope Picker (<code>Ctrl+O</code>) with <code>Tab</code> drill-in and Back/Forward navigation (<code>Alt+Left</code>/<code>Alt+Right</code>),
+            side-by-side code, archive (<code>.zip</code>/<code>.tar</code>/<code>.tar.gz</code>), CSV/TSV, and image previews, grouped duplicate cleanup, and native drag-and-drop plus <code>Ctrl+Shift+C</code> clipboard file and image copy across Linux, macOS, and Windows.
           </p>
         </div>
 
@@ -763,9 +763,9 @@
     <section id="shims" class="alt-band">
       <div class="wrap">
         <div class="sec-head">
-          <h2>Automatic Acceleration for Local Shells, Remote SSH &amp; Coding Agents</h2>
+          <h2>Agents Use It Automatically, Even When They Forget</h2>
           <p class="sec-desc">
-            <code>install.sh</code> and <code>install.ps1</code> set up loop-safe <code>find</code>, <code>fd</code>, and <code>plocate</code> shims, non-interactive SSH <code>PATH</code> priority, and coding-agent skill files automatically, checking any unwatched build folders on the fly while passing file-modifying commands straight to the system tool.
+            <code>install.sh</code> and <code>install.ps1</code> install skill files for Claude Code, Codex, Cursor, Grok Build, Antigravity, and OpenCode, and also route standard <code>find</code>, <code>fd</code>, and <code>plocate</code> calls (plus remote SSH <code>PATH</code> lookups) through ZenFind underneath. Even when an agent forgets <code>zf</code> exists and runs plain <code>find</code> or <code>fd</code>, it still gets ZenFind speed while file-modifying commands pass straight to the system tool.
           </p>
         </div>
 
@@ -773,8 +773,8 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">How zf-shim Guarantees Parity</div>
-                <div class="card-sub">Click a real command to inspect its routing path</div>
+                <div class="card-title">How Automatic Command Routing Works</div>
+                <div class="card-sub">Click a command to see how it runs</div>
               </div>
             </div>
 
@@ -784,22 +784,22 @@
               <button type="button" class="btn" data-shim="find_exec">find . -name '*.tmp' -delete</button>
             </div>
 
-            <svg class="shim-svg" viewBox="0 0 560 190" role="img" aria-label="zf-shim command routing diagram">
+            <svg class="shim-svg" viewBox="0 0 560 190" role="img" aria-label="Command routing diagram">
               <rect x="14" y="68" width="138" height="54" rx="7" fill="none" stroke="currentColor" stroke-opacity="0.35"/>
-              <text x="83" y="91" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Caller / Agent</text>
+              <text x="83" y="91" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Shell or Agent</text>
               <text id="svgCmdLabel" x="83" y="109" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">find . -name '*.toml'</text>
 
               <rect x="194" y="68" width="126" height="54" rx="7" fill="none" stroke="currentColor" stroke-opacity="0.35"/>
-              <text x="257" y="91" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">zf-shim Parser</text>
-              <text id="svgGateLabel" x="257" y="109" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Pure read AST</text>
+              <text x="257" y="91" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Command Check</text>
+              <text id="svgGateLabel" x="257" y="109" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.75">Read-only search</text>
 
               <rect id="svgFastBox" x="366" y="20" width="178" height="62" rx="7" fill="none" stroke="#8D570E" stroke-width="2.2"/>
-              <text x="455" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">ZenFind + 8T Vouch</text>
-              <text id="svgFastNote" x="455" y="63" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.8">Index + unwatched dir walk</text>
+              <text x="455" y="44" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">ZenFind Fast Path</text>
+              <text id="svgFastNote" x="455" y="63" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.8">Index + unwatched folder check</text>
 
               <rect id="svgPassBox" x="366" y="108" width="178" height="62" rx="7" fill="none" stroke="currentColor" stroke-opacity="0.28" stroke-width="1.2"/>
-              <text x="455" y="132" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">Stock Binary (execvp)</text>
-              <text x="455" y="151" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.72">/usr/bin/find, fd, plocate</text>
+              <text x="455" y="132" text-anchor="middle" font-size="12" font-weight="700" fill="currentColor">System Tool</text>
+              <text x="455" y="151" text-anchor="middle" font-size="10.5" fill="currentColor" opacity="0.72">Original find, fd, plocate</text>
 
               <line x1="152" y1="95" x2="194" y2="95" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.6"/>
               <path id="svgFastEdge" d="M320 84 C342 84, 344 51, 366 51" fill="none" stroke="#8D570E" stroke-width="2.4"/>
@@ -825,7 +825,7 @@
               </button>
               <button type="button" class="syntax-row" data-copy="zf 'in:~/projects <*.rs | *.toml>'">
                 <code>in:~/projects &lt;*.rs | *.toml&gt;</code>
-                <span>O(1) subtree scope with boolean OR</span>
+                <span>Folder scope with OR matching</span>
               </button>
               <button type="button" class="syntax-row" data-copy="zf 'indir:Downloads *.pdf'">
                 <code>indir:Downloads *.pdf</code>
@@ -841,7 +841,7 @@
               </button>
               <button type="button" class="syntax-row" data-copy="zf 'regex:^main\.rs$'">
                 <code>regex:^main\.rs$</code>
-                <span>Required-literal trigram regex (&lt;1 ms)</span>
+                <span>Fast filename regular expression (&lt;1 ms)</span>
               </button>
               <button type="button" class="syntax-row" data-copy="zf 'sizedupe: *.parquet'">
                 <code>sizedupe: *.parquet</code>
@@ -914,7 +914,7 @@
         <div class="sec-head">
           <h2>Install ZenFind on Linux, macOS, or Windows</h2>
           <p class="sec-desc">
-            Prebuilt archives for Linux, macOS, and Windows install into <code>~/.local/bin</code> (or <code>%USERPROFILE%\.local\bin</code>) and set up the CLI, background watcher, desktop app, and coding-agent integration in one step.
+            Prebuilt archives for Linux, macOS, and Windows install into <code>~/.local/bin</code> (or <code>%USERPROFILE%\.local\bin</code>) and set up the CLI, background watcher, desktop app, and automatic coding-agent routing in one step, so agents use ZenFind even when they forget.
           </p>
         </div>
 
@@ -1009,51 +1009,51 @@
       }
 
       const MEASURED_PRESETS = {
-        "in:/usr *.so": { driver: "ext:so posting intersect", latency: "0.83 ms", hits: 6 },
-        "src/main.rs": { driver: "parent(src) + name(main.rs)", latency: "2.85 ms", hits: 5 },
-        "size:>100mb": { driver: "128-entry [min,max] block skip", latency: "0.38 ms", hits: 7 },
-        "child:Cargo.toml": { driver: "Inverse child->parent postings", latency: "1.89 ms", hits: 9 }
+        "in:/usr *.so": { driver: "*.so extension lookup", latency: "0.83 ms", hits: 6 },
+        "src/main.rs": { driver: "Folder src + filename main.rs", latency: "2.85 ms", hits: 5 },
+        "size:>100mb": { driver: "128-file size range skip", latency: "0.38 ms", hits: 7 },
+        "child:Cargo.toml": { driver: "Folders containing Cargo.toml", latency: "1.89 ms", hits: 9 }
       };
 
       function renderQueryPlan(raw) {
         const q = (raw || "").trim();
         let subStart = 0, subEnd = 256;
-        let subtreeLabel = "DFS [0..37,953,204)";
+        let subtreeLabel = "All 37,953,204 files";
         if (/in:\/usr\b/i.test(q)) {
           subStart = 28; subEnd = 68;
-          subtreeLabel = "DFS [412,080..1,024,358)";
+          subtreeLabel = "Files 412,080..1,024,358 (/usr)";
         } else if (/\b(indir|under):/i.test(q)) {
           subStart = 54; subEnd = 118;
-          subtreeLabel = "Matched-folder DFS intervals";
+          subtreeLabel = "Matching folder slices";
         } else if (/in:|^\w+\//.test(q)) {
           subStart = 72; subEnd = 148;
-          subtreeLabel = "Slash / scope interval prune";
+          subtreeLabel = "Scoped folder slice";
         }
 
         const measured = MEASURED_PRESETS[q];
-        let driver = measured ? measured.driver : "Block-32 trigram intersect";
-        let latency = measured ? measured.latency : "Planner trace";
+        let driver = measured ? measured.driver : "3-character filename lookup";
+        let latency = measured ? measured.latency : "Instant lookup";
         let targetHits = measured ? measured.hits : 8;
 
         if (!measured) {
           if (/\b(indir|under):/i.test(q)) {
-            driver = "Folder-trigram + subtree union";
+            driver = "Folder name + contents lookup";
             targetHits = 6;
           } else if (/\b(dir|folder):/i.test(q)) {
-            driver = "DirRec bitvector + name trigrams";
+            driver = "Directory name lookup";
             targetHits = 5;
           } else if (/\{[^}]+,[^}]+\}/.test(q)) {
-            driver = "Parse-time brace glob expansion";
+            driver = "Expanded brace wildcards";
             targetHits = 6;
           } else if (/\*\.so\b|ext:\w+/i.test(q)) {
-            driver = "Inverted extension postings";
+            driver = "File extension lookup";
             targetHits = 6;
           } else if (/^dm:today$/i.test(q)) {
-            driver = "Packed mtime block scan";
+            driver = "Modified-date block skip";
             latency = "8.83 ms";
             targetHits = 10;
           } else if (/^(pic|audio|video|doc|code|zip):$/i.test(q)) {
-            driver = "Category extension union";
+            driver = "File-type extension group";
             if (/^pic:$/i.test(q)) latency = "6.82 ms";
             targetHits = 11;
           } else if (/\b(dupe|sizedupe|dmdupe):/i.test(q)) {
@@ -1061,16 +1061,16 @@
             latency = "~2.0 ms";
             targetHits = 6;
           } else if (/size:|dm:|modified:/i.test(q)) {
-            driver = "128-file [min,max] block skip";
+            driver = "128-file range skip";
             targetHits = 7;
           } else if (/child:/i.test(q)) {
-            driver = "Inverse child->parent lookup";
+            driver = "Parent folder lookup";
             targetHits = 9;
           } else if (/regex:|re:/i.test(q)) {
-            driver = "Literal substring prefilter";
+            driver = "Filename text prefilter";
             targetHits = 5;
           } else if (q.length === 0) {
-            driver = "Recent top-K scan";
+            driver = "Recent edits scan";
             targetHits = 12;
           }
         }
@@ -1190,10 +1190,10 @@
         },
         find_exec: {
           cmd: "find . -name '*.tmp' -delete",
-          gate: "Side-effect flag (-delete)",
+          gate: "File-modifying flag (-delete)",
           fast: false,
-          fastNote: "Bypassed for mutations",
-          explain: "Whenever a command includes -delete, -exec, -execdir, -ok, -fprint, or -x, zf-shim immediately execvp-replaces itself with the real system binary so mutations never touch the cache."
+          fastNote: "Bypassed for file changes",
+          explain: "Whenever a command includes -delete, -exec, -execdir, -ok, -fprint, or -x, ZenFind hands the call straight to the system tool so file changes never touch the index."
         }
       };
 
