@@ -1525,11 +1525,6 @@ impl<'a> NameDupeBuilder<'a> {
     }
 
     pub fn finish(self, live: &[LiveEntry], live_cands: &[u32]) -> NameDupeOracle<'a> {
-        let seen1_words: Vec<u64> = self
-            .seen1
-            .into_iter()
-            .map(std::sync::atomic::AtomicU64::into_inner)
-            .collect();
         let mut dup_canon_bits: Vec<u64> = self
             .seen2
             .into_iter()
@@ -1542,6 +1537,11 @@ impl<'a> NameDupeBuilder<'a> {
         };
 
         if !live_cands.is_empty() {
+            let seen1_words: Vec<u64> = self
+                .seen1
+                .into_iter()
+                .map(std::sync::atomic::AtomicU64::into_inner)
+                .collect();
             let seen1_has = |c: u32| -> bool {
                 let u = c as usize;
                 seen1_words

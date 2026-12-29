@@ -554,13 +554,16 @@ pub fn decode_postings_until(bytes: &[u8], mut f: impl FnMut(u32) -> bool) {
             let Some(run) = read_varint(bytes, &mut pos) else {
                 break;
             };
-            for step in 1..=run {
-                let id = cur.saturating_add(step);
-                if !f(id) {
+            let steps = run.min(u32::MAX - cur);
+            for step in 1..=steps {
+                if !f(cur + step) {
                     return;
                 }
             }
-            cur = cur.saturating_add(run);
+            cur += steps;
+            if cur == u32::MAX {
+                break;
+            }
         } else {
             let Some(delta) = read_varint(bytes, &mut pos) else {
                 break;
@@ -1551,5 +1554,19 @@ mod tests {
         assert_eq!(blk.span(4), (1018, 1273));
         assert_eq!(blk.len_at(4), 255);
         assert_eq!(blk.end_at(31), 1273);
+    }
+
+    #[test]
+    fn decode_postings_until_caps_rle_near_u32_max() {
+        let mut raw = Vec::new();
+        write_varint(u32::MAX - 2, &mut raw);
+        raw.push(0x00);
+        write_varint(u32::MAX, &mut raw);
+        let mut out = Vec::new();
+        decode_postings_until(&raw, |id| {
+            out.push(id);
+            true
+        });
+        assert_eq!(out, vec![u32::MAX - 2, u32::MAX - 1, u32::MAX]);
     }
 }

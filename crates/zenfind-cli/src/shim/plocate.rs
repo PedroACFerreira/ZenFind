@@ -100,6 +100,9 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
         {
             return None;
         }
+        if !is_bre && ch == '?' && out.ends_with(['*', '+', '?', '}']) {
+            return None;
+        }
         if is_bre && matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|') {
             out.push('\\');
         }

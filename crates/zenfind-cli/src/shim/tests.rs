@@ -302,6 +302,8 @@ fn plocate_parser_covers_common_agent_flags() {
         assert_eq!(posix_to_rust_regex(pat, true).as_deref(), Some(pat));
     }
     assert!(posix_to_rust_regex("(?i)readme", false).is_none());
+    assert!(posix_to_rust_regex("ab+?c", false).is_none());
+    assert!(posix_to_rust_regex("ab{2}?c", false).is_none());
 
     let mut left_out = vec![b"/repo/foo-bar/".to_vec(), b"/repo/foo/".to_vec()];
     left_out.sort_unstable();

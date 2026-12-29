@@ -589,7 +589,10 @@ try { \
     let arch_s = archive_path.to_string_lossy();
     let stage_s = stage_dir.to_string_lossy();
 
-    let listed = Command::new("tar").args(["-tvzf", &arch_s]).output()?;
+    let listed = Command::new("tar")
+        .env("LC_ALL", "C")
+        .args(["-tvzf", &arch_s])
+        .output()?;
     if !listed.status.success() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -603,7 +606,10 @@ try { \
             "refusing release archive containing symlink, hardlink, device, or path-traversal entries",
         ));
     }
-    let plain_list = Command::new("tar").args(["-tzf", &arch_s]).output()?;
+    let plain_list = Command::new("tar")
+        .env("LC_ALL", "C")
+        .args(["-tzf", &arch_s])
+        .output()?;
     if !plain_list.status.success() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -619,6 +625,7 @@ try { \
     }
 
     let extracted = Command::new("tar")
+        .env("LC_ALL", "C")
         .args(["-xzf", &arch_s, "-C", &stage_s])
         .status()?;
     if !extracted.success() {
@@ -658,12 +665,21 @@ fn replace_binary_atomic(src: &Path, dest: &Path) -> io::Result<()> {
         sweep_retired_binaries(parent);
         let tmp = parent.join(format!(".{name}.new.{}", std::process::id()));
         fs::copy(src, &tmp)?;
+        let mut retired_opt = None;
         if dest.exists() && fs::remove_file(dest).is_err() {
             let retired = parent.join(format!("{name}.old.{}", std::process::id()));
             let _ = fs::remove_file(&retired);
             fs::rename(dest, &retired)?;
+            retired_opt = Some(retired);
         }
-        return fs::rename(&tmp, dest);
+        if let Err(e) = fs::rename(&tmp, dest) {
+            if let Some(ref retired) = retired_opt {
+                let _ = fs::rename(retired, dest);
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        return Ok(());
     }
 
     #[cfg(not(windows))]
@@ -761,20 +777,22 @@ fn restart_daemon_if_needed(zf_bin: &Path, was_live_before: bool) {
     #[cfg(target_os = "macos")]
     {
         let uid = unsafe { libc::geteuid() };
-        let svc = format!("gui/{uid}/io.zenfind.zenfindd");
-        if Command::new("launchctl")
-            .args(["print", &svc])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            let _ = Command::new("launchctl")
-                .args(["kickstart", "-k", &svc])
+        for domain in ["gui", "user"] {
+            let svc = format!("{domain}/{uid}/io.zenfind.zenfindd");
+            if Command::new("launchctl")
+                .args(["print", &svc])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .status();
-            return;
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let _ = Command::new("launchctl")
+                    .args(["kickstart", "-k", &svc])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                return;
+            }
         }
     }
 

@@ -21,9 +21,10 @@ use zenfind_core::index::MmapIndex;
 use zenfind_core::paths::{
     find_sibling_binary, preferred_index_path, preferred_socket_path, save_watch_limit_spec,
 };
-use zenfind_core::protocol::{DaemonStatus, LocalIndexCache, QueryParams, Request, Response};
-#[cfg(unix)]
-use zenfind_core::protocol::{send_request, send_request_cancellable};
+use zenfind_core::protocol::{
+    DaemonStatus, LocalIndexCache, QueryParams, Request, Response, send_request,
+    send_request_cancellable,
+};
 use zenfind_core::query::{ParsedQuery, QueryModes, SortBy};
 use zenfind_core::search::{
     DirStats, SearchOptions, SearchResponse, compute_dir_stats, execute_mmap_search,
@@ -735,65 +736,19 @@ enum DaemonCall {
     Cancelled,
 }
 
-/// `zenfindd` listens on a Unix socket, so elsewhere every search reads the saved index file.
-#[cfg(not(unix))]
-fn send_request(_: &Path, _: &Request, _: Duration) -> std::io::Result<Response> {
-    Err(std::io::ErrorKind::NotFound.into())
-}
-
-#[cfg(not(unix))]
-fn call_daemon(_: &Path, _: &Request, _: Duration) -> DaemonCall {
-    DaemonCall::Unreachable
-}
-
-#[cfg(not(unix))]
-fn call_daemon_cancellable(
-    _: &Path,
-    _: &Request,
-    _: Duration,
-    cancel: &dyn Fn() -> bool,
-) -> DaemonCall {
-    if cancel() {
-        DaemonCall::Cancelled
-    } else {
-        DaemonCall::Unreachable
-    }
-}
-
-#[cfg(unix)]
 fn call_daemon(sock: &Path, req: &Request, timeout: Duration) -> DaemonCall {
-    let mut stream = match std::os::unix::net::UnixStream::connect(sock) {
-        Ok(s) => s,
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
-            ) =>
-        {
-            return DaemonCall::Unreachable;
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::TimedOut
-                    | std::io::ErrorKind::WouldBlock
-                    | std::io::ErrorKind::Interrupted
-            ) =>
-        {
-            return DaemonCall::TimeoutOrIo;
-        }
-        Err(e) => return DaemonCall::ConnectFailed(e.to_string()),
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    if zenfind_core::protocol::write_frame(&mut stream, req).is_err() {
-        return DaemonCall::TimeoutOrIo;
+    use std::io::ErrorKind;
+    match send_request(sock, req, timeout) {
+        Ok(resp) => DaemonCall::Ok(resp),
+        Err(e) => match e.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => DaemonCall::Unreachable,
+            ErrorKind::PermissionDenied => DaemonCall::ConnectFailed(e.to_string()),
+            _ => DaemonCall::TimeoutOrIo,
+        },
     }
-    zenfind_core::protocol::read_frame(&mut stream).map_or(DaemonCall::TimeoutOrIo, DaemonCall::Ok)
 }
 
 /// [`call_daemon`] that hangs up as soon as `cancel()` turns true.
-#[cfg(unix)]
 fn call_daemon_cancellable(
     sock: &Path,
     req: &Request,
@@ -1617,6 +1572,7 @@ fn handle_content_job(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct StatusSnapshotSig {
     daemon: Option<(u32, u64, u64, usize, i64, u64, bool)>,
+    live_events_total: u64,
     watcher: Option<(bool, usize, usize, bool, bool, bool)>,
     watch_source: String,
     daemon_busy: bool,
@@ -1643,11 +1599,12 @@ impl StatusSnapshotSig {
                 d.pid,
                 d.entry_count,
                 d.dir_count,
-                d.live_delta_entries / 64,
+                d.live_delta_entries,
                 d.built_unix_sec,
                 d.build_generation,
                 d.indexing_in_progress,
             )),
+            live_events_total: d.live_events_total,
             watcher: Some((
                 w.active,
                 w.watched_dirs,

@@ -723,6 +723,7 @@ impl LiveIndex {
 
         let mut j = self.rebuild_journal.lock().unwrap();
         if let Some(ref mut log) = *j {
+            let prev_len = log.len();
             for &(p, is_upsert, _, meta) in &prepared {
                 let ok_upsert = is_upsert && meta.is_some();
                 log.push((
@@ -730,6 +731,9 @@ impl LiveIndex {
                     ok_upsert,
                     if ok_upsert { meta } else { None },
                 ));
+            }
+            if log.len() >= 65_536 && prev_len.leading_zeros() > log.len().leading_zeros() {
+                *log = coalesce_rebuild_journal(std::mem::take(log));
             }
         } else {
             // Fast read-lock precheck: skip `state.write()` + COW clone completely when an entire
@@ -787,8 +791,12 @@ impl LiveIndex {
         }
         let mut j = self.rebuild_journal.lock().unwrap();
         if let Some(ref mut log) = *j {
+            let prev_len = log.len();
             for (p, _) in entries {
                 log.push((p.clone(), true, None));
+            }
+            if log.len() >= 65_536 && prev_len.leading_zeros() > log.len().leading_zeros() {
+                *log = coalesce_rebuild_journal(std::mem::take(log));
             }
         } else {
             let all_unchanged = {
@@ -1152,12 +1160,16 @@ impl LiveIndex {
 
         let mut j = self.rebuild_journal.lock().unwrap();
         if let Some(ref mut log) = *j {
+            let prev_len = log.len();
             for &(p, ref m) in &prepared {
                 log.push((
                     p.to_path_buf(),
                     true,
                     Some(PreStattedMeta::from_metadata(m)),
                 ));
+            }
+            if log.len() >= 65_536 && prev_len.leading_zeros() > log.len().leading_zeros() {
+                *log = coalesce_rebuild_journal(std::mem::take(log));
             }
         } else {
             let all_unchanged = {

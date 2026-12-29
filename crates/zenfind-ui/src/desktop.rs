@@ -587,7 +587,7 @@ fn cached_canonical_home() -> Option<(PathBuf, PathBuf)> {
     static CANON_HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
     static INIT_RAW_HOME: OnceLock<Option<OsString>> = OnceLock::new();
 
-    let cur_os = std::env::var_os("HOME")?;
+    let cur_os = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let raw_home = PathBuf::from(&cur_os);
     let init_raw = INIT_RAW_HOME.get_or_init(|| Some(cur_os.clone()));
     if init_raw.as_ref() == Some(&cur_os) {
@@ -656,11 +656,18 @@ fn is_real_mount_root(resolved: &Path) -> bool {
 /// while async `PreviewMeta` is still loading): catches `/`, `$HOME`, and any ancestor of `$HOME`
 /// (`/home`, `/var/home`, etc.) without blocking on `fs::canonicalize` or `statx` over slow/FUSE mounts!
 pub(crate) fn is_protected_trash_lexical(raw: &str) -> bool {
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() || !raw.starts_with('/') {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return true;
+    }
+    let raw_p = Path::new(raw);
+    if !raw_p.is_absolute() || raw_p.parent().is_none() {
         return true;
     }
     let p = Path::new(trimmed);
+    if p.parent().is_none() {
+        return true;
+    }
     if let Some((raw_home, canon_home)) = cached_canonical_home()
         && (canon_home.starts_with(p) || raw_home.starts_with(p))
     {
@@ -673,8 +680,8 @@ fn resolved_entry_path(p: &Path) -> Option<PathBuf> {
     if !p.is_absolute() {
         return None;
     }
-    if p == Path::new("/") {
-        return Some(PathBuf::from("/"));
+    if p.parent().is_none() {
+        return Some(p.to_path_buf());
     }
     let (parent, leaf) = (p.parent()?, p.file_name()?);
     // Canonicalize ONLY `parent()` and join `file_name()` so leaf symlinks (e.g. a symlink
@@ -684,13 +691,13 @@ fn resolved_entry_path(p: &Path) -> Option<PathBuf> {
 }
 
 pub(crate) fn is_protected_trash_target(p: &Path) -> bool {
-    if !p.is_absolute() || p == Path::new("/") {
+    if !p.is_absolute() || p.parent().is_none() {
         return true;
     }
     let Some(resolved) = resolved_entry_path(p) else {
         return true;
     };
-    if resolved == Path::new("/") {
+    if resolved.parent().is_none() {
         return true;
     }
     if let Some((raw_home, canon_home)) = cached_canonical_home() {
@@ -803,7 +810,7 @@ impl<'a> GuardChecker<'a> {
                 }
             }
             (ExpectedSelf::Regular(a), ExpectedSelf::Regular(b))
-                if (a.dev, a.ino) == (b.dev, b.ino) => {}
+                if (a.dev != 0 || a.ino != 0) && (a.dev, a.ino) == (b.dev, b.ino) => {}
             (ExpectedSelf::Missing, _) => {
                 return Err(format!("Skipped: {} appeared since {since}", cur.noun()));
             }

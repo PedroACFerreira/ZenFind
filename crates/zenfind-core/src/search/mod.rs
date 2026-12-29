@@ -45,8 +45,7 @@ use dupes::{
 use listing::PathCache;
 use plan::{eval_branch_base, eval_branch_base_into_bitmap};
 use rank::{
-    CHUNK_BOUND_MAX, MtimeColumn, SizeColumn, cand_is_live, cand_make_live, cmp_cand,
-    filter_dupes_by_column, sort_cands,
+    CHUNK_BOUND_MAX, MtimeColumn, SizeColumn, cand_is_live, cand_make_live, cmp_cand, sort_cands,
 };
 use scan::AtomicBitset;
 use verify::VerifyFlags;
@@ -507,27 +506,30 @@ pub(super) fn select_candidates(
                     bound_cap,
                 );
                 (dup_total, dup_cands, lc)
+            } else if query.dupe_mode == DupeMode::Size {
+                let (dup_total, dup_cands) = dupes::filter_and_bound_dupes_by_column(
+                    base,
+                    live_added,
+                    &query.branches,
+                    cands,
+                    SizeColumn,
+                    query.dupe_negated,
+                    effective_sort,
+                    bound_cap,
+                );
+                (dup_total, dup_cands, lc)
             } else {
-                let mut all = if query.dupe_negated {
-                    cands.clone()
-                } else {
-                    Vec::new()
-                };
-                match query.dupe_mode {
-                    DupeMode::None | DupeMode::Name => {}
-                    DupeMode::Size => {
-                        filter_dupes_by_column(base, live_added, &mut cands, SizeColumn);
-                    }
-                    DupeMode::Modified => {
-                        filter_dupes_by_column(base, live_added, &mut cands, MtimeColumn);
-                    }
-                }
-                if query.dupe_negated {
-                    cands.sort_unstable();
-                    all.retain(|c| cands.binary_search(c).is_err());
-                    cands = all;
-                }
-                (cands.len() as u64, cands, lc)
+                let (dup_total, dup_cands) = dupes::filter_and_bound_dupes_by_column(
+                    base,
+                    live_added,
+                    &query.branches,
+                    cands,
+                    MtimeColumn,
+                    query.dupe_negated,
+                    effective_sort,
+                    bound_cap,
+                );
+                (dup_total, dup_cands, lc)
             }
         };
 

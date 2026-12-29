@@ -1469,6 +1469,8 @@ fn large_filtered_name_dupe_top_k_matches_oracle_across_sorts_and_delta() {
         SortBy::NameAsc,
         SortBy::NameDesc,
         SortBy::PathAsc,
+        SortBy::SizeDesc,
+        SortBy::ModifiedDesc,
     ] {
         let bounded = execute_live_search(
             &live,
@@ -1495,6 +1497,35 @@ fn large_filtered_name_dupe_top_k_matches_oracle_across_sorts_and_delta() {
         let b_paths: Vec<&str> = bounded.hits.iter().map(|h| h.path.as_str()).collect();
         let f_paths: Vec<&str> = full.hits.iter().take(20).map(|h| h.path.as_str()).collect();
         assert_eq!(b_paths, f_paths, "mismatch for sort={sort:?}");
+    }
+
+    for q_str in ["!dupe: *.rs", "sizedupe: *.rs", "!sizedupe: *.rs"] {
+        let q = ParsedQuery::parse(q_str);
+        let bounded = execute_live_search(
+            &live,
+            &q,
+            &SearchOptions {
+                limit: 20,
+                sort: SortBy::SizeDesc,
+                ..SearchOptions::default()
+            },
+        );
+        let full = execute_live_search(
+            &live,
+            &q,
+            &SearchOptions {
+                limit: 100_000,
+                sort: SortBy::SizeDesc,
+                ..SearchOptions::default()
+            },
+        );
+        assert_eq!(
+            bounded.total_matches, full.total_matches,
+            "total mismatch for {q_str}"
+        );
+        let b_paths: Vec<&str> = bounded.hits.iter().map(|h| h.path.as_str()).collect();
+        let f_paths: Vec<&str> = full.hits.iter().take(20).map(|h| h.path.as_str()).collect();
+        assert_eq!(b_paths, f_paths, "hits mismatch for {q_str}");
     }
 
     let count_only = execute_live_search(

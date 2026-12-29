@@ -424,7 +424,14 @@ fetch_archive() {
     local archive="$1" check=(sha256sum -c -) listing verbose
     command -v sha256sum >/dev/null 2>&1 || check=(shasum -a 256 -c -)
     curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${archive}" -o "${TMP_BASE}/${archive}"
-    (cd "$TMP_BASE" && grep "  ${archive}$" SHA256SUMS | "${check[@]}")
+    (cd "$TMP_BASE" && awk -v f="$archive" '
+        length($1) == 64 && substr($0, 65, 1) == " " && (substr($0, 66, 1) == " " || substr($0, 66, 1) == "*") && substr($0, 67) == f {
+            print $1 "  " f
+            found = 1
+            exit
+        }
+        END { if (!found) exit 1 }
+    ' SHA256SUMS | "${check[@]}")
     listing="$(tar -tzf "${TMP_BASE}/${archive}")"
     verbose="$(tar -tvzf "${TMP_BASE}/${archive}")"
     if [[ -z "$listing" ]] \

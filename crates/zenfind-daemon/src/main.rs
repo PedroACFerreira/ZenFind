@@ -1547,7 +1547,7 @@ impl ServerCtx {
                 // never sneak in a disk crawl before `RESCAN_MIN_GAP = 1800s`: fold clean in-memory
                 // deltas with zero crawl, or defer to the 30-min reconcile cooldown if lossy/blind!
                 let mut btrfs_clean_roots_out: Vec<PathBuf> = Vec::new();
-                if job.compact_reason && !job.reconcile_reason {
+                if job.compact_reason && !job.reconcile_reason && unmounted_now.is_empty() {
                     if !roots_changed && !eff_blind && eff_armed && !has_lossy {
                         if online_live_dirty.is_empty() {
                             drop(delta_snap_opt);

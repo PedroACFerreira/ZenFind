@@ -257,7 +257,7 @@ impl FdRules {
     }
 }
 
-fn read_safe_ignore_bytes(path: &Path, unsure: &mut bool) -> Option<Vec<u8>> {
+pub(crate) fn read_safe_ignore_bytes(path: &Path, unsure: &mut bool) -> Option<Vec<u8>> {
     const MAX_IGNORE_BYTES: u64 = 1024 * 1024;
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {

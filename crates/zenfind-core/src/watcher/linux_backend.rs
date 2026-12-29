@@ -379,24 +379,8 @@ pub(super) fn run_fanotify_loop(fan_fd: i32, live: Arc<LiveIndex>, st: &Arc<Watc
                                         let real_user_can_traverse = unsafe {
                                             libc::geteuid() == 0
                                                 || libc::getauxval(libc::AT_SECURE) == 0
-                                        } || {
-                                            use std::os::unix::fs::MetadataExt;
-                                            let uid = unsafe { libc::getuid() };
-                                            let gid = unsafe { libc::getgid() };
-                                            dir_path.ancestors().all(|anc| {
-                                                anc.as_os_str().is_empty()
-                                                    || std::fs::metadata(anc).is_ok_and(|dm| {
-                                                        let mode = dm.mode();
-                                                        if dm.uid() == uid {
-                                                            (mode & 0o100) != 0
-                                                        } else if dm.gid() == gid {
-                                                            (mode & 0o010) != 0
-                                                        } else {
-                                                            (mode & 0o001) != 0
-                                                        }
-                                                    })
-                                            })
-                                        };
+                                        }
+                                            || crate::paths::is_access_ok(&dir_path, libc::X_OK);
                                         if real_user_can_traverse
                                             && is_under_any_root(&child_str, &root_prefixes)
                                         {

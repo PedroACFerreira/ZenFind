@@ -374,8 +374,9 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
         if name == b".git" || !flags.skip_ignored {
             return true;
         }
-        // Guard against nested `.ignore` / `.fdignore` / `.gitignore` files below `target`
-        // whitelisting a hidden directory (`!.hidden`).
+        // Guard against `.ignore` / `.fdignore` / `.gitignore` files at or below `target`
+        // whitelisting a hidden directory (`!.hidden`), using non-blocking regular-file reads
+        // so symlinked or FIFO ignore files never hang the walk.
         let Some(slash) = full_path.iter().rposition(|&b| b == b'/') else {
             return true;
         };
@@ -391,12 +392,30 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
         let Ok(parent) = std::str::from_utf8(parent_bytes).map(Path::new) else {
             return false;
         };
-        for rf in [".fdignore", ".ignore", ".gitignore"] {
-            if let Ok(bytes) = std::fs::read(parent.join(rf))
-                && bytes.contains(&b'!')
-            {
-                return false;
+        let target_root = plan
+            .targets
+            .iter()
+            .map(|o| Path::new(o.canon.as_str()))
+            .filter(|tp| parent.starts_with(tp))
+            .max_by_key(|tp| tp.as_os_str().len());
+        let mut cur = Some(parent);
+        while let Some(dir) = cur {
+            for rf in [".fdignore", ".ignore", ".gitignore"] {
+                let mut unsure = false;
+                if let Some(bytes) =
+                    crate::fd_rules::read_safe_ignore_bytes(&dir.join(rf), &mut unsure)
+                    && bytes.contains(&b'!')
+                {
+                    return false;
+                }
+                if unsure {
+                    return false;
+                }
             }
+            if target_root.is_none_or(|tp| dir == tp) {
+                break;
+            }
+            cur = dir.parent();
         }
         true
     };

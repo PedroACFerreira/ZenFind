@@ -143,7 +143,14 @@ fn claim_autoupdate_slot(stamp: &Path, lock: &Path) -> bool {
     {
         let _ = fs::remove_file(lock);
     }
-    let mut lf = match OpenOptions::new().write(true).create_new(true).open(lock) {
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let mut lf = match lock_opts.open(lock) {
         Ok(f) => f,
         Err(_) => return false,
     };
