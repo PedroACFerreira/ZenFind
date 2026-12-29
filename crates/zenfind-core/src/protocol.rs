@@ -121,11 +121,33 @@ pub fn connect_ipc_timeout(socket_path: &Path, timeout: Duration) -> io::Result<
     Ok(stream)
 }
 
-/// [`connect_ipc`]. Here a daemon with too many connections pending refuses instead of keeping anyone
-/// waiting.
+/// [`connect_ipc`]. On BSD/macOS XNU, `AF_UNIX` `connect` returns `ECONNREFUSED` both when a stale
+/// socket has no listener and when a live daemon's `somaxconn` backlog (128 by default on macOS) is
+/// momentarily full under a multi-agent connection burst, so retry boundedly within `timeout`.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-pub fn connect_ipc_timeout(socket_path: &Path, _timeout: Duration) -> io::Result<IpcStream> {
-    IpcStream::connect(socket_path)
+pub fn connect_ipc_timeout(socket_path: &Path, timeout: Duration) -> io::Result<IpcStream> {
+    let retry_cap = timeout.min(Duration::from_millis(120));
+    let deadline = std::time::Instant::now() + retry_cap;
+    let mut backoff = Duration::from_micros(250);
+    loop {
+        match IpcStream::connect(socket_path) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::Interrupted
+                ) =>
+            {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Err(err);
+                }
+                std::thread::sleep(backoff.min(deadline - now));
+                backoff = (backoff * 2).min(Duration::from_millis(8));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// [`connect_ipc`] within `timeout` for each step.
@@ -161,6 +183,8 @@ pub fn bind_ipc(socket_path: &Path) -> io::Result<IpcListener> {
     let listener = IpcListener::bind(socket_path)?;
     unsafe {
         let _ = libc::fchmod(listener.as_raw_fd(), 0o600);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let _ = libc::listen(listener.as_raw_fd(), 1024);
     }
     if std::fs::symlink_metadata(socket_path).is_ok_and(|m| !m.file_type().is_symlink()) {
         let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));

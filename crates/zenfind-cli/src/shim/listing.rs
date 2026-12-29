@@ -249,9 +249,21 @@ pub(super) enum Verdict {
 }
 
 const WALK_BUDGET: Duration = Duration::from_millis(2_500);
-const DAEMON_ASK_BUDGET: Duration = Duration::from_millis(200);
+const DAEMON_ASK_BUDGET: Duration = Duration::from_millis(if cfg!(debug_assertions) {
+    900
+} else if cfg!(target_os = "macos") {
+    350
+} else {
+    200
+});
 /// For whole drives and homes, which are not walked instead.
-const DAEMON_ASK_BUDGET_UMBRELLA: Duration = Duration::from_millis(300);
+const DAEMON_ASK_BUDGET_UMBRELLA: Duration = Duration::from_millis(if cfg!(debug_assertions) {
+    1_100
+} else if cfg!(target_os = "macos") {
+    450
+} else {
+    300
+});
 const SHIM_TOTAL_BUDGET: Duration = Duration::from_millis(3_000);
 const DIRECT_WALK_ENTRY_CAP: usize = 500_000;
 

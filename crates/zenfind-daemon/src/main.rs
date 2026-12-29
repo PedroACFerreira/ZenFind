@@ -475,6 +475,17 @@ fn main() -> io::Result<()> {
     unsafe {
         libc::mallopt(libc::M_ARENA_MAX, 2);
     }
+    #[cfg(unix)]
+    unsafe {
+        let mut rl = std::mem::zeroed::<libc::rlimit>();
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut rl) == 0 {
+            let target = libc::rlim_t::from(8_192u16).min(rl.rlim_max);
+            if rl.rlim_cur < target {
+                rl.rlim_cur = target;
+                let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &raw const rl);
+            }
+        }
+    }
     let cfg = parse_args();
     zenfind_core::scanner::set_cli_excludes(&cfg.excludes);
     let low_ram = zenfind_core::is_low_ram_host();
@@ -1235,8 +1246,11 @@ fn accept_clients(listener: &IpcListener, waiting: &mut Vec<Waiting>) {
             Err(e) => {
                 eprintln!("[zenfindd] accept error: {e}");
                 // Most likely out of descriptors, and silent clients are the ones to give theirs up.
-                waiting.drain(..waiting.len().div_ceil(2));
-                thread::sleep(Duration::from_millis(50));
+                if !waiting.is_empty() {
+                    waiting.drain(..waiting.len().div_ceil(2));
+                    continue;
+                }
+                thread::sleep(Duration::from_millis(20));
                 break;
             }
         }
