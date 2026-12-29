@@ -556,12 +556,25 @@ fn cached_canon_home() -> Option<&'static str> {
         .as_deref()
 }
 
+fn strip_apple_volume_prefix(s: &str) -> &str {
+    for pfx in ["/System/Volumes/Data/", "/private/"] {
+        if s.starts_with(pfx) {
+            return &s[pfx.len() - 1..];
+        }
+    }
+    s
+}
+
 /// Fast zero-`realpath` umbrella check when `resolved` is already canonicalized or lexically cleaned.
 pub fn is_umbrella_canon_root(resolved: &Path) -> bool {
     let s = resolved.to_string_lossy();
-    let trimmed = s.trim_end_matches('/');
-    if trimmed.is_empty()
-        || (cfg!(windows) && (trimmed.len() == 2 || trimmed.ends_with(":/Users")))
+    let raw_trimmed = s.trim_end_matches('/');
+    if raw_trimmed.is_empty() || raw_trimmed == "/System/Volumes/Data" || raw_trimmed == "/private"
+    {
+        return true;
+    }
+    let trimmed = strip_apple_volume_prefix(raw_trimmed);
+    if (cfg!(windows) && (trimmed.len() == 2 || trimmed.ends_with(":/Users")))
         || matches!(
             trimmed,
             "/home"
@@ -581,13 +594,18 @@ pub fn is_umbrella_canon_root(resolved: &Path) -> bool {
     {
         return true;
     }
-    if let Some(h) = cached_canon_home()
-        && (trimmed == h
-            || trimmed.strip_prefix(h).is_some_and(|sub| {
-                matches!(sub, "/Desktop" | "/.cache" | "/.local/share" | "/.cursor")
-            }))
-    {
-        return true;
+    if let Some(h) = cached_canon_home() {
+        let h_norm = strip_apple_volume_prefix(h.trim_end_matches('/'));
+        if trimmed == h_norm
+            || trimmed.strip_prefix(h_norm).is_some_and(|sub| {
+                matches!(
+                    sub,
+                    "/Desktop" | "/Library" | "/.cache" | "/.local/share" | "/.cursor"
+                )
+            })
+        {
+            return true;
+        }
     }
     for prefix in ["/run/media/", "/media/"] {
         if let Some(rest) = trimmed.strip_prefix(prefix)
@@ -714,5 +732,33 @@ skip_watch\trelative/path
                 "/run/media/alice/Backup".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn apple_apfs_firmlink_and_private_umbrella_roots_are_guarded() {
+        for u in [
+            "/System/Volumes/Data",
+            "/System/Volumes/Data/home",
+            "/System/Volumes/Data/Users",
+            "/System/Volumes/Data/Volumes",
+            "/System/Volumes/Data/opt",
+            "/private",
+            "/private/var",
+            "/private/etc",
+        ] {
+            assert!(
+                is_umbrella_canon_root(Path::new(u)),
+                "expected umbrella: {u}"
+            );
+        }
+        for ok in [
+            "/System/Volumes/Data/Users/alice/projects/repo",
+            "/private/var/folders/ab/cd/T/work",
+        ] {
+            assert!(
+                !is_umbrella_canon_root(Path::new(ok)),
+                "expected project/scratch path to be allowed: {ok}"
+            );
+        }
     }
 }

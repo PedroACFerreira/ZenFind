@@ -115,8 +115,8 @@ jobs:
         run: cargo check --locked --workspace --all-targets
       - name: Test core, CLI, daemon, and UI unit tests (including native live watchers)
         run: |
-          cargo test --locked -p zenfind-core -p zenfind-cli -p zenfind-daemon
-          cargo test --locked -p zenfind-ui --bins
+          cargo test --locked --no-fail-fast -p zenfind-core -p zenfind-cli -p zenfind-daemon
+          cargo test --locked --no-fail-fast -p zenfind-ui --bins
       - name: Install, upgrade and uninstall with install.ps1
         if: runner.os == 'Windows'
         shell: powershell
