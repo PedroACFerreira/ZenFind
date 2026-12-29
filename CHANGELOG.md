@@ -2,6 +2,14 @@
 
 All notable changes to ZenFind are documented in this file.
 
+## 0.9.0 - 2026-12-29
+
+### Highlights
+- **Automatic GitHub Release updates and `zf --update`:** Installs made through `install.sh` or `install.ps1` now check GitHub Releases quietly in the background at most once every 24 hours, verify the published SHA-256 checksums before unpacking anything, atomically replace the installed binaries, restart the background watcher if running, and keep coding-agent shims wired. Run `zf --update` (or `zf --update --check`) anytime to update on demand, or opt out with `zf --auto-update off`, `--no-auto-update`, or `-NoAutoUpdate` (package-manager paths under Nix, Homebrew, or system folders are skipped automatically).
+- **Zero-rate-limit release lookups:** Both `zf --update` and the one-line installers now resolve the latest release tag via GitHub's direct `/releases/latest` redirect before falling back to the REST API, avoiding GitHub's unauthenticated API rate limits on shared networks.
+- **macOS multi-agent burst hardening:** Raised the background daemon's local socket backlog on macOS and raised soft file-descriptor limits automatically at startup so heavy 32-agent search bursts never drop connections or hit macOS's default 256-file limit.
+- **Clearer documentation and live guide:** Simplified the front-page overview and interactive guide to explain automatic coding-agent fallback (`find`, `fd`, and `plocate` routing alongside agent skill files) in plain language.
+
 ## 0.8.0 - 2026-12-29
 
 ### Highlights

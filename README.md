@@ -64,7 +64,7 @@ On **Windows** (PowerShell):
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.ps1 | iex
 ```
 
-The installer places `zf`, `zfd`, `zenfindd`, and `zenfind-ui` in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), sets up the background watcher service (`systemctl --user enable --now zenfindd-user.service` on Linux; automatic on macOS, or `-StartAtLogon` on Windows), and wires both agent skill files and transparent `find`, `fd`, and `plocate` routing so you and your coding agents use ZenFind automatically, even when an agent forgets and runs standard `find` or `fd`. Pass `--no-gui` on headless servers, `--no-wire-agents` (`-NoWireAgents` on Windows) if you want `zf` without touching `find` or `fd`, and `--uninstall` (`-Uninstall`) to remove everything cleanly. Prebuilt archives for all eight Linux, macOS, and Windows targets are also on the [Releases](https://github.com/PedroACFerreira/ZenFind/releases) page, along with source (`Cargo.toml`) and Linux Nix (`flake.nix`) builds.
+The installer places `zf`, `zfd`, `zenfindd`, and `zenfind-ui` in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), sets up the background watcher service (`systemctl --user enable --now zenfindd-user.service` on Linux; automatic on macOS, or `-StartAtLogon` on Windows), wires both agent skill files and transparent `find`, `fd`, and `plocate` routing so you and your coding agents use ZenFind automatically even when an agent forgets, and keeps your install up to date automatically as new GitHub Releases ship (verifying SHA-256 checksums before replacing anything). Run `zf --update` anytime to update right away, pass `--no-auto-update` (`-NoAutoUpdate` on Windows) or `zf --auto-update off` to opt out of automatic updates, `--no-gui` on headless servers, `--no-wire-agents` (`-NoWireAgents` on Windows) if you want `zf` without touching `find` or `fd`, and `--uninstall` (`-Uninstall`) to remove everything cleanly. Prebuilt archives for all eight Linux, macOS, and Windows targets are also on the [Releases](https://github.com/PedroACFerreira/ZenFind/releases) page, along with source (`Cargo.toml`) and Linux Nix (`flake.nix`) builds.
 
 ## Everyday Searches
 
@@ -78,7 +78,7 @@ The installer places `zf`, `zfd`, `zenfindd`, and `zenfind-ui` in `~/.local/bin`
 | Filter filenames, then search file text | `zf 'ext:rs content:router'` |
 | Instant folder sizes, trees, or recent edits | `zf stats ~/projects`, `zf tree ~/projects -L 2`, `zf recent ~/projects --within 24h` |
 | Drop-in `fd` syntax | `zfd -e rs -t f ~/projects` |
-| Open the desktop app or check health | `zf --gui` or `zf --doctor` |
+| Open the desktop app, check health, or update | `zf --gui`, `zf --doctor`, or `zf --update` |
 
 ## Benchmarks
 

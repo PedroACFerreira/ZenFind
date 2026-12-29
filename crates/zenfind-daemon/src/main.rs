@@ -801,6 +801,7 @@ fn main() -> io::Result<()> {
     let mut last_compact_check = Instant::now();
     let mut last_page_trim = Instant::now();
     let mut last_offline_probe = Instant::now();
+    let mut last_autoupdate_probe = Instant::now();
     let probe_in_flight = Arc::new(AtomicBool::new(false));
     let (mut early_rescan_done, mut was_armed, mut deep_idle_trimmed) = (false, false, false);
 
@@ -935,6 +936,13 @@ fn main() -> io::Result<()> {
         }
 
         let no_inflight = ctx.active_ipc.load(Ordering::Relaxed) == 0;
+        if !now_indexing
+            && no_inflight
+            && last_autoupdate_probe.elapsed() >= Duration::from_secs(600)
+        {
+            last_autoupdate_probe = Instant::now();
+            zenfind_core::autoupdate::maybe_spawn_background_autoupdate();
+        }
         let idle_sec = now_sec.saturating_sub(ctx.track.last_mmap_sec.load(Ordering::Relaxed));
         let heavy_idle_sec =
             now_sec.saturating_sub(ctx.track.last_heavy_sec.load(Ordering::Relaxed));

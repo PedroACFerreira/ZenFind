@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes apply to the latest `ZenFind` (`0.8.x` / `main`) release line.
+Security fixes apply to the latest `ZenFind` (`0.9.x` / `main`) release line.
 
 | Version | Supported |
 | :--- | :--- |
-| `0.8.x` (`main`) | Yes |
-| `< 0.8.0` | No |
+| `0.9.x` (`main`) | Yes |
+| `< 0.9.0` | No |
 
 ## Reporting a Vulnerability
 

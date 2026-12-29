@@ -3120,3 +3120,145 @@ fn install_sh_wires_agents_ssh_bashrc_and_usr_local_bin_with_clean_uninstall() {
     assert!(!rc_after.contains("zenfind-path"));
     assert!(rc_after.contains("export FOO=1"));
 }
+
+#[test]
+fn self_update_verifies_sha256_and_atomically_upgrades_binaries() {
+    let dir = TestScratchDir::new("zenfind-e2e", "self_update");
+    let home = dir.join("home");
+    let cfg = home.join(".config");
+    let cache = home.join(".cache");
+    let bin_dir = home.join(".local/bin");
+    let feed = dir.join("feed");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&feed).unwrap();
+
+    let zf_exe = env!("CARGO_BIN_EXE_zf");
+    let run_zf = |args: &[&str], tag: &str| -> Output {
+        Command::new(zf_exe)
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &cfg)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("ZENFIND_UPDATE_INSTALL_DIR", &bin_dir)
+            .env(
+                "ZENFIND_UPDATE_BASE_URL",
+                format!("file://{}", feed.display()),
+            )
+            .env("ZENFIND_UPDATE_LATEST_TAG", tag)
+            .output()
+            .unwrap()
+    };
+
+    // 1. `--auto-update on|status|off` persists cleanly.
+    let au_on = run_zf(&["--auto-update", "on"], "v0.0.1");
+    assert!(au_on.status.success(), "{au_on:?}");
+    let au_st = run_zf(&["--auto-update", "status"], "v0.0.1");
+    assert!(String::from_utf8_lossy(&au_st.stdout).contains("enabled"));
+    let au_off = run_zf(&["--auto-update", "off"], "v0.0.1");
+    assert!(au_off.status.success());
+    let au_st2 = run_zf(&["--auto-update", "status"], "v0.0.1");
+    assert!(String::from_utf8_lossy(&au_st2.stdout).contains("disabled"));
+
+    // 2. Older/equal tag is a fast no-op.
+    let up_noop = run_zf(&["--update"], "v0.0.1");
+    assert!(up_noop.status.success(), "{up_noop:?}");
+    assert!(String::from_utf8_lossy(&up_noop.stdout).contains("already up to date"));
+
+    // 3. Stage a synthetic `v99.0.0` release archive for the active Unix target.
+    let triple = if cfg!(target_os = "macos") {
+        let arm64 = cfg!(target_arch = "aarch64")
+            || Command::new("sysctl")
+                .args(["-n", "hw.optional.arm64"])
+                .output()
+                .ok()
+                .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
+        if arm64 {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-apple-darwin"
+        }
+    } else if cfg!(all(target_arch = "aarch64", target_env = "musl")) {
+        "aarch64-unknown-linux-musl"
+    } else if cfg!(target_arch = "aarch64") {
+        "aarch64-unknown-linux-gnu"
+    } else if cfg!(target_env = "musl") {
+        "x86_64-unknown-linux-musl"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let stage_name = format!("zenfind-99.0.0-{triple}");
+    let stage_dir = dir.join(&stage_name);
+    fs::create_dir_all(&stage_dir).unwrap();
+    fs::write(stage_dir.join("zf"), b"#!/bin/sh\necho zf-99\n").unwrap();
+    fs::write(stage_dir.join("zenfindd"), b"#!/bin/sh\necho zenfindd-99\n").unwrap();
+    let archive_name = format!("{stage_name}.tar.gz");
+    let archive_path = feed.join(&archive_name);
+    assert!(
+        Command::new("tar")
+            .args([
+                "-czf",
+                archive_path.to_str().unwrap(),
+                "-C",
+                dir.to_str().unwrap(),
+                &stage_name
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 4. Tampered SHA256SUMS is rejected BEFORE unpacking!
+    fs::write(
+        feed.join("SHA256SUMS"),
+        format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  {archive_name}\n"
+        ),
+    )
+    .unwrap();
+    let bad = run_zf(&["--update"], "v99.0.0");
+    assert!(!bad.status.success(), "tampered archive must fail");
+    assert!(!bin_dir.join("zf").exists());
+
+    // 5. Valid SHA256SUMS succeeds and atomically installs `zf`, `zfd`, `zf-shim`, and `zenfindd`!
+    let sha_out = if Command::new("sha256sum").arg("--version").output().is_ok() {
+        Command::new("sha256sum")
+            .arg(&archive_path)
+            .output()
+            .unwrap()
+    } else {
+        Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(&archive_path)
+            .output()
+            .unwrap()
+    };
+    let real_hex = String::from_utf8_lossy(&sha_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    fs::write(
+        feed.join("SHA256SUMS"),
+        format!("{real_hex}  {archive_name}\n"),
+    )
+    .unwrap();
+
+    let preview = run_zf(&["--update", "--check"], "v99.0.0");
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(String::from_utf8_lossy(&preview.stdout).contains("Update available"));
+    assert!(!bin_dir.join("zf").exists());
+
+    let ok = run_zf(&["--update"], "v99.0.0");
+    assert!(ok.status.success(), "{ok:?}");
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("99.0.0"));
+    assert_eq!(
+        fs::read_to_string(bin_dir.join("zf")).unwrap(),
+        "#!/bin/sh\necho zf-99\n"
+    );
+    assert_eq!(
+        fs::read_to_string(bin_dir.join("zenfindd")).unwrap(),
+        "#!/bin/sh\necho zenfindd-99\n"
+    );
+    assert!(bin_dir.join("zfd").exists());
+    assert!(bin_dir.join("zf-shim").exists());
+}

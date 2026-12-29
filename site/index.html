@@ -546,7 +546,7 @@
           <path d="M22 23.5 H34 L22 32.5 H34" fill="none" stroke="#ECEEF2" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
         <span>ZenFind</span>
-        <span class="brand-tag mono">v0.8.0 / Linux · macOS · Windows</span>
+        <span class="brand-tag mono">v0.9.0 / Linux · macOS · Windows</span>
       </a>
       <nav class="nav-links" aria-label="Sections">
         <a href="#benchmarks">Benchmarks</a>
@@ -922,13 +922,13 @@
           <div class="cmd-block">
             <h3>Linux &amp; macOS</h3>
             <pre><code>curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.sh | bash</code></pre>
-            <p>Pass <code>--no-gui</code> on headless servers, <code>--no-wire-agents</code> for side-by-side install, or <code>--uninstall</code> to remove cleanly.</p>
+            <p>Stays up to date automatically as new GitHub Releases ship (<code>zf --update</code> to update anytime, or <code>--no-auto-update</code> to opt out). Pass <code>--no-gui</code> on headless servers, <code>--no-wire-agents</code> for side-by-side install, or <code>--uninstall</code> to remove cleanly.</p>
           </div>
 
           <div class="cmd-block">
             <h3>Windows (PowerShell)</h3>
             <pre><code>irm https://raw.githubusercontent.com/PedroACFerreira/ZenFind/main/scripts/install.ps1 | iex</code></pre>
-            <p>Pass <code>-StartAtLogon</code> to launch the background watcher automatically at sign-in, <code>-NoWireAgents</code> to skip shims, or <code>-Uninstall</code> to remove.</p>
+            <p>Stays up to date automatically as new GitHub Releases ship (<code>zf --update</code> to update anytime, or <code>-NoAutoUpdate</code> to opt out). Pass <code>-StartAtLogon</code> to launch the watcher at sign-in, <code>-NoWireAgents</code> to skip shims, or <code>-Uninstall</code> to remove.</p>
           </div>
         </div>
       </div>
@@ -937,7 +937,7 @@
 
   <footer>
     <div class="wrap foot-row">
-      <div>ZenFind v0.8.0, dual-licensed under MIT and Apache-2.0.</div>
+      <div>ZenFind v0.9.0, dual-licensed under MIT and Apache-2.0.</div>
       <div class="foot-links">
         <a href="https://github.com/PedroACFerreira/ZenFind">GitHub Repository</a>
         <a href="https://github.com/PedroACFerreira/ZenGrep">Companion: ZenGrep (zrg)</a>

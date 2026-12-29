@@ -18,6 +18,7 @@ SYSTEM_SERVICE=0
 ENABLE_FANOTIFY=0
 WITH_GUI=1
 WIRE_AGENTS=1
+AUTO_UPDATE=1
 VERSION=""
 
 while [[ $# -gt 0 ]]; do
@@ -27,6 +28,8 @@ while [[ $# -gt 0 ]]; do
         --no-gui) WITH_GUI=0 ;;
         --wire-agents|--auto) WIRE_AGENTS=1 ;;
         --no-wire-agents) WIRE_AGENTS=0 ;;
+        --auto-update) AUTO_UPDATE=1 ;;
+        --no-auto-update) AUTO_UPDATE=0 ;;
         --mode)
             if [[ $# -lt 2 || -z "${2:-}" ]]; then
                 echo "Missing value for --mode (expected: full, standard, or side-by-side)" >&2
@@ -45,7 +48,7 @@ while [[ $# -gt 0 ]]; do
         --uninstall) UNINSTALL=1 ;;
         --version)
             if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
-                echo "Missing version argument after --version (example: --version v0.8.0)" >&2
+                echo "Missing version argument after --version (example: --version v0.9.0)" >&2
                 exit 2
             fi
             shift
@@ -59,9 +62,10 @@ Usage:
   install.sh                    Install zf, zfd, zf-shim, zenfindd, zenfind-ui + wire find/fd/plocate shims & agent skills
   install.sh --no-wire-agents   Install side-by-side without wiring PATH shims or agent skills (alias: --mode side-by-side)
   install.sh --no-gui           Install headless CLI + daemon only (zf, zfd, zf-shim, zenfindd)
+  install.sh --no-auto-update   Disable automatic 24h GitHub Release updates (can also toggle via zf --auto-update off)
   install.sh --enable-fanotify  Grant file capabilities so user-mode zenfindd uses 1 whole-drive fanotify watch/mount
   install.sh --system-service   Also install privileged systemd service + /usr/local/bin symlinks (fanotify + Btrfs B-tree)
-  install.sh --version v0.8.0   Download a specific GitHub Release version
+  install.sh --version v0.9.0   Download a specific GitHub Release version
   install.sh --uninstall        Restore shims and remove installed binaries, completions, icon, and services
 
 On macOS the user service is a launchd agent that starts right away; --enable-fanotify and
@@ -255,6 +259,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     rm -f "${USER_SYSTEMD_DIR}/zenfindd-user.service"
     rm -f "${USER_SYSTEMD_DIR}/zenfindd-user.service.d/80-fanotify-caps.conf"
     rm -f "${BASH_COMP_DIR}/zf" "${ZSH_COMP_DIR}/_zf" "${FISH_COMP_DIR}/zf.fish"
+    rm -f "${CFG_DIR}/autoupdate" "${XDG_CACHE_HOME:-${HOME}/.cache}/zenfind/autoupdate.stamp"
     if can_run_user_systemctl; then
         systemctl --user daemon-reload 2>/dev/null || true
     fi
@@ -379,9 +384,17 @@ detect_arch() {
 
 resolve_version() {
     if [[ -z "$VERSION" ]]; then
-        VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        local eff_url=""
+        eff_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO_SLUG}/releases/latest" 2>/dev/null || true)"
+        if [[ "$eff_url" == *"/releases/tag/v"* ]]; then
+            VERSION="v${eff_url##*/releases/tag/v}"
+            VERSION="${VERSION%/}"
+        fi
         if [[ -z "$VERSION" ]]; then
-            echo "Could not determine latest ZenFind release; pass --version v0.8.0 or install from source." >&2
+            VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO_SLUG}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        fi
+        if [[ -z "$VERSION" ]]; then
+            echo "Could not determine latest ZenFind release; pass --version v0.9.0 or install from source." >&2
             exit 1
         fi
     elif [[ "$VERSION" != v* ]]; then
@@ -495,6 +508,11 @@ install_macos() {
     if [[ "$WIRE_AGENTS" -eq 1 ]]; then
         "${BIN_DIR}/zf" --audit-agents --fix || true
     fi
+    if [[ "$AUTO_UPDATE" -eq 1 ]]; then
+        "${BIN_DIR}/zf" --auto-update on >/dev/null 2>&1 || true
+    else
+        "${BIN_DIR}/zf" --auto-update off >/dev/null 2>&1 || true
+    fi
     echo "Installed ZenFind to ${BIN_DIR}"
     case ":${PATH}:" in
         *":${BIN_DIR}:"*) ;;
@@ -607,6 +625,11 @@ fi
 
 if [[ "$WIRE_AGENTS" -eq 1 ]]; then
     "${BIN_DIR}/zf" --audit-agents --fix || true
+fi
+if [[ "$AUTO_UPDATE" -eq 1 ]]; then
+    "${BIN_DIR}/zf" --auto-update on >/dev/null 2>&1 || true
+else
+    "${BIN_DIR}/zf" --auto-update off >/dev/null 2>&1 || true
 fi
 maybe_wire_usr_local_links
 

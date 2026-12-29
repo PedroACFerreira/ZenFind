@@ -1,3 +1,4 @@
+pub mod autoupdate;
 pub mod btrfs;
 pub mod format;
 pub mod index;

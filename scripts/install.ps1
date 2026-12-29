@@ -13,7 +13,7 @@
     powershell -ExecutionPolicy Bypass -File install.ps1 -StartAtLogon
 #>
 param(
-    # Release to download, such as v0.8.0. The default is the latest.
+    # Release to download, such as v0.9.0. The default is the latest.
     [string]$Version = '',
     # Start the background daemon now and whenever this user logs on.
     [switch]$StartAtLogon,
@@ -21,6 +21,8 @@ param(
     [switch]$NoGui,
     # Skip automatic fd.exe / fdfind.exe shims and coding-agent wiring.
     [switch]$NoWireAgents,
+    # Disable automatic 24h GitHub Release background updates.
+    [switch]$NoAutoUpdate,
     # Remove everything this script installed.
     [switch]$Uninstall
 )
@@ -120,8 +122,14 @@ function Get-Release([string]$Into) {
     }
     $tag = $Version
     if (-not $tag) {
-        $tag = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$RepoSlug/releases/latest").tag_name
-        if (-not $tag) { throw 'Could not determine the latest ZenFind release; pass -Version v0.8.0.' }
+        if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
+            $eff = & curl.exe -fsSLI -o NUL -w '%{url_effective}' "https://github.com/$RepoSlug/releases/latest" 2>$null
+            if ($eff -match '/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)') { $tag = $Matches[1] }
+        }
+        if (-not $tag) {
+            $tag = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$RepoSlug/releases/latest").tag_name
+        }
+        if (-not $tag) { throw 'Could not determine the latest ZenFind release; pass -Version v0.9.0.' }
     } elseif (-not $tag.StartsWith('v')) {
         $tag = "v$tag"
     }
@@ -179,6 +187,8 @@ if ($Uninstall) {
         Remove-Program (Join-Path $BinDir "$name.exe")
     }
     Remove-OldPrograms
+    if ($env:APPDATA) { Remove-Item -LiteralPath (Join-Path $env:APPDATA 'zenfind\autoupdate') -Force -ErrorAction SilentlyContinue }
+    if ($env:LOCALAPPDATA) { Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'zenfind\autoupdate.stamp') -Force -ErrorAction SilentlyContinue }
     Write-Host "ZenFind uninstalled cleanly ($BinDir stays on your PATH, as other tools may use it)."
     return
 }
@@ -221,3 +231,9 @@ if (-not $NoWireAgents) {
     & $zf --audit-agents --fix | Out-Host
     $global:LASTEXITCODE = 0
 }
+if ($NoAutoUpdate) {
+    & $zf --auto-update off | Out-Null
+} else {
+    & $zf --auto-update on | Out-Null
+}
+$global:LASTEXITCODE = 0

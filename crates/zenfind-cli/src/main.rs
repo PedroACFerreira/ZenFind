@@ -1,6 +1,7 @@
 //! `zf` — Sub-millisecond whole-disk file finder CLI with full Everything parity & ZenGrep bridge.
 
 mod agent_audit;
+mod self_update;
 
 use std::fmt::Write as _;
 use std::io::{self, IsTerminal, Write};
@@ -51,6 +52,8 @@ enum Mode {
         fix: bool,
     },
     UnwireAgents,
+    Update(self_update::UpdateOpts),
+    AutoUpdate(String),
     Telemetry(String),
     Gain,
     SetWatchLimit(String),
@@ -91,7 +94,7 @@ struct CliOpts {
     direct_mmap: bool,
 }
 
-const ZF_COMPLETION_EXTRAS: &str = "stats du recent tree find grep status audit gain \
+const ZF_COMPLETION_EXTRAS: &str = "stats du recent tree find grep status audit gain update \
     indir: under: dir: in: ext: size: dm: path: parent: file: folder: empty: \
     child: dupe: sizedupe: regex: content:";
 
@@ -101,6 +104,11 @@ const ZF_EXTRA_FLAGS: &[(&str, &str)] = &[
     ("--exclude=", "Exclude directory from indexing/watching"),
     ("--fix", "Wire agent PATH shims"),
     ("--unwire-agents", "Remove agent PATH shims"),
+    ("--update", "Update ZenFind from GitHub Releases"),
+    (
+        "--auto-update=",
+        "Configure automatic updates (on|off|status)",
+    ),
     ("-V, --version", "Show version"),
 ];
 
@@ -176,6 +184,8 @@ OPTIONS:
       --status            Show index stats, mounts, watcher mode, and memory
       --doctor            Check index, daemon, SIMD tier, watcher limits, and ZenGrep
       --audit-agents      Audit PATH shims & coding-agent routing (`--fix` to wire)
+      --update            Update ZenFind from the latest GitHub Release (`--check` to preview)
+      --auto-update <M>   Configure 24h automatic updates (`on` | `off` | `status`)
       --telemetry <MODE>  Configure opt-in local telemetry (`on` | `off` | `status` | `scrub`)
       --gain              Show local call counts, latency, and estimated time saved (`--since 1h`)
       --since <WINDOW>    Filter `--gain` lookback window (`15m` | `1h` | `24h` | `7d` | `all`)
@@ -235,6 +245,7 @@ fn take_short_opt_val<'a>(
 
 #[derive(Clone, Copy)]
 enum ZfValFlag {
+    AutoUpdate,
     Telemetry,
     Since,
     Days,
@@ -253,6 +264,7 @@ enum ZfValFlag {
 impl ZfValFlag {
     fn from_long(flag: &str) -> Option<Self> {
         Some(match flag {
+            "--auto-update" => Self::AutoUpdate,
             "--telemetry" => Self::Telemetry,
             "--since" => Self::Since,
             "--days" => Self::Days,
@@ -306,6 +318,7 @@ fn zf_flag_takes_next(arg: &str) -> bool {
 
 fn apply_val_flag(opts: &mut CliOpts, exts: &mut Vec<String>, vf: ZfValFlag, flag: &str, v: &str) {
     match vf {
+        ZfValFlag::AutoUpdate => opts.mode = Mode::AutoUpdate(v.into()),
         ZfValFlag::Telemetry => opts.mode = Mode::Telemetry(v.into()),
         ZfValFlag::Since => (opts.gain_since, opts.mode) = (Some(v.into()), Mode::Gain),
         ZfValFlag::Days => {
@@ -365,7 +378,9 @@ fn parse_cli(args: &[String]) -> CliOpts {
         true
     };
 
-    let (mut saw_fix, mut after_ddash, mut i) = (false, false, 0usize);
+    let (mut saw_fix, mut saw_upd_check, mut saw_upd_force, mut saw_upd_quiet) =
+        (false, false, false, false);
+    let (mut after_ddash, mut i) = (false, 0usize);
     let mut cli_exts: Vec<String> = Vec::new();
     while i < args.len() {
         let a = args[i].as_str();
@@ -400,6 +415,31 @@ fn parse_cli(args: &[String]) -> CliOpts {
                     }
                 }
                 "--unwire-agents" => opts.mode = Mode::UnwireAgents,
+                "--update" | "--self-update" => {
+                    opts.mode = Mode::Update(self_update::UpdateOpts {
+                        check_only: saw_upd_check,
+                        force: saw_upd_force,
+                        quiet_auto: saw_upd_quiet,
+                    });
+                }
+                "--check" => {
+                    saw_upd_check = true;
+                    if let Mode::Update(ref mut u) = opts.mode {
+                        u.check_only = true;
+                    }
+                }
+                "--force" => {
+                    saw_upd_force = true;
+                    if let Mode::Update(ref mut u) = opts.mode {
+                        u.force = true;
+                    }
+                }
+                "--quiet-auto" => {
+                    saw_upd_quiet = true;
+                    if let Mode::Update(ref mut u) = opts.mode {
+                        u.quiet_auto = true;
+                    }
+                }
                 "--gain" => opts.mode = Mode::Gain,
                 "--daemon" => opts.mode = Mode::StartDaemon,
                 "--stop-daemon" => opts.mode = Mode::StopDaemon,
@@ -465,6 +505,12 @@ fn parse_cli(args: &[String]) -> CliOpts {
         }
         if i == 0 && a == "gain" {
             opts.mode = Mode::Gain;
+        } else if i == 0 && (a == "update" || a == "self-update") {
+            opts.mode = Mode::Update(self_update::UpdateOpts {
+                check_only: saw_upd_check,
+                force: saw_upd_force,
+                quiet_auto: saw_upd_quiet,
+            });
         } else {
             opts.query_parts.push(args[i].clone());
         }
@@ -472,6 +518,9 @@ fn parse_cli(args: &[String]) -> CliOpts {
     }
     if saw_fix && !matches!(opts.mode, Mode::AuditAgents { .. }) {
         die2::<()>("'--fix' is only valid together with '--audit-agents'");
+    }
+    if (saw_upd_check || saw_upd_force || saw_upd_quiet) && !matches!(opts.mode, Mode::Update(_)) {
+        die2::<()>("'--check' / '--force' are only valid together with '--update'");
     }
     if !cli_exts.is_empty() {
         opts.filter_parts
@@ -867,6 +916,12 @@ fn run_doctor() -> io::Result<()> {
             "  Content search:  NOT INSTALLED (install `zrg` / ZenGrep or `rg` / ripgrep for `content:` search)\n",
         ),
     }
+    let auto_upd = if zenfind_core::autoupdate::is_autoupdate_enabled() {
+        "enabled (24h background GitHub Release check)"
+    } else {
+        "disabled (run `zf --auto-update on` or `zf --update`)"
+    };
+    let _ = writeln!(s, "  Auto-update:     {auto_upd}");
     let kmax = read_kernel_max_watches();
     if cfg!(target_os = "linux") && kmax > 0 {
         let saved = load_saved_watch_limit().unwrap_or_else(|| "auto".into());
@@ -2144,6 +2199,7 @@ fn main() {
                     opts.modes,
                 ))
             });
+            zenfind_core::autoupdate::maybe_spawn_background_autoupdate();
             std::process::exit(code);
         }
         Mode::Reindex => {
@@ -2153,6 +2209,10 @@ fn main() {
         Mode::Doctor => run_doctor(),
         Mode::AuditAgents { fix } => std::process::exit(agent_audit::run_audit_agents(fix)),
         Mode::UnwireAgents => std::process::exit(agent_audit::run_unwire_agents()),
+        Mode::Update(u) => self_update::run_self_update(u),
+        Mode::AutoUpdate(ref m) => zenfind_core::autoupdate::set_autoupdate_mode(m)
+            .map_err(bad_input)
+            .and_then(|msg| write_line_safe(&msg)),
         Mode::Telemetry(ref m) => set_telemetry_mode(m)
             .map_err(bad_input)
             .and_then(|msg| write_line_safe(&msg)),
