@@ -650,11 +650,12 @@ fn zfnidx04_header_version_rejection_and_bitset_trigrams() {
     fs::create_dir_all(&sub_a).unwrap();
     fs::create_dir_all(&sub_b).unwrap();
 
-    // 2,496 unique `test_NNNN.rs` + 64 unique `alpha_NN.txt` + 2 copies of `dup_name.txt`
+    // 2,496 unique `zqvx_NNNN.rs` + 64 unique `alpha_NN.txt` + 2 copies of `dup_name.txt`
     // => 2,563+ unique names (> 80 name blocks), triggering `TRIGRAM_FLAG_BITSET` (`df >= 64`)
-    // for `"tes"` / `"est"` while keeping `"alp"` as a delta-varint posting!
+    // for `"zqv"` / `"qvx"` while keeping `"alp"` as a delta-varint posting!
+    // (`zqvx` avoids colliding with `"test"` in Windows/Unix scratch root paths.)
     for i in 0..2_496u32 {
-        fs::write(sub_a.join(format!("test_{i:04}.rs")), b"").unwrap();
+        fs::write(sub_a.join(format!("zqvx_{i:04}.rs")), b"").unwrap();
     }
     for i in 0..64u32 {
         fs::write(sub_b.join(format!("alpha_{i:02}.txt")), b"").unwrap();
@@ -684,7 +685,7 @@ fn zfnidx04_header_version_rejection_and_bitset_trigrams() {
         if b == b"dup_name.txt" {
             assert_eq!(idx.name_base_count(nid), 2);
             saw_dup_name = true;
-        } else if b == b"test_0000.rs" {
+        } else if b == b"zqvx_0000.rs" {
             assert_eq!(idx.name_base_count(nid), 1);
             saw_singleton = true;
         }
@@ -692,22 +693,22 @@ fn zfnidx04_header_version_rejection_and_bitset_trigrams() {
     assert!(saw_dup_name && saw_singleton);
     assert_eq!(idx.name_base_count(unc + 10), 0);
 
-    // Verify dense bitset trigram encoding for `"tes"` / `"est"` and varint encoding for `"alp"`.
+    // Verify dense bitset trigram encoding for `"zqv"` / `"qvx"` and varint encoding for `"alp"`.
     let tri = |s: &[u8; 3]| ((s[0] as u32) << 16) | ((s[1] as u32) << 8) | (s[2] as u32);
-    let s_tes = idx.lookup_trigram(tri(b"tes")).expect("tes trigram");
-    let s_est = idx.lookup_trigram(tri(b"est")).expect("est trigram");
+    let s_tes = idx.lookup_trigram(tri(b"zqv")).expect("zqv trigram");
+    let s_est = idx.lookup_trigram(tri(b"qvx")).expect("qvx trigram");
     let s_alp = idx.lookup_trigram(tri(b"alp")).expect("alp trigram");
     assert_eq!(s_tes.key_and_flags & TRIGRAM_FLAG_ELIDED, 0);
     assert_eq!(s_est.key_and_flags & TRIGRAM_FLAG_ELIDED, 0);
     assert_ne!(
         s_tes.key_and_flags & TRIGRAM_FLAG_BITSET,
         0,
-        "dense trigram `tes` must use TRIGRAM_FLAG_BITSET"
+        "dense trigram `zqv` must use TRIGRAM_FLAG_BITSET"
     );
     assert_ne!(
         s_est.key_and_flags & TRIGRAM_FLAG_BITSET,
         0,
-        "dense trigram `est` must use TRIGRAM_FLAG_BITSET"
+        "dense trigram `qvx` must use TRIGRAM_FLAG_BITSET"
     );
     assert_eq!(
         s_alp.key_and_flags & TRIGRAM_FLAG_BITSET,
@@ -715,14 +716,14 @@ fn zfnidx04_header_version_rejection_and_bitset_trigrams() {
         "sparse trigram `alp` should stay delta-varint"
     );
 
-    // Verify bitset + bitset (`regex:test`) and bitset + varint (`test_12`) query parity!
+    // Verify bitset + bitset (`regex:zqvx`) and bitset + varint (`zqvx_12`) query parity!
     let opts = SearchOptions {
         limit: 5_000,
         ..Default::default()
     };
     for (q_fast, q_ref, expected) in [
-        ("regex:test", "depth:>=0 regex:test", 2_496u64),
-        ("test_12", "depth:>=0 test_12", 100),
+        ("regex:zqvx", "depth:>=0 regex:zqvx", 2_496u64),
+        ("zqvx_12", "depth:>=0 zqvx_12", 100),
         ("alpha_0", "depth:>=0 alpha_0", 10),
     ] {
         let r_fast = execute_mmap_search(&idx, &ParsedQuery::parse(q_fast), &opts);

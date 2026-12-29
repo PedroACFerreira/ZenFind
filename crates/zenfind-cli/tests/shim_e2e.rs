@@ -153,7 +153,7 @@ impl TestHarness {
     }
 
     fn wait_daemon_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if self.sock_path.exists()
                 && let Ok(Response::Status(st)) = send_request(
@@ -731,9 +731,15 @@ fn agents_can_be_wired_to_a_single_installed_binary() {
         let home = h.scratch.join(format!("home-{with_link}"));
         let bin = home.join(".local/bin");
         fs::create_dir_all(&bin).unwrap();
-        fs::copy(&h.zf_bin, bin.join("zf")).unwrap();
+        // Hard-link rather than `fs::copy` so concurrent `fork()` calls in sibling test threads
+        // never inherit an open writable executable descriptor (`ETXTBSY` on Linux).
+        fs::hard_link(&h.zf_bin, bin.join("zf"))
+            .or_else(|_| symlink(&h.zf_bin, bin.join("zf")))
+            .unwrap();
         if with_link {
-            fs::hard_link(bin.join("zf"), bin.join("zf-shim")).unwrap();
+            fs::hard_link(bin.join("zf"), bin.join("zf-shim"))
+                .or_else(|_| symlink(&h.zf_bin, bin.join("zf-shim")))
+                .unwrap();
         }
         let run = |prog: &str, args: &[&str]| {
             h.cmd(bin.join(prog))

@@ -1831,6 +1831,38 @@ mod tests {
             );
         }
 
+        #[cfg(windows)]
+        unsafe {
+            #[link(name = "ws2_32")]
+            unsafe extern "system" {
+                fn setsockopt(
+                    s: usize,
+                    level: i32,
+                    optname: i32,
+                    optval: *const u8,
+                    optlen: i32,
+                ) -> i32;
+            }
+            const SOL_SOCKET: i32 = 0xFFFF;
+            const SO_SNDBUF: i32 = 0x1001;
+            const SO_RCVBUF: i32 = 0x1002;
+            let small: i32 = 4_096;
+            setsockopt(
+                tx.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&raw const small).cast(),
+                std::mem::size_of::<i32>() as i32,
+            );
+            setsockopt(
+                rx.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_RCVBUF,
+                (&raw const small).cast(),
+                std::mem::size_of::<i32>() as i32,
+            );
+        }
+
         // Slowloris reader: drains 1 KiB every 25ms, which would keep resetting a per-syscall
         // `SO_SNDTIMEO` forever if total `Instant` budget were not recomputed on each write!
         let slow_reader = std::thread::spawn(move || {
@@ -1843,7 +1875,7 @@ mod tests {
             }
         });
 
-        let payload = vec![b'z'; 4 * 1024 * 1024];
+        let payload = vec![b'z'; 16 * 1024 * 1024];
         let t0 = std::time::Instant::now();
         let dl = t0 + Duration::from_millis(90);
         let err = write_two_slices_before(&mut tx, b"hdr:", &payload, dl)

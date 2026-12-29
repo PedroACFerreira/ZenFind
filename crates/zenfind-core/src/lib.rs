@@ -44,7 +44,8 @@ pub fn lower_background_thread_priority() {
     #[cfg(target_os = "linux")]
     unsafe {
         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-        let param = libc::sched_param { sched_priority: 0 };
+        let mut param: libc::sched_param = std::mem::zeroed();
+        param.sched_priority = 0;
         let _ = libc::sched_setscheduler(0, libc::SCHED_IDLE, &param);
         const IOPRIO_WHO_PROCESS: libc::c_int = 1;
         const IOPRIO_CLASS_IDLE: libc::c_int = 3 << 13;

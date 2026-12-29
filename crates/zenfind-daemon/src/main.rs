@@ -385,9 +385,41 @@ struct RebuildTracking {
     mount_returned: Arc<AtomicBool>,
     storm_hibernating: Arc<AtomicBool>,
     excludes_fp: Arc<AtomicU64>,
+    queued_explicit_reindex: Arc<Mutex<Option<Vec<PathBuf>>>>,
 }
 
 impl RebuildTracking {
+    fn has_queued_explicit_reindex(&self) -> bool {
+        self.queued_explicit_reindex
+            .lock()
+            .is_ok_and(|g| g.is_some())
+    }
+
+    fn queue_explicit_reindex(&self, target_roots: Vec<PathBuf>) {
+        if let Ok(mut g) = self.queued_explicit_reindex.lock() {
+            match g.as_mut() {
+                None => *g = Some(target_roots),
+                Some(existing) if existing.is_empty() || target_roots.is_empty() => {
+                    existing.clear();
+                }
+                Some(existing) => {
+                    for r in target_roots {
+                        if !existing.contains(&r) {
+                            existing.push(r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn take_queued_explicit_reindex(&self) -> Option<Vec<PathBuf>> {
+        self.queued_explicit_reindex
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+    }
+
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis().max(1) as u64
     }
@@ -719,6 +751,7 @@ fn main() -> io::Result<()> {
         mount_returned: Arc::new(AtomicBool::new(false)),
         storm_hibernating: Arc::new(AtomicBool::new(false)),
         excludes_fp: Arc::new(AtomicU64::new(init_excludes_fp)),
+        queued_explicit_reindex: Arc::new(Mutex::new(None)),
     };
     let ctx = Arc::new(ServerCtx {
         #[cfg(unix)]
@@ -782,6 +815,7 @@ fn main() -> io::Result<()> {
             || !armed_pre
             || (needs_reconcile_pre && !storm_quiet)
             || ctx.indexing.load(Ordering::Acquire)
+            || ctx.track.has_queued_explicit_reindex()
             || ctx.track.dirty_heap.load(Ordering::Relaxed)
             || ctx.track.pages_hot.load(Ordering::Relaxed)
             || (low_ram && !deep_idle_trimmed)
@@ -1127,7 +1161,28 @@ fn main() -> io::Result<()> {
         let reconcile_due = upkeep.reconcile_due;
         let compact_due = upkeep.compact_due;
 
-        if (reconcile_due || compact_due) && !ctx.indexing.swap(true, Ordering::AcqRel) {
+        if ctx.track.has_queued_explicit_reindex() && !ctx.indexing.swap(true, Ordering::AcqRel) {
+            if let Some(target_roots) = ctx.track.take_queued_explicit_reindex() {
+                let w_armed = watcher
+                    .read()
+                    .ok()
+                    .and_then(|wg| wg.as_ref().map(LiveWatcher::is_armed))
+                    .unwrap_or(false);
+                ctx.spawn_journaled_rebuild(RebuildJob {
+                    target_roots,
+                    explicit_reindex: true,
+                    reconcile_reason: false,
+                    compact_reason: false,
+                    w_armed,
+                    w_blind: true,
+                    cap_hit_periodic_rescan: false,
+                    force_single_thread: false,
+                    dirty_subtrees: Vec::new(),
+                });
+            } else {
+                ctx.indexing.store(false, Ordering::Release);
+            }
+        } else if (reconcile_due || compact_due) && !ctx.indexing.swap(true, Ordering::AcqRel) {
             ctx.track.pending_followup.store(false, Ordering::Release);
             ctx.track.mount_returned.store(false, Ordering::Release);
             let (w_armed, w_blind, dirty_subtrees) = watcher
@@ -2283,7 +2338,8 @@ fn handle_client(mut stream: IpcStream, ctx: &Arc<ServerCtx>) -> TouchKind {
                     simd_tier: detect_simd_tier().name().to_string(),
                     watcher: winfo,
                     roots: base.roots.clone(),
-                    indexing_in_progress: ctx.indexing.load(Ordering::Acquire),
+                    indexing_in_progress: ctx.indexing.load(Ordering::Acquire)
+                        || ctx.track.has_queued_explicit_reindex(),
                     rss_kib: current_rss_kib(),
                     anon_rss_kib: current_anon_rss_kib(),
                     build_generation: ctx.build_generation.load(Ordering::Acquire),
@@ -2292,14 +2348,12 @@ fn handle_client(mut stream: IpcStream, ctx: &Arc<ServerCtx>) -> TouchKind {
             )
         }
         Request::Reindex { roots } => {
-            let r = if ctx.indexing.swap(true, Ordering::AcqRel) {
-                Response::Ack("reindex already in progress".into())
+            let target_roots = if !roots.is_empty() {
+                roots.into_iter().map(PathBuf::from).collect()
             } else {
-                let target_roots = if !roots.is_empty() {
-                    roots.into_iter().map(PathBuf::from).collect()
-                } else {
-                    ctx.default_roots.clone()
-                };
+                ctx.default_roots.clone()
+            };
+            let spawn_explicit = |target_roots: Vec<PathBuf>| {
                 let w_armed = ctx
                     .watcher
                     .read()
@@ -2317,6 +2371,20 @@ fn handle_client(mut stream: IpcStream, ctx: &Arc<ServerCtx>) -> TouchKind {
                     force_single_thread: false,
                     dirty_subtrees: Vec::new(),
                 });
+            };
+            let r = if ctx.indexing.swap(true, Ordering::AcqRel) {
+                ctx.track.queue_explicit_reindex(target_roots);
+                wake_daemon();
+                if !ctx.indexing.swap(true, Ordering::AcqRel) {
+                    if let Some(queued) = ctx.track.take_queued_explicit_reindex() {
+                        spawn_explicit(queued);
+                    } else {
+                        ctx.indexing.store(false, Ordering::Release);
+                    }
+                }
+                Response::Ack("reindex queued behind active build".into())
+            } else {
+                spawn_explicit(target_roots);
                 Response::Ack("reindex started".into())
             };
             (r, TouchKind::None)
