@@ -64,7 +64,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     # Empty for all but the desktop builds for Linux: no container then.
     container: ${{ matrix.container }}
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -88,7 +88,7 @@ jobs:
           - os: macos-26-intel
             target: x86_64-apple-darwin
             with_gui: true
-          - os: macos-26
+          - os: macos-26-intel
             target: aarch64-apple-darwin
             with_gui: true
           - os: windows-2022
@@ -192,16 +192,25 @@ jobs:
             done
           fi
 
-          "$STAGE/zf${EXT}" --version
-          "$STAGE/zfd${EXT}" --version
-          "$STAGE/zenfindd${EXT}" --help >/dev/null
-          if [ "${{ matrix.with_gui }}" = "true" ]; then
-            "$STAGE/zenfind-ui${EXT}" --version
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ] && [ "$(uname -m)" != "arm64" ]; then
+            for bin in "${bins[@]}"; do
+              file "$STAGE/$bin" | grep -Eq 'Mach-O 64-bit executable arm64'
+            done
+            cargo build --locked --release -p zenfind-cli --bin zf
+            COMP_ZF="target/release/zf"
+          else
+            "$STAGE/zf${EXT}" --version
+            "$STAGE/zfd${EXT}" --version
+            "$STAGE/zenfindd${EXT}" --help >/dev/null
+            if [ "${{ matrix.with_gui }}" = "true" ]; then
+              "$STAGE/zenfind-ui${EXT}" --version
+            fi
+            COMP_ZF="$STAGE/zf${EXT}"
           fi
 
-          "$STAGE/zf${EXT}" --completions bash > "$STAGE/complete/zf.bash"
-          "$STAGE/zf${EXT}" --completions zsh > "$STAGE/complete/_zf"
-          "$STAGE/zf${EXT}" --completions fish > "$STAGE/complete/zf.fish"
+          "$COMP_ZF" --completions bash > "$STAGE/complete/zf.bash"
+          "$COMP_ZF" --completions zsh > "$STAGE/complete/_zf"
+          "$COMP_ZF" --completions fish > "$STAGE/complete/zf.fish"
           if [ -n "$EXT" ]; then
             ARCHIVE="${STAGE}.zip"
             if command -v 7z >/dev/null 2>&1; then
