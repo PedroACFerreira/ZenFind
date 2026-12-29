@@ -100,12 +100,17 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install differential parity tools (fd) on macOS
+      - name: Install differential parity tools (fd 10.5.2) on macOS
         if: runner.os == 'macOS'
         run: |
-          if ! command -v fd >/dev/null 2>&1; then
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install fd
-          fi
+          FD_ARCH="$(uname -m)"
+          if [ "$FD_ARCH" = "arm64" ]; then FD_ARCH="aarch64"; fi
+          FD_TGZ="fd-v10.5.2-${FD_ARCH}-apple-darwin.tar.gz"
+          curl -fsSL "https://github.com/sharkdp/fd/releases/download/v10.5.2/${FD_TGZ}" -o "$RUNNER_TEMP/${FD_TGZ}"
+          tar -xzf "$RUNNER_TEMP/${FD_TGZ}" -C "$RUNNER_TEMP"
+          sudo install -m 0755 "$RUNNER_TEMP/fd-v10.5.2-${FD_ARCH}-apple-darwin/fd" /usr/local/bin/fd
+          sudo ln -sf /usr/local/bin/fd /usr/local/bin/fdfind
+          fd --version
       - name: Compile everything, tests included
         run: cargo check --locked --workspace --all-targets
       - name: Test core, CLI, daemon, and UI unit tests (including native live watchers)

@@ -1938,9 +1938,7 @@ mod linux_watcher_integration {
         for i in 0..total_dirs {
             let sub = staging.join(format!("d_{i:04}"));
             fs::create_dir(&sub).unwrap();
-            if i == 0 || i == SUBTREE_DIR_BUDGET || i + 1 == total_dirs {
-                fs::write(sub.join(format!("leaf_{i:04}.txt")), b"payload").unwrap();
-            }
+            fs::write(sub.join(format!("leaf_{i:04}.txt")), b"payload").unwrap();
         }
 
         let zfn = dir.join("watch.zfn");
@@ -1954,15 +1952,18 @@ mod linux_watcher_integration {
         let dest = canon_watched.join("moved_tree");
         fs::rename(&staging, &dest).unwrap();
 
-        let last_leaf = format!("leaf_{:04}.txt", total_dirs - 1);
-        wait_until("background walk indexes tail leaf", || {
+        let all_leaves = ParsedQuery::parse("regex:^leaf_[0-9]{4}\\.txt$");
+        wait_until("background walk indexes all leaves", || {
             execute_live_search(
                 &live,
-                &ParsedQuery::parse(&last_leaf),
-                &SearchOptions::default(),
+                &all_leaves,
+                &SearchOptions {
+                    limit: 10,
+                    ..Default::default()
+                },
             )
             .total_matches
-                == 1
+                == total_dirs as u64
         });
 
         let count_dirs = execute_live_search(
