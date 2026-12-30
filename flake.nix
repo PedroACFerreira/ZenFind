@@ -17,7 +17,7 @@
           # Headless CLI, shim, + daemon package (zero GUI/X11/Wayland dependencies).
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "zenfind";
-            version = "0.9.0";
+            version = "0.9.1";
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "-p" "zenfind-cli" "-p" "zenfind-daemon" "--bin" "zf" "--bin" "zenfindd" ];
@@ -53,7 +53,7 @@
             ];
           in pkgs.rustPlatform.buildRustPackage {
             pname = "zenfind-full";
-            version = "0.9.0";
+            version = "0.9.1";
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             cargoBuildFlags = [ "-p" "zenfind-cli" "-p" "zenfind-daemon" "-p" "zenfind-ui" "--bin" "zf" "--bin" "zenfindd" "--bin" "zenfind-ui" ];

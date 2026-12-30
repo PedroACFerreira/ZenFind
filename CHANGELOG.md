@@ -2,6 +2,13 @@
 
 All notable changes to ZenFind are documented in this file.
 
+## 0.9.1 - 2026-12-30
+
+### Highlights
+- **2.5x–12x faster queries, `fd` / `find` shims, and duplicate searches:** Trimmed local daemon socket overhead to one timeout setup and header read per frame, removed redundant pre-connect socket checks, pushed literal `-E` folder exclusions into O(1) indexed subtree filters, skipped duplicate rule-discovery roundtrips on narrowed `fd` shim searches, kept benign IDE Git environments (`core.quotePath=false`) on the indexed fast path, bounded duplicate-search top-K across all sort modes, accelerated filtered `dupe:` / `sizedupe:` / `dmdupe:` queries, and cut ranking column-table builds from eight scans to two.
+- **Quieter background daemon and instant restart recovery:** Eliminated idle/offline wakeups, hardened storm-hibernation rescan backoff during sustained build bursts, made Btrfs dirty-root checks lazy, reduced macOS watcher wakeup churn, made live deletion bitmaps copy-on-write during compaction, and preserved the warm daemon restart lease across Linux, macOS, and Windows even when removable drives are offline.
+- **Cross-OS, cross-architecture, and self-update hardening:** Unified desktop UI socket transport across Unix and Windows, tightened BSD/macOS/Linux/Windows path and socket-length handling across 64-bit, ARM64, and 32-bit targets, and hardened `zf --update` archive verification and atomic binary replacement.
+
 ## 0.9.0 - 2026-12-29
 
 ### Highlights

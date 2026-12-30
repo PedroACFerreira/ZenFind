@@ -48,7 +48,7 @@ while [[ $# -gt 0 ]]; do
         --uninstall) UNINSTALL=1 ;;
         --version)
             if [[ $# -lt 2 || -z "${2:-}" || "${2:-}" == -* ]]; then
-                echo "Missing version argument after --version (example: --version v0.9.0)" >&2
+                echo "Missing version argument after --version (example: --version v0.9.1)" >&2
                 exit 2
             fi
             shift
@@ -65,7 +65,7 @@ Usage:
   install.sh --no-auto-update   Disable automatic 24h GitHub Release updates (can also toggle via zf --auto-update off)
   install.sh --enable-fanotify  Grant file capabilities so user-mode zenfindd uses 1 whole-drive fanotify watch/mount
   install.sh --system-service   Also install privileged systemd service + /usr/local/bin symlinks (fanotify + Btrfs B-tree)
-  install.sh --version v0.9.0   Download a specific GitHub Release version
+  install.sh --version v0.9.1   Download a specific GitHub Release version
   install.sh --uninstall        Restore shims and remove installed binaries, completions, icon, and services
 
 On macOS the user service is a launchd agent that starts right away; --enable-fanotify and
@@ -399,7 +399,7 @@ resolve_version() {
             VERSION="$(curl -fsSL --proto '=https' --tlsv1.2 "https://api.github.com/repos/${REPO_SLUG}/releases/latest" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
         fi
         if [[ -z "$VERSION" ]]; then
-            echo "Could not determine latest ZenFind release; pass --version v0.9.0 or install from source." >&2
+            echo "Could not determine latest ZenFind release; pass --version v0.9.1 or install from source." >&2
             exit 1
         fi
     elif [[ "$VERSION" != v* ]]; then

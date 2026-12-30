@@ -13,7 +13,7 @@
     powershell -ExecutionPolicy Bypass -File install.ps1 -StartAtLogon
 #>
 param(
-    # Release to download, such as v0.9.0. The default is the latest.
+    # Release to download, such as v0.9.1. The default is the latest.
     [string]$Version = '',
     # Start the background daemon now and whenever this user logs on.
     [switch]$StartAtLogon,
@@ -129,7 +129,7 @@ function Get-Release([string]$Into) {
         if (-not $tag) {
             $tag = (Invoke-RestMethod -UseBasicParsing "https://api.github.com/repos/$RepoSlug/releases/latest").tag_name
         }
-        if (-not $tag) { throw 'Could not determine the latest ZenFind release; pass -Version v0.9.0.' }
+        if (-not $tag) { throw 'Could not determine the latest ZenFind release; pass -Version v0.9.1.' }
     } elseif (-not $tag.StartsWith('v')) {
         $tag = "v$tag"
     }
