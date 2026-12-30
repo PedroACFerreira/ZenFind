@@ -811,8 +811,8 @@ pub struct DeltaOverlay {
     pub deleted_ranges: Vec<(u32, u32)>,
     /// Sorted single-entry deletions while sparse (<= `DELETE_BITMAP_THRESHOLD`).
     pub(super) deleted_singles: Vec<u32>,
-    /// Dense 1-bit-per-base-entry bitmap promoted ONLY under heavy (>65K) single-entry deletion churn.
-    pub(super) deleted_bits: Vec<u64>,
+    /// Dense 1-bit-per-base-entry copy-on-write bitmap promoted ONLY under heavy (>65K) single-entry deletion churn.
+    pub(super) deleted_bits: Arc<Vec<u64>>,
     /// Exact deduplicated count of deleted base entries.
     pub(super) deleted_exact: u64,
     /// Number of single-entry base deletions (for compaction dirty heuristic).
@@ -1388,9 +1388,10 @@ impl DeltaOverlay {
     fn set_deleted_bit(&mut self, i: usize) -> bool {
         let w = i >> 6;
         let bit = 1u64 << (i & 63);
-        let fresh = (self.deleted_bits[w] & bit) == 0;
+        let bits = Arc::make_mut(&mut self.deleted_bits);
+        let fresh = (bits[w] & bit) == 0;
         if fresh {
-            self.deleted_bits[w] |= bit;
+            bits[w] |= bit;
             self.deleted_exact += 1;
         }
         fresh
@@ -1399,7 +1400,7 @@ impl DeltaOverlay {
     fn promote_to_bitmap(&mut self, entry_count: usize) {
         let words = entry_count.div_ceil(64);
         if self.deleted_bits.len() < words {
-            self.deleted_bits.resize(words, 0);
+            Arc::make_mut(&mut self.deleted_bits).resize(words, 0);
         }
         self.deleted_exact = 0;
         let ranges = self.deleted_ranges.clone();
@@ -1420,14 +1421,17 @@ impl DeltaOverlay {
             self.set_deleted_bit(cur);
             cur += 1;
         }
-        while cur + 64 <= end {
-            let w = cur >> 6;
-            let prev = self.deleted_bits[w];
-            if prev != u64::MAX {
-                self.deleted_exact += (64 - prev.count_ones()) as u64;
-                self.deleted_bits[w] = u64::MAX;
+        if cur + 64 <= end {
+            let bits = Arc::make_mut(&mut self.deleted_bits);
+            while cur + 64 <= end {
+                let w = cur >> 6;
+                let prev = bits[w];
+                if prev != u64::MAX {
+                    self.deleted_exact += (64 - prev.count_ones()) as u64;
+                    bits[w] = u64::MAX;
+                }
+                cur += 64;
             }
-            cur += 64;
         }
         while cur < end {
             self.set_deleted_bit(cur);

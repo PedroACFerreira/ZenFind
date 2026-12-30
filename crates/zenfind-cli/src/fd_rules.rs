@@ -1,7 +1,7 @@
 //! Which paths a real `fd` walk skips: `-E` globs, `.fdignore` / `.ignore` / `.gitignore` files and
 //! hidden names, in the order of the `ignore` crate that `fd` itself is built on.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 #[cfg(unix)]
@@ -18,6 +18,7 @@ use ignore::overrides::{Override, OverrideBuilder};
 /// Entries that give a folder rules of its own.
 pub const RULE_NAMES: [&str; 5] = [".fdignore", ".ignore", ".gitignore", ".git", ".jj"];
 
+#[derive(Clone)]
 struct Level {
     files: [Gitignore; 4],
     has_git: bool,
@@ -39,6 +40,9 @@ pub struct FdRules {
     fixed: usize,
     /// Folders below the searched one holding any of `RULE_NAMES`, once known.
     with_rules: Option<HashSet<Vec<u8>>>,
+    loaded: HashMap<Vec<u8>, Option<Level>>,
+    probed_dirs: usize,
+    lazy_asked: bool,
     /// Set when a file uses syntax that `fd` versions read differently.
     pub unsure: bool,
 }
@@ -74,6 +78,9 @@ impl FdRules {
             frames: Vec::new(),
             fixed: 0,
             with_rules: None,
+            loaded: HashMap::new(),
+            probed_dirs: 0,
+            lazy_asked: false,
             unsure: false,
         };
         let dirs: Vec<&Path> = Path::new(target).ancestors().collect();
@@ -85,6 +92,7 @@ impl FdRules {
                 level,
             });
         }
+        rules.probed_dirs = 0;
         rules.fixed = rules.frames.len();
         Ok(rules)
     }
@@ -93,6 +101,24 @@ impl FdRules {
     pub fn only_in(&mut self, dirs: HashSet<Vec<u8>>) {
         self.frames.truncate(self.fixed);
         self.with_rules = Some(dirs);
+    }
+
+    /// Install discovered rule-bearing directories mid-stream without invalidating active frames.
+    pub fn set_rule_dirs_preserving(&mut self, dirs: HashSet<Vec<u8>>) {
+        self.with_rules = Some(dirs);
+    }
+
+    pub fn should_lazy_fetch_rules(&mut self, threshold: usize) -> bool {
+        if !self.lazy_asked
+            && self.read_ignore_files
+            && self.with_rules.is_none()
+            && self.probed_dirs >= threshold
+        {
+            self.lazy_asked = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// True if any loaded root/ancestor or global ignore file contains `!` whitelist patterns.
@@ -197,14 +223,17 @@ impl FdRules {
     }
 
     fn load(&mut self, dir: &Path) -> Option<Level> {
-        if !self.read_ignore_files
-            || self
-                .with_rules
-                .as_ref()
-                .is_some_and(|w| !w.contains(dir.as_os_str().as_bytes()))
-        {
+        if !self.read_ignore_files {
             return None;
         }
+        let key = dir.as_os_str().as_bytes();
+        if let Some(cached) = self.loaded.get(key) {
+            return cached.clone();
+        }
+        if self.with_rules.as_ref().is_some_and(|w| !w.contains(key)) {
+            return None;
+        }
+        self.probed_dirs += 1;
         let dot_git = match fs::symlink_metadata(dir.join(".git")) {
             Ok(m) if m.file_type().is_symlink() => {
                 self.unsure = true;
@@ -224,7 +253,10 @@ impl FdRules {
             self.parse(dir, exclude),
         ];
         let has_git = dot_git.is_some() || dir.join(".jj").exists();
-        (has_git || files.iter().any(|f| !f.is_empty())).then_some(Level { files, has_git })
+        let out =
+            (has_git || files.iter().any(|f| !f.is_empty())).then_some(Level { files, has_git });
+        self.loaded.insert(key.to_vec(), out.clone());
+        out
     }
 
     fn parse(&mut self, dir: &Path, file: Option<PathBuf>) -> Gitignore {

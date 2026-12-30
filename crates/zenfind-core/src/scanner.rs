@@ -527,7 +527,7 @@ fn c_chars(field: &[libc::c_char]) -> &[u8] {
 /// Discover real local mounted filesystems suitable for whole-disk indexing.
 #[cfg(target_os = "linux")]
 pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
-    refresh_configured_excludes();
+    refresh_excludes_if_stale();
     let Ok(raw_bytes) = std::fs::read("/proc/self/mountinfo") else {
         return vec![DiscoveredMount {
             path: PathBuf::from("/"),
@@ -562,13 +562,13 @@ pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
             continue;
         }
         // Ignore single-file bind mounts (such as `/etc/hosts` or `/etc/resolv.conf` in containers).
-        if !std::fs::metadata(&pb).is_ok_and(|m| m.is_dir()) {
+        let Ok(meta) = std::fs::metadata(&pb) else {
+            continue;
+        };
+        if !meta.is_dir() || !seen_paths.insert(pb.clone()) {
             continue;
         }
-        if !seen_paths.insert(pb.clone()) {
-            continue;
-        }
-        let dev_id = stat_dev(&pb).unwrap_or(0);
+        let dev_id = std::os::unix::fs::MetadataExt::dev(&meta);
         raw_mounts.push((pb, fstype.to_string(), dev_id, dev_major_minor, fs_root));
     }
 
@@ -727,14 +727,21 @@ fn has_mount_below(trimmed: &str) -> bool {
 /// Mount points are bytes: one that is not UTF-8 says nothing about the others.
 #[cfg(target_os = "linux")]
 fn lists_mount_below(mountinfo: &[u8], trimmed: &str) -> bool {
-    let mut lines = mountinfo.split(|&b| b == b'\n');
-    lines.any(|line| {
+    let pfx = trimmed.as_bytes();
+    mountinfo.split(|&b| b == b'\n').any(|line| {
         let Some(at) = line.split(|&b| b == b' ').nth(4) else {
             return false;
         };
+        if !at.contains(&b'\\') {
+            return at
+                .strip_prefix(pfx)
+                .is_some_and(|rel| rel.len() > 1 && rel.starts_with(b"/"));
+        }
         let at = unescape_mount_path(at);
-        let below = at.as_os_str().as_bytes().strip_prefix(trimmed.as_bytes());
-        below.is_some_and(|rel| rel.len() > 1 && rel.starts_with(b"/"))
+        at.as_os_str()
+            .as_bytes()
+            .strip_prefix(pfx)
+            .is_some_and(|rel| rel.len() > 1 && rel.starts_with(b"/"))
     })
 }
 

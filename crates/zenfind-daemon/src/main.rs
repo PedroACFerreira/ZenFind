@@ -381,31 +381,71 @@ enum TouchKind {
 }
 
 #[derive(Clone)]
-struct RebuildTracking {
+struct RebuildTracking(Arc<RebuildTrackingInner>);
+
+struct RebuildTrackingInner {
     started: Instant,
     use_saved_watch_limit: bool,
-    last_rebuild_ms: Arc<AtomicU64>,
+    last_rebuild_ms: AtomicU64,
     /// Last rebuild that read the disk; in-memory compactions leave it alone.
-    last_crawl_ms: Arc<AtomicU64>,
+    last_crawl_ms: AtomicU64,
     /// Last catch-up that found nothing to crawl.
-    last_noop_ms: Arc<AtomicU64>,
-    last_failed_ms: Arc<AtomicU64>,
-    consecutive_failures: Arc<AtomicUsize>,
-    dirty_heap: Arc<AtomicBool>,
-    pages_hot: Arc<AtomicBool>,
-    last_mmap_sec: Arc<AtomicU64>,
-    last_heavy_sec: Arc<AtomicU64>,
-    last_mount_note: Arc<Mutex<String>>,
-    offline_roots: Arc<Mutex<Vec<String>>>,
-    pending_followup: Arc<AtomicBool>,
-    queries_since_rebuild: Arc<AtomicU64>,
-    total_queries: Arc<AtomicU64>,
-    mount_returned: Arc<AtomicBool>,
-    storm_hibernating: Arc<AtomicBool>,
-    excludes_fp: Arc<AtomicU64>,
+    last_noop_ms: AtomicU64,
+    last_failed_ms: AtomicU64,
+    consecutive_failures: AtomicUsize,
+    dirty_heap: AtomicBool,
+    pages_hot: AtomicBool,
+    last_mmap_sec: AtomicU64,
+    last_heavy_sec: AtomicU64,
+    last_mount_note: Mutex<String>,
+    offline_roots: Mutex<Vec<String>>,
+    pending_followup: AtomicBool,
+    queries_since_rebuild: AtomicU64,
+    total_queries: AtomicU64,
+    mount_returned: AtomicBool,
+    storm_hibernating: AtomicBool,
+    excludes_fp: AtomicU64,
+}
+
+impl std::ops::Deref for RebuildTracking {
+    type Target = RebuildTrackingInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl RebuildTracking {
+    fn new(
+        started: Instant,
+        use_saved_watch_limit: bool,
+        seeded_ok: bool,
+        startup_followup: bool,
+        init_excludes_fp: u64,
+    ) -> Self {
+        Self(Arc::new(RebuildTrackingInner {
+            started,
+            use_saved_watch_limit,
+            last_rebuild_ms: AtomicU64::new(u64::from(seeded_ok)),
+            last_crawl_ms: AtomicU64::new(u64::from(seeded_ok)),
+            last_noop_ms: AtomicU64::new(0),
+            last_failed_ms: AtomicU64::new(0),
+            consecutive_failures: AtomicUsize::new(0),
+            dirty_heap: AtomicBool::new(true),
+            pages_hot: AtomicBool::new(true),
+            last_mmap_sec: AtomicU64::new(0),
+            last_heavy_sec: AtomicU64::new(0),
+            last_mount_note: Mutex::new(String::new()),
+            offline_roots: Mutex::new(Vec::new()),
+            pending_followup: AtomicBool::new(startup_followup),
+            queries_since_rebuild: AtomicU64::new(0),
+            total_queries: AtomicU64::new(0),
+            mount_returned: AtomicBool::new(false),
+            storm_hibernating: AtomicBool::new(false),
+            excludes_fp: AtomicU64::new(init_excludes_fp),
+        }))
+    }
     fn now_ms(&self) -> u64 {
         self.started.elapsed().as_millis().max(1) as u64
     }
@@ -758,27 +798,13 @@ fn main() -> io::Result<()> {
         || restart_lease_roots
             .as_ref()
             .is_some_and(|(dirty_fast, _)| !dirty_fast.is_empty());
-    let track = RebuildTracking {
+    let track = RebuildTracking::new(
         started,
         use_saved_watch_limit,
-        last_rebuild_ms: Arc::new(AtomicU64::new(u64::from(seeded_ok))),
-        last_crawl_ms: Arc::new(AtomicU64::new(u64::from(seeded_ok))),
-        last_noop_ms: Arc::new(AtomicU64::new(0)),
-        last_failed_ms: Arc::new(AtomicU64::new(0)),
-        consecutive_failures: Arc::new(AtomicUsize::new(0)),
-        dirty_heap: Arc::new(AtomicBool::new(true)),
-        pages_hot: Arc::new(AtomicBool::new(true)),
-        last_mmap_sec: Arc::new(AtomicU64::new(0)),
-        last_heavy_sec: Arc::new(AtomicU64::new(0)),
-        last_mount_note: Arc::new(Mutex::new(String::new())),
-        offline_roots: Arc::new(Mutex::new(Vec::new())),
-        pending_followup: Arc::new(AtomicBool::new(startup_followup)),
-        queries_since_rebuild: Arc::new(AtomicU64::new(0)),
-        total_queries: Arc::new(AtomicU64::new(0)),
-        mount_returned: Arc::new(AtomicBool::new(false)),
-        storm_hibernating: Arc::new(AtomicBool::new(false)),
-        excludes_fp: Arc::new(AtomicU64::new(init_excludes_fp)),
-    };
+        seeded_ok,
+        startup_followup,
+        init_excludes_fp,
+    );
     let ctx = Arc::new(ServerCtx {
         #[cfg(unix)]
         my_uid: unsafe { libc::geteuid() },

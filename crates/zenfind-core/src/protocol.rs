@@ -528,30 +528,27 @@ fn write_all_before(
     mut buf: &[u8],
     deadline: std::time::Instant,
 ) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let mut need_timeout = true;
     while !buf.is_empty() {
         let rem = remaining_write_budget(deadline)?;
-        set_write_timeout_connected(stream, rem)?;
+        if need_timeout {
+            set_write_timeout_connected(stream, rem)?;
+        }
         let chunk = &buf[..buf.len().min(MAX_WRITE_CHUNK)];
         match stream.write(chunk) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
-            Ok(n) => buf = &buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(n) => {
+                buf = &buf[n..];
+                need_timeout = !buf.is_empty();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => need_timeout = true,
             Err(e) => return Err(e),
         }
     }
     Ok(())
-}
-
-fn flush_before(stream: &mut IpcStream, deadline: std::time::Instant) -> io::Result<()> {
-    loop {
-        let rem = remaining_write_budget(deadline)?;
-        set_write_timeout_connected(stream, rem)?;
-        match stream.flush() {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
 }
 
 pub fn write_frame<T: serde::Serialize>(stream: &mut IpcStream, msg: &T) -> io::Result<()> {
@@ -571,8 +568,7 @@ pub fn write_frame_with_cap<T: serde::Serialize>(
     let orig_timeout = stream.write_timeout().ok().flatten();
     let budget = orig_timeout.map_or(FRAME_WRITE_DEADLINE, |t| t.min(FRAME_WRITE_DEADLINE));
     let deadline = std::time::Instant::now() + budget;
-    let res =
-        write_all_before(stream, &buf, deadline).and_then(|()| flush_before(stream, deadline));
+    let res = write_all_before(stream, &buf, deadline);
     let _ = stream.set_write_timeout(orig_timeout);
     res
 }
@@ -599,9 +595,12 @@ fn write_two_slices_before(
     mut b: &[u8],
     deadline: std::time::Instant,
 ) -> io::Result<()> {
+    let mut need_timeout = true;
     while !a.is_empty() || !b.is_empty() {
         let rem = remaining_write_budget(deadline)?;
-        set_write_timeout_connected(stream, rem)?;
+        if need_timeout {
+            set_write_timeout_connected(stream, rem)?;
+        }
         let res = if !a.is_empty() {
             let ca = &a[..a.len().min(MAX_WRITE_CHUNK)];
             let b_budget = MAX_WRITE_CHUNK.saturating_sub(ca.len());
@@ -613,7 +612,10 @@ fn write_two_slices_before(
         let n = match res {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "short write")),
             Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                need_timeout = true;
+                continue;
+            }
             Err(e) => return Err(e),
         };
         if n < a.len() {
@@ -622,6 +624,7 @@ fn write_two_slices_before(
             b = &b[n - a.len()..];
             a = &[];
         }
+        need_timeout = !a.is_empty() || !b.is_empty();
     }
     Ok(())
 }
@@ -672,8 +675,7 @@ fn write_live_listing_before(
             let deadline = chunk_deadline();
             if !started && rest.is_empty() && listing.is_finished() {
                 let hdr = raw_header(single, chunk.len(), stats, count);
-                write_two_slices_before(stream, &hdr, chunk, deadline)?;
-                return flush_before(stream, chunk_deadline());
+                return write_two_slices_before(stream, &hdr, chunk, deadline);
             }
             if !started {
                 started = true;
@@ -689,11 +691,10 @@ fn write_live_listing_before(
     }
     let deadline = chunk_deadline();
     if started {
-        write_all_before(stream, &0u32.to_le_bytes(), deadline)?;
+        write_all_before(stream, &0u32.to_le_bytes(), deadline)
     } else {
-        write_all_before(stream, &raw_header(single, 0, stats, count), deadline)?;
+        write_all_before(stream, &raw_header(single, 0, stats, count), deadline)
     }
-    flush_before(stream, chunk_deadline())
 }
 
 /// Results whose chunks arrive as they are produced. Each holds whole entries in one [`Encoding`].
@@ -813,15 +814,16 @@ fn read_raw_frame(
     tags: [u8; 2],
     deadline: Option<std::time::Instant>,
 ) -> io::Result<Result<RawStream<'static>, Response>> {
-    let len = read_u32_le(&mut stream, deadline)?;
+    let mut prefix = [0u8; 5];
+    read_stream_bytes(&mut stream, &mut prefix, deadline)?;
+    let len = u32::from_le_bytes(prefix[..4].try_into().unwrap()) as usize;
     if len == 0 || len > MAX_RESPONSE_BYTES {
         return Err(invalid_data("invalid IPC frame length"));
     }
-    let mut tag = [0u8; 1];
-    read_stream_bytes(&mut stream, &mut tag, deadline)?;
-    if !tags.contains(&tag[0]) {
+    let tag = prefix[4];
+    if !tags.contains(&tag) {
         let mut buf = vec![0u8; len];
-        buf[0] = tag[0];
+        buf[0] = tag;
         read_stream_bytes(&mut stream, &mut buf[1..], deadline)?;
         return serde_json::from_slice(&buf).map(Err).map_err(invalid_data);
     }
@@ -839,7 +841,7 @@ fn read_raw_frame(
         offline: false,
         chunks: Box::new(std::iter::empty()),
     };
-    if tag[0] == tags[0] {
+    if tag == tags[0] {
         let mut data = vec![0u8; len - RAW_HDR_LEN];
         read_stream_bytes(&mut stream, &mut data, deadline)?;
         if !data.is_empty() {
@@ -886,6 +888,7 @@ fn read_exact_before(
     mut buf: &mut [u8],
     deadline: std::time::Instant,
 ) -> io::Result<()> {
+    let mut need_timeout = true;
     while !buf.is_empty() {
         let rem = deadline
             .checked_duration_since(std::time::Instant::now())
@@ -893,11 +896,16 @@ fn read_exact_before(
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::TimedOut, "request read deadline exceeded")
             })?;
-        set_read_timeout_connected(stream, rem)?;
+        if need_timeout {
+            set_read_timeout_connected(stream, rem)?;
+        }
         match stream.read(buf) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
-            Ok(n) => buf = &mut buf[n..],
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(n) => {
+                buf = &mut buf[n..];
+                need_timeout = !buf.is_empty();
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => need_timeout = true,
             Err(e) => return Err(e),
         }
     }

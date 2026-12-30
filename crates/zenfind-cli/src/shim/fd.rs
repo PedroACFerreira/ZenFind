@@ -101,11 +101,53 @@ fn gitconfig_has_custom_excludes(path: &Path) -> bool {
     if buf.len() >= 64 * 1024 {
         return true;
     }
-    let lower = String::from_utf8_lossy(&buf).to_ascii_lowercase();
-    lower.contains("excludesfile") || lower.contains("[include")
+    zenfind_core::simd::CaseFoldNeedle::new("excludesfile").matches(&buf)
+        || zenfind_core::simd::CaseFoldNeedle::new("[include").matches(&buf)
+}
+
+fn git_config_env_has_custom_excludes() -> bool {
+    if env::var_os("GIT_CONFIG_PARAMETERS").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    let Some(raw) = env::var_os("GIT_CONFIG_COUNT") else {
+        return false;
+    };
+    let Some(count) = raw.to_str().and_then(|s| s.parse::<usize>().ok()) else {
+        return true;
+    };
+    if count > 64 {
+        return true;
+    }
+    for i in 0..count {
+        let Some(raw_key) = env::var_os(format!("GIT_CONFIG_KEY_{i}")) else {
+            return true;
+        };
+        let Some(key) = raw_key.to_str() else {
+            return true;
+        };
+        let Some((section, rest)) = key.split_once('.') else {
+            return true;
+        };
+        if (section.eq_ignore_ascii_case("core") && rest.eq_ignore_ascii_case("excludesfile"))
+            || section.eq_ignore_ascii_case("include")
+            || section.eq_ignore_ascii_case("includeif")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_unusual_fd_config() -> bool {
+    #[cfg(target_os = "macos")]
+    const SYS_GITCONFIGS: &[&str] = &[
+        "/etc/gitconfig",
+        "/opt/homebrew/etc/gitconfig",
+        "/usr/local/etc/gitconfig",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    const SYS_GITCONFIGS: &[&str] = &["/etc/gitconfig", "/usr/local/etc/gitconfig"];
+
     let set = |k: &str| env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let home = set("HOME");
     let config = set("XDG_CONFIG_HOME").or_else(|| Some(home.as_ref()?.join(".config")));
@@ -129,16 +171,12 @@ fn has_unusual_fd_config() -> bool {
         .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "yes")));
     let sys_git_unusual = !no_sys
         && (set("GIT_CONFIG_SYSTEM").is_some_and(|p| gitconfig_has_custom_excludes(&p))
-            || [
-                "/etc/gitconfig",
-                "/opt/homebrew/etc/gitconfig",
-                "/usr/local/etc/gitconfig",
-            ]
-            .iter()
-            .any(|p| gitconfig_has_custom_excludes(Path::new(p))));
+            || SYS_GITCONFIGS
+                .iter()
+                .any(|p| gitconfig_has_custom_excludes(Path::new(p))));
     config.is_none_or(|c| c.join("fd/ignore").exists())
         || apple_fd
-        || set("GIT_CONFIG_COUNT").is_some()
+        || git_config_env_has_custom_excludes()
         || global_git_unusual
         || sys_git_unusual
 }
@@ -358,6 +396,34 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
             || (kind & wanted_fd != 0 && fd_name_matches(plan, name))
     };
     let prune_hidden_dirs = should_prune_hidden_dirs(plan, &rules);
+    let ignore_bang_cache: std::sync::Mutex<std::collections::HashMap<Vec<u8>, bool>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
+    let dir_has_bang_or_unsure = |dir: &Path| -> bool {
+        let key = dir.as_os_str().as_bytes();
+        if let Ok(g) = ignore_bang_cache.lock()
+            && let Some(&cached) = g.get(key)
+        {
+            return cached;
+        }
+        let mut hit = false;
+        for rf in [".fdignore", ".ignore", ".gitignore"] {
+            let mut unsure = false;
+            if let Some(bytes) = crate::fd_rules::read_safe_ignore_bytes(&dir.join(rf), &mut unsure)
+                && bytes.contains(&b'!')
+            {
+                hit = true;
+                break;
+            }
+            if unsure {
+                hit = true;
+                break;
+            }
+        }
+        if let Ok(mut g) = ignore_bang_cache.lock() {
+            g.insert(key.to_vec(), hit);
+        }
+        hit
+    };
     let walk_pruned_fd = |full_path: &[u8], name: &[u8], depth: usize| -> bool {
         if !(depth > 0
             && name.starts_with(b".")
@@ -400,17 +466,8 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
             .max_by_key(|tp| tp.as_os_str().len());
         let mut cur = Some(parent);
         while let Some(dir) = cur {
-            for rf in [".fdignore", ".ignore", ".gitignore"] {
-                let mut unsure = false;
-                if let Some(bytes) =
-                    crate::fd_rules::read_safe_ignore_bytes(&dir.join(rf), &mut unsure)
-                    && bytes.contains(&b'!')
-                {
-                    return false;
-                }
-                if unsure {
-                    return false;
-                }
+            if dir_has_bang_or_unsure(dir) {
+                return false;
             }
             if target_root.is_none_or(|tp| dir == tp) {
                 break;
@@ -443,27 +500,77 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
     listing.pruned.sort_unstable();
     listing.pruned.dedup();
     if flags.skip_ignored {
-        let mut found: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); plan.targets.len()];
-        listing.narrow = &rule_files;
-        listing.run(
-            |canon, closed| judge(&mut rules, canon, closed),
-            |_| Ok(true),
-            |t, rel, _, _| {
-                let name = base_name(rel);
-                if is_rule_file(name)
-                    && let Some(i) = index_of(t)
-                {
-                    let dir = &rel[..rel.len() - name.len()];
-                    let full = [t.canon.trim_end_matches('/').as_bytes(), b"/", dir].concat();
-                    found[i].insert(full[..full.len() - 1].to_vec());
-                }
-                Ok(true)
-            },
-        )?;
-        for (r, dirs) in rules.iter_mut().zip(found) {
-            r.only_in(dirs);
+        if flags.max_depth == Some(1) {
+            for r in &mut rules {
+                r.only_in(HashSet::new());
+            }
+        } else if plan.narrow.trim().is_empty() {
+            let mut found: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); plan.targets.len()];
+            listing.narrow = &rule_files;
+            listing.run(
+                |canon, closed| judge(&mut rules, canon, closed),
+                |_| Ok(true),
+                |t, rel, _, _| {
+                    let name = base_name(rel);
+                    if is_rule_file(name)
+                        && let Some(i) = index_of(t)
+                    {
+                        let dir = &rel[..rel.len() - name.len()];
+                        let full = [t.canon.trim_end_matches('/').as_bytes(), b"/", dir].concat();
+                        found[i].insert(full[..full.len() - 1].to_vec());
+                    }
+                    Ok(true)
+                },
+            )?;
+            for (r, dirs) in rules.iter_mut().zip(found) {
+                r.only_in(dirs);
+            }
         }
     }
+    let lazy_pruned = listing.pruned.clone();
+    let lazy_fetch_rule_dirs = |t: &Target| -> Option<HashSet<Vec<u8>>> {
+        let guard = zenfind_core::protocol::WatchedGuard {
+            dirs: vec![t.canon.clone()],
+            pruned: lazy_pruned.clone(),
+            target_dirs: if t.canon == "/" {
+                Vec::new()
+            } else {
+                vec![t.canon.clone()]
+            },
+            skip_dirs: lazy_pruned.clone(),
+            dir_trailing_slash: true,
+            max_depth: flags.max_depth,
+            collapse_ignored: false,
+            ..Default::default()
+        };
+        let resp = zenfind_core::protocol::query_live_shim_paths_with_timeout(
+            &rule_files,
+            zenfind_core::query::QueryModes::default(),
+            &super::listing::shim_search_opts(usize::MAX / 2),
+            guard,
+            std::time::Duration::from_millis(200),
+        )
+        .ok()?;
+        if resp.offline {
+            return None;
+        }
+        let strip = with_slash(&t.canon);
+        let mut dirs = HashSet::new();
+        let _ = super::each_path(resp.chunks, |raw| {
+            let raw = raw.strip_suffix(b"/").unwrap_or(raw);
+            if let Some(rel) = raw.strip_prefix(&strip[..]) {
+                let name = base_name(rel);
+                if is_rule_file(name) {
+                    let dir = &rel[..rel.len() - name.len()];
+                    let full = [t.canon.trim_end_matches('/').as_bytes(), b"/", dir].concat();
+                    dirs.insert(full[..full.len() - 1].to_vec());
+                }
+            }
+            Ok(true)
+        })
+        .ok()?;
+        Some(dirs)
+    };
     listing.type_mask = wanted_fd;
     listing.narrow = &plan.narrow;
     listing.min_depth = flags.min_depth;
@@ -482,7 +589,14 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
     let mut path: Vec<u8> = Vec::with_capacity(512);
     let shared = RefCell::new(rules);
     listing.run(
-        |canon, closed| judge(&mut shared.borrow_mut(), canon, closed),
+        |canon, closed| {
+            let mut g = shared.borrow_mut();
+            let v = judge(&mut g, canon, closed)?;
+            if g.iter().any(|r| r.unsure) {
+                return Err("unusual_ignore_file");
+            }
+            Ok(v)
+        },
         |_| Ok(true),
         |t, rel, is_dir, _| {
             if !fd_name_matches(plan, base_name(rel)) {
@@ -493,6 +607,11 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
                 return Ok(true);
             }
             let rules = &mut shared.borrow_mut()[index_of(t).unwrap_or(0)];
+            if rules.should_lazy_fetch_rules(48)
+                && let Some(dirs) = lazy_fetch_rule_dirs(t)
+            {
+                rules.set_rule_dirs_preserving(dirs);
+            }
             let admitted = rules.admits(&path, is_dir);
             if rules.unsure {
                 return Err(Stop::Source("unusual_ignore_file"));

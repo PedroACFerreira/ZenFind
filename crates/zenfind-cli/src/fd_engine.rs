@@ -527,6 +527,20 @@ fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
             if rest.is_empty() {
                 continue;
             }
+            // Fast O(1) indexed subtree pushdown when `rest` is a literal single component
+            // (`-E target`, `-E node_modules`, `-E .git`) not appearing in `dir_str` itself!
+            let unanchored_single = !up.is_empty()
+                && !rest.contains(['*', '?', '[', ']', '{', '}', '!', '\\', '/'])
+                && !dir_str.split('/').any(|seg| seg == rest);
+            if unanchored_single {
+                terms.push(quoted("!case:indir", rest));
+                if dir_only {
+                    terms.push(quoted("!folder:case:glob", rest));
+                } else {
+                    terms.push(quoted("!case:glob", rest));
+                }
+                continue;
+            }
             // Real `fd` evaluates `-E` / `--exclude` globs case-sensitively regardless of `-i`!
             let base_re = format!("(?-i)^{root_px}/{up}{}", fd_glob_to_regex(rest));
             if dir_only {

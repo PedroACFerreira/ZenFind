@@ -14,6 +14,7 @@ mod desktop;
 )]
 mod drag_out;
 mod input;
+mod model;
 mod preview;
 mod selection;
 mod sha256;

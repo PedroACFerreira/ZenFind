@@ -1015,15 +1015,64 @@ impl DupeColumn for MtimeColumn {
 /// Sizes below 256 KiB, in 64 KiB of memory (fits L2).
 const LOCAL_DUPE_WORDS: usize = 4_096;
 type AtomicBits = std::sync::atomic::AtomicU64;
-/// `(seen once, seen twice)` bits of 64 values, side by side so one value touches one cache line.
-type DupePage = Box<[(AtomicBits, AtomicBits)]>;
-type DupeL2 = Box<[std::sync::OnceLock<DupePage>]>;
+type RadixL2<W> = Box<[std::sync::OnceLock<Box<[W]>>]>;
+
+/// Generic 2-level sparse radix page table parameterized by `C: DupeColumn` and word tuple `W`,
+/// shared by [`ValueDupes`] (`2`-bit saturation) and [`ValueCounts`] (`3`-bit saturation).
+struct RadixPages<C, W> {
+    column: std::marker::PhantomData<C>,
+    l1: Vec<std::sync::OnceLock<RadixL2<W>>>,
+}
+
+impl<C: DupeColumn, W: Default> RadixPages<C, W> {
+    fn new() -> Self {
+        let l1_len = (C::BITMAP_CAP >> C::L1_SHIFT) as usize;
+        Self {
+            column: std::marker::PhantomData,
+            l1: std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(l1_len)
+                .collect(),
+        }
+    }
+
+    #[inline(always)]
+    fn l2_idx(val: u64) -> usize {
+        ((val >> C::PAGE_SHIFT) & ((1u64 << (C::L1_SHIFT - C::PAGE_SHIFT)) - 1)) as usize
+    }
+
+    #[inline(always)]
+    fn word_in_page(val: u64) -> usize {
+        ((val & ((1 << C::PAGE_SHIFT) - 1)) >> 6) as usize
+    }
+
+    #[inline(always)]
+    fn word(&self, val: u64) -> &W {
+        let l2 = self.l1[(val >> C::L1_SHIFT) as usize].get_or_init(|| {
+            std::iter::repeat_with(std::sync::OnceLock::new)
+                .take(1 << (C::L1_SHIFT - C::PAGE_SHIFT))
+                .collect()
+        });
+        let page = l2[Self::l2_idx(val)].get_or_init(|| {
+            std::iter::repeat_with(W::default)
+                .take(1 << (C::PAGE_SHIFT - 6))
+                .collect()
+        });
+        &page[Self::word_in_page(val)]
+    }
+
+    #[inline(always)]
+    fn get_word(&self, val: u64) -> Option<&W> {
+        self.l1[(val >> C::L1_SHIFT) as usize]
+            .get()
+            .and_then(|l2| l2[Self::l2_idx(val)].get())
+            .map(|page| &page[Self::word_in_page(val)])
+    }
+}
 
 /// Which values occur once and which more often, stored in a 2-level sparse radix bitmap so sparse
 /// timestamp archives allocate 256-byte leaves only where files actually exist.
 pub(crate) struct ValueDupes<C> {
-    column: std::marker::PhantomData<C>,
-    l1: Vec<std::sync::OnceLock<DupeL2>>,
+    pages: RadixPages<C, (AtomicBits, AtomicBits)>,
     /// Repeated values from [`DupeColumn::BITMAP_CAP`] up, once finished.
     big: rustc_hash::FxHashSet<u64>,
 }
@@ -1082,7 +1131,7 @@ impl<C: DupeColumn> ValueDupesLocal<C> {
                 if l1 == 0 {
                     continue;
                 }
-                let (seen1, seen2) = shared.word((wi as u64) << 6);
+                let (seen1, seen2) = shared.pages.word((wi as u64) << 6);
                 let prev_s1 = seen1.fetch_or(l1, std::sync::atomic::Ordering::Relaxed);
                 let dup_bits = (prev_s1 & l1) | l2;
                 if dup_bits != 0 {
@@ -1096,44 +1145,15 @@ impl<C: DupeColumn> ValueDupesLocal<C> {
 
 impl<C: DupeColumn> ValueDupes<C> {
     pub fn new(_column: C) -> Self {
-        let l1_len = (C::BITMAP_CAP >> C::L1_SHIFT) as usize;
         Self {
-            column: std::marker::PhantomData,
-            l1: std::iter::repeat_with(std::sync::OnceLock::new)
-                .take(l1_len)
-                .collect(),
+            pages: RadixPages::new(),
             big: Default::default(),
         }
     }
 
     #[inline(always)]
-    fn l2_idx(val: u64) -> usize {
-        ((val >> C::PAGE_SHIFT) & ((1u64 << (C::L1_SHIFT - C::PAGE_SHIFT)) - 1)) as usize
-    }
-
-    #[inline(always)]
-    fn word(&self, val: u64) -> &(AtomicBits, AtomicBits) {
-        let l2 = self.l1[(val >> C::L1_SHIFT) as usize].get_or_init(|| {
-            std::iter::repeat_with(std::sync::OnceLock::new)
-                .take(1 << (C::L1_SHIFT - C::PAGE_SHIFT))
-                .collect()
-        });
-        let page = l2[Self::l2_idx(val)].get_or_init(|| {
-            std::iter::repeat_with(Default::default)
-                .take(1 << (C::PAGE_SHIFT - 6))
-                .collect()
-        });
-        &page[Self::word_in_page(val)]
-    }
-
-    #[inline(always)]
-    fn word_in_page(val: u64) -> usize {
-        ((val & ((1 << C::PAGE_SHIFT) - 1)) >> 6) as usize
-    }
-
-    #[inline(always)]
     fn observe_small(&self, val: u64) {
-        let (seen1, seen2) = self.word(val);
+        let (seen1, seen2) = self.pages.word(val);
         let bit = 1u64 << (val & 63);
         if (seen2.load(std::sync::atomic::Ordering::Relaxed) & bit) != 0 {
             return;
@@ -1159,6 +1179,7 @@ impl<C: DupeColumn> ValueDupes<C> {
         take_top_desc: usize,
     ) -> (u64, Option<Vec<u32>>) {
         let singletons_small: u64 = self
+            .pages
             .l1
             .par_iter_mut()
             .with_min_len(256)
@@ -1202,13 +1223,9 @@ impl<C: DupeColumn> ValueDupes<C> {
         if val >= C::BITMAP_CAP {
             return self.big.contains(&val);
         }
-        self.l1[(val >> C::L1_SHIFT) as usize]
-            .get()
-            .and_then(|l2| l2[Self::l2_idx(val)].get())
-            .is_some_and(|page| {
-                let (_, seen2) = &page[Self::word_in_page(val)];
-                (seen2.load(std::sync::atomic::Ordering::Relaxed) >> (val & 63)) & 1 != 0
-            })
+        self.pages.get_word(val).is_some_and(|(_, seen2)| {
+            (seen2.load(std::sync::atomic::Ordering::Relaxed) >> (val & 63)) & 1 != 0
+        })
     }
 }
 
@@ -1817,52 +1834,25 @@ type AtomicBits3 = (
     std::sync::atomic::AtomicU64,
     std::sync::atomic::AtomicU64,
 );
-type CountsPage = Box<[AtomicBits3]>;
-type CountsL2 = Box<[std::sync::OnceLock<CountsPage>]>;
 
 struct ValueCounts<C> {
-    column: std::marker::PhantomData<C>,
-    l1: Vec<std::sync::OnceLock<CountsL2>>,
+    pages: RadixPages<C, AtomicBits3>,
     big_dup: rustc_hash::FxHashSet<u64>,
     big_pair: rustc_hash::FxHashSet<u64>,
 }
 
 impl<C: DupeColumn> ValueCounts<C> {
     fn new(_column: C) -> Self {
-        let l1_len = (C::BITMAP_CAP >> C::L1_SHIFT) as usize;
         Self {
-            column: std::marker::PhantomData,
-            l1: std::iter::repeat_with(std::sync::OnceLock::new)
-                .take(l1_len)
-                .collect(),
+            pages: RadixPages::new(),
             big_dup: Default::default(),
             big_pair: Default::default(),
         }
     }
 
     #[inline(always)]
-    fn l2_idx(val: u64) -> usize {
-        ((val >> C::PAGE_SHIFT) & ((1u64 << (C::L1_SHIFT - C::PAGE_SHIFT)) - 1)) as usize
-    }
-
-    #[inline(always)]
-    fn word_in_page(val: u64) -> usize {
-        ((val & ((1 << C::PAGE_SHIFT) - 1)) >> 6) as usize
-    }
-
-    #[inline(always)]
     fn word(&self, val: u64) -> &AtomicBits3 {
-        let l2 = self.l1[(val >> C::L1_SHIFT) as usize].get_or_init(|| {
-            std::iter::repeat_with(std::sync::OnceLock::new)
-                .take(1 << (C::L1_SHIFT - C::PAGE_SHIFT))
-                .collect()
-        });
-        let page = l2[Self::l2_idx(val)].get_or_init(|| {
-            std::iter::repeat_with(Default::default)
-                .take(1 << (C::PAGE_SHIFT - 6))
-                .collect()
-        });
-        &page[Self::word_in_page(val)]
+        self.pages.word(val)
     }
 
     #[inline(always)]
@@ -1887,13 +1877,9 @@ impl<C: DupeColumn> ValueCounts<C> {
         if val >= C::BITMAP_CAP {
             return self.big_dup.contains(&val);
         }
-        self.l1[(val >> C::L1_SHIFT) as usize]
-            .get()
-            .and_then(|l2| l2[Self::l2_idx(val)].get())
-            .is_some_and(|page| {
-                let (_, s2, _) = &page[Self::word_in_page(val)];
-                (s2.load(std::sync::atomic::Ordering::Relaxed) >> (val & 63)) & 1 != 0
-            })
+        self.pages.get_word(val).is_some_and(|(_, s2, _)| {
+            (s2.load(std::sync::atomic::Ordering::Relaxed) >> (val & 63)) & 1 != 0
+        })
     }
 
     #[inline(always)]
@@ -1901,15 +1887,11 @@ impl<C: DupeColumn> ValueCounts<C> {
         if val >= C::BITMAP_CAP {
             return self.big_pair.contains(&val);
         }
-        self.l1[(val >> C::L1_SHIFT) as usize]
-            .get()
-            .and_then(|l2| l2[Self::l2_idx(val)].get())
-            .is_some_and(|page| {
-                let (_, s2, s3) = &page[Self::word_in_page(val)];
-                let b2 = s2.load(std::sync::atomic::Ordering::Relaxed);
-                let b3 = s3.load(std::sync::atomic::Ordering::Relaxed);
-                ((b2 & !b3) >> (val & 63)) & 1 != 0
-            })
+        self.pages.get_word(val).is_some_and(|(_, s2, s3)| {
+            let b2 = s2.load(std::sync::atomic::Ordering::Relaxed);
+            let b3 = s3.load(std::sync::atomic::Ordering::Relaxed);
+            ((b2 & !b3) >> (val & 63)) & 1 != 0
+        })
     }
 }
 
@@ -2116,65 +2098,117 @@ fn finish_top_k(base: &MmapIndex, mut v: Vec<u32>, sort: SortBy, cap: usize) -> 
     v
 }
 
-fn rank_bits_by_col(
+/// Single-pass block scan computing `(desc, asc)` top-`cap` tables for up to two duplicate bitmaps
+/// (`a` and optional `b`) over one column (`Size` or `Modified`), replacing 4 separate full-index
+/// scans per column with 1 scan!
+fn rank_both_bitmaps_by_col(
     base: &MmapIndex,
-    bits: &[u64],
-    total_dups: u32,
-    sort: SortBy,
+    (a_bits, a_total): (&[u64], u32),
+    (b_bits, b_total): (&[u64], u32),
+    [desc_sort, asc_sort]: [SortBy; 2],
     cap: usize,
-) -> Vec<u32> {
-    if total_dups == 0 || cap == 0 || base.entry_count() == 0 {
-        return Vec::new();
+) -> ([Vec<u32>; 2], [Vec<u32>; 2]) {
+    if cap == 0 || base.entry_count() == 0 || (a_total == 0 && b_total == 0) {
+        return ([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]);
     }
     let everything = QueryBranch::default();
     let total = base.entry_count() as u32;
-    let cutoff = SharedCutoff::new(sort, cap).expect("column sort");
-    let push_blocks = |ranker: &mut ChunkRanker<'_>, blocks: &mut dyn Iterator<Item = u32>| {
-        for bi in blocks {
-            let lo = bi << COL_BLOCK_SHIFT;
-            let count = (total - lo).min(COL_BLOCK_SIZE as u32) as usize;
-            let dup_m = block128_mask(bits, bi as usize, count);
-            if dup_m == 0 {
-                continue;
-            }
-            let mut mask = dup_m & cutoff.contenders(base, bi as usize, count);
-            while mask != 0 {
-                let id = lo + mask.trailing_zeros();
-                mask &= mask - 1;
-                ranker.push(id);
-            }
+    let active = [a_total > 0, a_total > 0, b_total > 0, b_total > 0];
+    let sorts = [desc_sort, asc_sort, desc_sort, asc_sort];
+    let cutoffs: [SharedCutoff; 4] =
+        std::array::from_fn(|i| SharedCutoff::new(sorts[i], cap).expect("column sort"));
+    let push_slot = |ranker: &mut ChunkRanker<'_>,
+                     cutoff: &SharedCutoff,
+                     bits: &[u64],
+                     bi: usize,
+                     lo: u32,
+                     count: usize| {
+        let dup_m = block128_mask(bits, bi, count);
+        if dup_m == 0 {
+            return;
+        }
+        let mut mask = dup_m & cutoff.contenders(base, bi, count);
+        while mask != 0 {
+            let id = lo + mask.trailing_zeros();
+            mask &= mask - 1;
+            ranker.push(id);
         }
     };
-    let best = super::scan::best_col_blocks(cutoff.blocks(base), 0, total, &cutoff);
-    {
-        let mut seed_ranker = ChunkRanker::new(base, &everything, sort, cap);
-        seed_ranker.share_cutoff(Some(&cutoff));
-        push_blocks(&mut seed_ranker, &mut best.into_iter());
+    let best_desc = super::scan::best_col_blocks(cutoffs[0].blocks(base), 0, total, &cutoffs[0]);
+    let best_asc = super::scan::best_col_blocks(cutoffs[1].blocks(base), 0, total, &cutoffs[1]);
+    for (i, blocks) in [
+        (0, &best_desc),
+        (1, &best_asc),
+        (2, &best_desc),
+        (3, &best_asc),
+    ] {
+        if !active[i] {
+            continue;
+        }
+        let bits = if i < 2 { a_bits } else { b_bits };
+        let mut seed_ranker = ChunkRanker::new(base, &everything, sorts[i], cap);
+        seed_ranker.share_cutoff(Some(&cutoffs[i]));
+        for &bi in blocks {
+            let lo = bi << COL_BLOCK_SHIFT;
+            let count = (total - lo).min(COL_BLOCK_SIZE as u32) as usize;
+            push_slot(&mut seed_ranker, &cutoffs[i], bits, bi as usize, lo, count);
+        }
         let _ = seed_ranker.finish();
     }
     let nblocks = total.div_ceil(COL_BLOCK_SIZE as u32);
     let per_task = 512u32;
-    let new_ranker = || {
-        let mut r = ChunkRanker::new(base, &everything, sort, cap);
-        r.share_cutoff(Some(&cutoff));
-        r
+    let new_quad = || -> [ChunkRanker<'_>; 4] {
+        std::array::from_fn(|i| {
+            let mut r =
+                ChunkRanker::new(base, &everything, sorts[i], if active[i] { cap } else { 0 });
+            if active[i] {
+                r.share_cutoff(Some(&cutoffs[i]));
+            }
+            r
+        })
     };
-    let cands = (0..nblocks.div_ceil(per_task))
+    let merged = (0..nblocks.div_ceil(per_task))
         .into_par_iter()
-        .fold(new_ranker, |mut ranker, t| {
-            push_blocks(
-                &mut ranker,
-                &mut (t * per_task..nblocks.min((t + 1) * per_task)),
-            );
-            ranker
+        .fold(new_quad, |mut rs, t| {
+            for bi in t * per_task..nblocks.min((t + 1) * per_task) {
+                let lo = bi << COL_BLOCK_SHIFT;
+                let count = (total - lo).min(COL_BLOCK_SIZE as u32) as usize;
+                let bi_u = bi as usize;
+                if active[0] {
+                    push_slot(&mut rs[0], &cutoffs[0], a_bits, bi_u, lo, count);
+                    push_slot(&mut rs[1], &cutoffs[1], a_bits, bi_u, lo, count);
+                }
+                if active[2] {
+                    push_slot(&mut rs[2], &cutoffs[2], b_bits, bi_u, lo, count);
+                    push_slot(&mut rs[3], &cutoffs[3], b_bits, bi_u, lo, count);
+                }
+            }
+            rs
         })
-        .reduce(new_ranker, |mut a, b| {
-            a.merge(b);
+        .reduce(new_quad, |mut a, b| {
+            for (ra, rb) in a.iter_mut().zip(b) {
+                ra.merge(rb);
+            }
             a
-        })
-        .finish()
-        .1;
-    finish_top_k(base, cands, sort, cap)
+        });
+    let [r0, r1, r2, r3] = merged;
+    let finish_one = |r: ChunkRanker<'_>, sort: SortBy, is_active: bool| {
+        if is_active {
+            finish_top_k(base, r.finish().1, sort, cap)
+        } else {
+            Vec::new()
+        }
+    };
+    (
+        [
+            finish_one(r0, desc_sort, active[0]),
+            finish_one(r1, asc_sort, active[1]),
+        ],
+        [
+            finish_one(r2, desc_sort, active[2]),
+            finish_one(r3, asc_sort, active[3]),
+        ],
+    )
 }
 
 fn seed_name_bounds(base: &MmapIndex, bits: &[u64], cap: usize) -> (u64, u64) {
@@ -2381,16 +2415,22 @@ pub(crate) fn build_all_col_dupe_tables(base: &MmapIndex) -> [ColDupeTables; 2] 
         build_both_name_tops(base, &s_dupe, s_total, &m_dupe, m_total, cap);
     base.release_cold_pages();
 
-    let s_sd = rank_bits_by_col(base, &s_dupe, s_total, SortBy::SizeDesc, cap);
-    let s_sa = rank_bits_by_col(base, &s_dupe, s_total, SortBy::SizeAsc, cap);
-    let m_sd = rank_bits_by_col(base, &m_dupe, m_total, SortBy::SizeDesc, cap);
-    let m_sa = rank_bits_by_col(base, &m_dupe, m_total, SortBy::SizeAsc, cap);
+    let ([s_sd, s_sa], [m_sd, m_sa]) = rank_both_bitmaps_by_col(
+        base,
+        (&s_dupe, s_total),
+        (&m_dupe, m_total),
+        [SortBy::SizeDesc, SortBy::SizeAsc],
+        cap,
+    );
     base.release_cold_pages();
 
-    let s_md = rank_bits_by_col(base, &s_dupe, s_total, SortBy::ModifiedDesc, cap);
-    let s_ma = rank_bits_by_col(base, &s_dupe, s_total, SortBy::ModifiedAsc, cap);
-    let m_md = rank_bits_by_col(base, &m_dupe, m_total, SortBy::ModifiedDesc, cap);
-    let m_ma = rank_bits_by_col(base, &m_dupe, m_total, SortBy::ModifiedAsc, cap);
+    let ([s_md, s_ma], [m_md, m_ma]) = rank_both_bitmaps_by_col(
+        base,
+        (&s_dupe, s_total),
+        (&m_dupe, m_total),
+        [SortBy::ModifiedDesc, SortBy::ModifiedAsc],
+        cap,
+    );
     base.release_cold_pages();
 
     let s_cols = [s_sd, s_sa, s_md, s_ma];
@@ -2443,11 +2483,21 @@ pub(super) fn build_single_col_dupe_tables(base: &MmapIndex, is_mtime: bool) -> 
     base.release_cold_pages();
     let ([na, nd], _) = build_both_name_tops(base, &dupe, total, &[], 0, cap);
     base.release_cold_pages();
-    let sd = rank_bits_by_col(base, &dupe, total, SortBy::SizeDesc, cap);
-    let sa = rank_bits_by_col(base, &dupe, total, SortBy::SizeAsc, cap);
+    let ([sd, sa], _) = rank_both_bitmaps_by_col(
+        base,
+        (&dupe, total),
+        (&[], 0),
+        [SortBy::SizeDesc, SortBy::SizeAsc],
+        cap,
+    );
     base.release_cold_pages();
-    let md = rank_bits_by_col(base, &dupe, total, SortBy::ModifiedDesc, cap);
-    let ma = rank_bits_by_col(base, &dupe, total, SortBy::ModifiedAsc, cap);
+    let ([md, ma], _) = rank_both_bitmaps_by_col(
+        base,
+        (&dupe, total),
+        (&[], 0),
+        [SortBy::ModifiedDesc, SortBy::ModifiedAsc],
+        cap,
+    );
     base.release_cold_pages();
     let neg_rel = rank_neg_relevance(base, &dupe, total, cap);
     base.release_cold_pages();

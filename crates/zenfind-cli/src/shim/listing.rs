@@ -1195,9 +1195,6 @@ impl<'a> Listing<'a> {
         if target_excluded {
             return Err(Refusal::Reason("excluded_root"));
         }
-        if fs::symlink_metadata(zenfind_core::paths::preferred_socket_path()).is_err() {
-            return Err(Refusal::Reason("unwatched_or_offline"));
-        }
         let guard = WatchedGuard {
             dirs,
             filtered: self.filtered.clone(),
