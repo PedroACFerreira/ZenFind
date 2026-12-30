@@ -572,7 +572,7 @@ fn main() -> io::Result<()> {
     install_signal_handlers();
     let main_threads = cfg
         .threads_override
-        .map_or_else(zenfind_core::worker_threads, |n| n.clamp(1, 32));
+        .map_or_else(zenfind_core::query_worker_threads, |n| n.clamp(1, 32));
     zenfind_core::configure_thread_pool(main_threads);
 
     let already_running = || {

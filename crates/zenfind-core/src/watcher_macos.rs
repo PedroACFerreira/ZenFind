@@ -258,7 +258,15 @@ impl Watch {
                     let _ = tx.send(None);
                     return;
                 }
-                let _ = tx.send(Some((SendPtr(rl), SendPtr(src))));
+                let rl_watch = CFRetain(rl);
+                let src_watch = CFRetain(src);
+                if tx
+                    .send(Some((SendPtr(rl_watch), SendPtr(src_watch))))
+                    .is_err()
+                {
+                    CFRelease(src_watch);
+                    CFRelease(rl_watch);
+                }
 
                 let mut done_now = 0u64;
                 while !target.stop.load(Ordering::Acquire) {
@@ -359,6 +367,14 @@ impl Drop for Watch {
             target.flush_cv.notify_all();
             if let Some(h) = self.thread.take() {
                 let _ = h.join();
+            }
+            if !self.wake_src.is_null() {
+                CFRelease(self.wake_src);
+                self.wake_src = std::ptr::null_mut();
+            }
+            if !self.run_loop.is_null() {
+                CFRelease(self.run_loop);
+                self.run_loop = std::ptr::null_mut();
             }
             drop(Box::from_raw(self.target));
         }

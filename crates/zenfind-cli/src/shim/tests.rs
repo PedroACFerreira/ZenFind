@@ -304,6 +304,16 @@ fn plocate_parser_covers_common_agent_flags() {
     assert!(posix_to_rust_regex("(?i)readme", false).is_none());
     assert!(posix_to_rust_regex("ab+?c", false).is_none());
     assert!(posix_to_rust_regex("ab{2}?c", false).is_none());
+    for bre_chained in ["ab\\+\\?c", "ab*\\?c", "ab\\?\\?c", "ab\\{2\\}\\?c"] {
+        assert!(
+            posix_to_rust_regex(bre_chained, true).is_none(),
+            "{bre_chained}"
+        );
+    }
+    let twenty_globs: Vec<String> = (0..20).map(|i| format!("*.ext{i}")).collect();
+    assert!(!super::any_of(&twenty_globs).is_empty());
+    let too_many_globs: Vec<String> = (0..33).map(|i| format!("*.ext{i}")).collect();
+    assert!(super::any_of(&too_many_globs).is_empty());
 
     let mut left_out = vec![b"/repo/foo-bar/".to_vec(), b"/repo/foo/".to_vec()];
     left_out.sort_unstable();

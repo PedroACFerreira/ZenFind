@@ -192,9 +192,11 @@ impl LiveWatcher {
             }
         }
         if self.kind == WatcherMode::Fanotify {
-            return self
-                .st
-                .all_drives
+            #[cfg(unix)]
+            let uid_zero = unsafe { libc::geteuid() == 0 };
+            #[cfg(not(unix))]
+            let uid_zero = false;
+            return (self.st.all_drives && uid_zero)
                 .then(Vec::new)
                 .ok_or(VouchError::UnwatchedOrOffline);
         }

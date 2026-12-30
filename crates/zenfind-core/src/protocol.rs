@@ -637,8 +637,7 @@ pub fn write_live_listing(
     encoding: Encoding,
 ) -> io::Result<()> {
     let orig_timeout = stream.write_timeout().ok().flatten();
-    let deadline = std::time::Instant::now() + STREAM_WRITE_DEADLINE;
-    let res = write_live_listing_before(stream, live, query, opts, encoding, deadline);
+    let res = write_live_listing_before(stream, live, query, opts, encoding);
     let _ = stream.set_write_timeout(orig_timeout);
     res
 }
@@ -649,8 +648,8 @@ fn write_live_listing_before(
     query: &crate::query::ParsedQuery,
     opts: &SearchOptions,
     encoding: Encoding,
-    deadline: std::time::Instant,
 ) -> io::Result<()> {
+    let chunk_deadline = || std::time::Instant::now() + STREAM_WRITE_DEADLINE;
     let (base, delta) = live.snapshot_state();
     let mut listing = Listing::new(&base, &delta, query, opts, encoding);
     let [single, chunked] = match encoding {
@@ -669,24 +668,31 @@ fn write_live_listing_before(
         while !rest.is_empty() {
             let (chunk, tail) = rest.split_at(encoding.piece_len(rest));
             rest = tail;
+            let deadline = chunk_deadline();
             if !started && rest.is_empty() && listing.is_finished() {
                 let hdr = raw_header(single, chunk.len(), stats, count);
                 write_two_slices_before(stream, &hdr, chunk, deadline)?;
-                return flush_before(stream, deadline);
+                return flush_before(stream, chunk_deadline());
             }
             if !started {
                 started = true;
                 write_all_before(stream, &raw_header(chunked, 0, stats, count), deadline)?;
             }
-            write_two_slices_before(stream, &(chunk.len() as u32).to_le_bytes(), chunk, deadline)?;
+            write_two_slices_before(
+                stream,
+                &(chunk.len() as u32).to_le_bytes(),
+                chunk,
+                chunk_deadline(),
+            )?;
         }
     }
+    let deadline = chunk_deadline();
     if started {
         write_all_before(stream, &0u32.to_le_bytes(), deadline)?;
     } else {
         write_all_before(stream, &raw_header(single, 0, stats, count), deadline)?;
     }
-    flush_before(stream, deadline)
+    flush_before(stream, chunk_deadline())
 }
 
 /// Results whose chunks arrive as they are produced. Each holds whole entries in one [`Encoding`].

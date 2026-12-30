@@ -649,6 +649,23 @@ fn sweep_retired_binaries(dir: &Path) {
         let s = name.to_string_lossy();
         if (s.starts_with("zf") || s.starts_with("zenfind")) && s.contains(".old.") {
             let _ = fs::remove_file(ent.path());
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('.')
+            && (rest.starts_with("zf") || rest.starts_with("zenfind"))
+            && let Some((_, pid_s)) = rest.rsplit_once(".new.")
+            && let Ok(pid) = pid_s.parse::<u32>()
+            && pid != std::process::id()
+        {
+            #[cfg(unix)]
+            let dead = (pid as i32) > 0
+                && unsafe { libc::kill(pid as i32, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            #[cfg(not(unix))]
+            let dead = true;
+            if dead {
+                let _ = fs::remove_file(ent.path());
+            }
         }
     }
 }
@@ -941,6 +958,7 @@ pub fn run_self_update(opts: UpdateOpts) -> io::Result<()> {
 
     let dst_zf = install_dir.join(format!("zf{exe_sfx}"));
     let dst_daemon = install_dir.join(format!("zenfindd{exe_sfx}"));
+    let had_daemon_caps = zenfind_core::autoupdate::binary_has_linux_capabilities(&dst_daemon);
     replace_binary_atomic(&src_zf, &dst_zf)?;
     replace_binary_atomic(&src_daemon, &dst_daemon)?;
     refresh_zf_link(&dst_zf, &install_dir.join(format!("zfd{exe_sfx}")))?;
@@ -962,6 +980,12 @@ pub fn run_self_update(opts: UpdateOpts) -> io::Result<()> {
             "Updated ZenFind {cur_str} -> {latest_num} in {} (SHA-256 verified).",
             install_dir.display()
         ));
+        if had_daemon_caps {
+            let _ = write_line_safe(&format!(
+                "Note: re-grant Linux fanotify capabilities on the updated daemon if desired: sudo setcap cap_sys_admin,cap_dac_read_search=ep {}",
+                dst_daemon.display()
+            ));
+        }
     }
     Ok(())
 }

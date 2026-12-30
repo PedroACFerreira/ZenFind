@@ -82,7 +82,12 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
                 '1'..='9' | '<' | '>' | 'b' | 'B' | 'w' | 'W' | 's' | 'S' | '`' | '\'' => {
                     return None;
                 }
-                '(' | ')' | '{' | '}' | '+' | '?' | '|' if is_bre => out.push(next),
+                '(' | ')' | '{' | '}' | '+' | '?' | '|' if is_bre => {
+                    if next == '?' && out.ends_with(['*', '+', '?', '}']) {
+                        return None;
+                    }
+                    out.push(next);
+                }
                 '(' | ')' | '{' | '}' | '+' | '?' | '|' | '.' | '*' | '^' | '$' | '[' | ']'
                 | '\\' => {
                     out.push('\\');

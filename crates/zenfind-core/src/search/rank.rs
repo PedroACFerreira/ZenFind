@@ -1479,6 +1479,27 @@ fn scan_name_encodings(base: &MmapIndex, names: &[&[u8]]) -> Vec<u32> {
 }
 
 impl<'a> NameDupeBuilder<'a> {
+    fn alloc_zeroed_atomics(words: usize) -> Vec<std::sync::atomic::AtomicU64> {
+        use std::sync::atomic::AtomicU64;
+        const _: () = assert!(
+            std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
+                && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
+        );
+        let mut raw = std::mem::ManuallyDrop::new(vec![0u64; words]);
+        unsafe {
+            Vec::from_raw_parts(
+                raw.as_mut_ptr().cast::<AtomicU64>(),
+                raw.len(),
+                raw.capacity(),
+            )
+        }
+    }
+
+    fn atomics_into_u64s(v: Vec<std::sync::atomic::AtomicU64>) -> Vec<u64> {
+        let mut raw = std::mem::ManuallyDrop::new(v);
+        unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<u64>(), raw.len(), raw.capacity()) }
+    }
+
     pub fn new(base: &'a MmapIndex, match_case: bool) -> Self {
         let words = (base.unique_name_count() as usize).div_ceil(64).max(1);
         let aliases = (!match_case).then(|| base.case_fold_aliases());
@@ -1486,12 +1507,8 @@ impl<'a> NameDupeBuilder<'a> {
             base,
             aliases,
             match_case,
-            seen1: (0..words)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
-            seen2: (0..words)
-                .map(|_| std::sync::atomic::AtomicU64::new(0))
-                .collect(),
+            seen1: Self::alloc_zeroed_atomics(words),
+            seen2: Self::alloc_zeroed_atomics(words),
         }
     }
 
@@ -1525,11 +1542,7 @@ impl<'a> NameDupeBuilder<'a> {
     }
 
     pub fn finish(self, live: &[LiveEntry], live_cands: &[u32]) -> NameDupeOracle<'a> {
-        let mut dup_canon_bits: Vec<u64> = self
-            .seen2
-            .into_iter()
-            .map(std::sync::atomic::AtomicU64::into_inner)
-            .collect();
+        let mut dup_canon_bits: Vec<u64> = Self::atomics_into_u64s(self.seen2);
         let mut keep_live_bits = if live_cands.is_empty() {
             Vec::new()
         } else {
@@ -1537,11 +1550,7 @@ impl<'a> NameDupeBuilder<'a> {
         };
 
         if !live_cands.is_empty() {
-            let seen1_words: Vec<u64> = self
-                .seen1
-                .into_iter()
-                .map(std::sync::atomic::AtomicU64::into_inner)
-                .collect();
+            let seen1_words: Vec<u64> = Self::atomics_into_u64s(self.seen1);
             let seen1_has = |c: u32| -> bool {
                 let u = c as usize;
                 seen1_words

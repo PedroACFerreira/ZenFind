@@ -301,6 +301,9 @@ impl MmapIndex {
     }
 
     pub fn open(path: &Path) -> io::Result<Self> {
+        if !cfg!(test) {
+            crate::ensure_query_thread_pool();
+        }
         let mmap = RawMmap::open(path)?;
         let bytes = mmap.bytes();
         let header = parse_and_verify_header(bytes)?;

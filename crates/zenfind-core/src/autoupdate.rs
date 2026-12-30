@@ -165,6 +165,28 @@ fn claim_autoupdate_slot(stamp: &Path, lock: &Path) -> bool {
     ok
 }
 
+#[cfg(target_os = "linux")]
+pub fn binary_has_linux_capabilities(path: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c"security.capability".as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        ) > 0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn binary_has_linux_capabilities(_path: &Path) -> bool {
+    false
+}
+
 fn spawn_autoupdate_inner(reap_in_background: bool) {
     if cfg!(test)
         || env::var_os("CI").is_some_and(|v| v == "true" || v == "1")
@@ -191,6 +213,20 @@ fn spawn_autoupdate_inner(reap_in_background: bool) {
         return;
     };
     if is_package_managed_binary(&zf_bin) {
+        return;
+    }
+    #[cfg(unix)]
+    if zf_bin
+        .parent()
+        .is_none_or(|dir| !crate::paths::is_access_ok(dir, libc::W_OK))
+    {
+        return;
+    }
+    if zf_bin
+        .parent()
+        .map(|dir| dir.join(format!("zenfindd{}", env::consts::EXE_SUFFIX)))
+        .is_some_and(|d| binary_has_linux_capabilities(&d))
+    {
         return;
     }
     let bin_s = zf_bin.to_string_lossy();

@@ -232,12 +232,14 @@ pub(crate) fn remove_restart_lease_files(index_path: &Path) {
     let _ = fs::remove_file(delta);
 }
 
-fn hash_root_devs(roots: &[RootMeta]) -> u64 {
-    let mut buf = Vec::with_capacity(roots.len() * 48);
+fn hash_live_root_mounts(roots: &[RootMeta]) -> u64 {
+    let mut buf = Vec::with_capacity(roots.len() * 56);
     for r in roots {
         buf.extend_from_slice(&(r.path.len() as u64).to_le_bytes());
         buf.extend_from_slice(r.path.as_bytes());
         buf.extend_from_slice(&r.dev_id.to_le_bytes());
+        let online_same_dev = r.dev_id != 0 && stat_dev(Path::new(&r.path)) == Some(r.dev_id);
+        buf.push(u8::from(online_same_dev));
     }
     zenfind_core::format::fx_checksum(&buf)
 }
@@ -451,10 +453,12 @@ pub(crate) fn write_restart_lease_at(
     }
     let (base, delta) = live.snapshot_state();
     if delta.has_lossy_paths
-        || base
+        || base.roots.is_empty()
+        || base.roots.iter().any(|r| r.dev_id == 0)
+        || !base
             .roots
             .iter()
-            .any(|r| r.dev_id == 0 || stat_dev(Path::new(&r.path)) != Some(r.dev_id))
+            .any(|r| stat_dev(Path::new(&r.path)) == Some(r.dev_id))
     {
         return false;
     }
@@ -470,7 +474,7 @@ pub(crate) fn write_restart_lease_at(
         boot_id,
         shutdown_unix_ms,
         index_checksum: base.header.checksum,
-        roots_dev_digest: hash_root_devs(&base.roots),
+        roots_dev_digest: hash_live_root_mounts(&base.roots),
         root_count: base.roots.len() as u32,
         flags: if has_delta { RESTART_FLAG_HAS_DELTA } else { 0 },
         checksum: 0,
@@ -530,11 +534,12 @@ pub(crate) fn consume_restart_lease_with(
     let base = live.snapshot_base();
     if meta.index_checksum != base.header.checksum
         || meta.root_count as usize != base.roots.len()
-        || meta.roots_dev_digest != hash_root_devs(&base.roots)
-        || base
+        || base.roots.iter().any(|r| r.dev_id == 0)
+        || meta.roots_dev_digest != hash_live_root_mounts(&base.roots)
+        || !base
             .roots
             .iter()
-            .any(|r| r.dev_id == 0 || stat_dev(Path::new(&r.path)) != Some(r.dev_id))
+            .any(|r| stat_dev(Path::new(&r.path)) == Some(r.dev_id))
     {
         return None;
     }
@@ -549,6 +554,9 @@ pub(crate) fn consume_restart_lease_with(
     let mut unverified_slow = Vec::new();
     for r in &base.roots {
         let p = PathBuf::from(&r.path);
+        if stat_dev(&p) != Some(r.dev_id) {
+            continue;
+        }
         let btrfs_clean =
             r.btrfs_transid > 0 && !live_dirty.contains(&p) && is_btrfs_clean(&p, r.btrfs_transid);
         if is_slow_mount(&p, &r.fstype) {
@@ -1179,5 +1187,93 @@ mod tests {
                 false,
             ));
         }
+    }
+
+    #[test]
+    fn restart_lease_preserves_offline_usb_drives_and_skips_recrawl() {
+        let dir = TestScratchDir::new("zfd-lease-usb", "unit");
+        let root_online = dir.join("online_nvme");
+        let root_usb = dir.join("offline_usb");
+        fs::create_dir_all(&root_online).unwrap();
+        fs::create_dir_all(&root_usb).unwrap();
+        fs::write(root_online.join("keep.rs"), b"fn main() {}").unwrap();
+        fs::write(root_usb.join("usb_doc.pdf"), b"pdf").unwrap();
+
+        let mut scanned = {
+            let _guard = EXCLUDES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            zenfind_core::scanner::set_cli_excludes(&[]);
+            zenfind_core::scanner::scan_roots(&[root_online.clone(), root_usb.clone()], &[], None)
+                .unwrap()
+        };
+        let canon_online = PathBuf::from(&scanned[0].meta.path);
+        scanned[0].meta.btrfs_transid = 42;
+        let idx_path = dir.join("index.zfn");
+        let mmap = zenfind_core::index::build_and_write_index(scanned, &idx_path).unwrap();
+
+        // Simulate unplugging the external USB drive (`stat_dev` fails or changes to parent mount).
+        fs::remove_dir_all(&root_usb).unwrap();
+
+        let live = Arc::new(LiveIndex::new(mmap));
+        let mut watcher = LiveWatcher::start(vec![canon_online.clone()], Arc::clone(&live), true);
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !watcher.is_armed() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Case 1: Clean restart with offline USB drive and clean Btrfs online drive -> ZERO roots crawled!
+        let boot = [0xAB; 16];
+        assert!(write_restart_lease_at(
+            &idx_path, &live, &watcher, boot, 50_000
+        ));
+        let live_clean = LiveIndex::new(MmapIndex::open(&idx_path).unwrap());
+        let (dirty_fast_clean, unverified_slow_clean) = consume_restart_lease_with(
+            &idx_path,
+            &live_clean,
+            Some(boot),
+            50_500,
+            |_, _| false,
+            |p, _| p == canon_online,
+        )
+        .expect("clean restart lease must succeed with offline preserved USB drive");
+        assert!(dirty_fast_clean.is_empty(), "{dirty_fast_clean:?}");
+        assert!(
+            unverified_slow_clean.is_empty(),
+            "{unverified_slow_clean:?}"
+        );
+
+        // Case 2: Restart with live delta on online drive -> replays delta & never touches offline USB drive!
+        let added = canon_online.join("delta_added.rs");
+        fs::write(&added, b"pub fn x() {}").unwrap();
+        live.upsert_path(&added);
+        assert!(write_restart_lease_at(
+            &idx_path, &live, &watcher, boot, 51_000
+        ));
+        watcher.stop();
+
+        let live2 = LiveIndex::new(MmapIndex::open(&idx_path).unwrap());
+        let consumed = consume_restart_lease_with(
+            &idx_path,
+            &live2,
+            Some(boot),
+            51_500,
+            |_, _| false,
+            |p, _| p == canon_online,
+        );
+        let (dirty_fast, unverified_slow) =
+            consumed.expect("restart lease must succeed even when preserved USB roots are offline");
+        assert_eq!(dirty_fast, vec![canon_online]);
+        assert!(unverified_slow.is_empty(), "{unverified_slow:?}");
+        let hits = execute_live_search(
+            &live2,
+            &ParsedQuery::parse("usb_doc.pdf"),
+            &SearchOptions::default(),
+        );
+        assert_eq!(hits.total_matches, 1);
+        let delta_hits = execute_live_search(
+            &live2,
+            &ParsedQuery::parse("delta_added.rs"),
+            &SearchOptions::default(),
+        );
+        assert_eq!(delta_hits.total_matches, 1);
     }
 }

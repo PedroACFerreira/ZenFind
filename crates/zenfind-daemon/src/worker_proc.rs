@@ -63,7 +63,7 @@ pub(crate) fn compute_background_build_threads(
     if force_single {
         return 1;
     }
-    if loadavg_1m.is_some_and(|l| l >= (cpus as f64) * 0.5) {
+    if loadavg_1m.is_some_and(|l| l >= (cpus as f64) * 0.25) {
         return if zero_queries { 1 } else { 2 }.min(cpus);
     }
     (if low_ram { 4 } else { 6 }).min(cpus)
@@ -150,12 +150,12 @@ fn run_worker_bounded(
                 "build worker interrupted by daemon shutdown",
             ));
         }
-        let progress = worker_progress(&child);
-        let (read, cpu) = progress.unwrap_or_default();
-        let idle_ticks = last_progress.elapsed().as_secs() / IDLE_SECS_PER_CPU_TICK;
-        if progress.is_none() || read > last_read || cpu.saturating_sub(last_cpu) > idle_ticks {
-            last_progress = Instant::now();
-            (last_read, last_cpu) = (read.max(last_read), cpu.max(last_cpu));
+        if let Some((read, cpu)) = worker_progress(&child) {
+            let idle_ticks = last_progress.elapsed().as_secs() / IDLE_SECS_PER_CPU_TICK;
+            if read > last_read || cpu.saturating_sub(last_cpu) > idle_ticks {
+                last_progress = Instant::now();
+                (last_read, last_cpu) = (read.max(last_read), cpu.max(last_cpu));
+            }
         }
         if last_progress.elapsed() >= limit {
             break;

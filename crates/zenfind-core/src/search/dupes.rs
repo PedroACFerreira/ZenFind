@@ -657,6 +657,11 @@ pub(crate) fn try_eval_unfiltered_name_dupe(
     }
     let top = name_dupe_top(base, sort, match_case);
     // Any duplicate not in `first` comes after all of `first`.
+    let entries = base.entries();
+    let ec = entries.len() as u32;
+    if top.first.iter().any(|&id| id >= ec) {
+        return None;
+    }
     let complete = top.first.len() as u64 >= top.total;
     if delta.alive_count == 0 && !delta.has_deletions() {
         let out: Vec<u32> = top.first.iter().copied().take(take_cap).collect();
@@ -674,7 +679,6 @@ pub(crate) fn try_eval_unfiltered_name_dupe(
         return Some((total, Vec::new()));
     }
 
-    let entries = base.entries();
     let mut out: Vec<u32> = top
         .first
         .iter()
@@ -948,7 +952,10 @@ pub(crate) fn try_eval_unfiltered_col_dupe(
             );
             return Some((total, out));
         }
-        if let Some(top) = col.top_for(sort, negated) {
+        if let Some(top) = col
+            .top_for(sort, negated)
+            .filter(|s| s.iter().all(|&id| (id as usize) < ec))
+        {
             let complete = top.len() as u64 >= total;
             if complete || top.len() >= take_cap {
                 return Some((total, top[..take_cap.min(top.len())].to_vec()));
@@ -990,7 +997,10 @@ pub(crate) fn try_eval_unfiltered_col_dupe(
                 take_cap,
                 keep_stored,
             )
-        } else if let Some(top) = col.top_for(sort, false) {
+        } else if let Some(top) = col
+            .top_for(sort, false)
+            .filter(|s| s.iter().all(|&id| (id as usize) < ec))
+        {
             let v: Vec<u32> = top
                 .iter()
                 .copied()

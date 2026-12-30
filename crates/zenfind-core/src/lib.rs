@@ -472,6 +472,76 @@ pub fn worker_threads() -> usize {
     worker_threads_for(cpus, system_ram_mib())
 }
 
+/// Physical CPU cores available to this process (avoiding SMT hyperthread contention on
+/// memory-bandwidth-bound index scans).
+pub fn physical_cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if logical <= 2 {
+            return logical.max(1);
+        }
+        #[cfg(target_os = "linux")]
+        let detected = (|| -> Option<usize> {
+            let rd = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
+            let mut reps = std::collections::BTreeSet::new();
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let Some(s) = name.to_str().and_then(|s| s.strip_prefix("cpu")) else {
+                    continue;
+                };
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                if let Ok(list) =
+                    std::fs::read_to_string(ent.path().join("topology/thread_siblings_list"))
+                {
+                    let first = list
+                        .trim()
+                        .split([',', '-'])
+                        .next()
+                        .and_then(|tok| tok.parse::<usize>().ok());
+                    if let Some(id) = first {
+                        reps.insert(id);
+                    }
+                }
+            }
+            (!reps.is_empty()).then(|| reps.len().min(logical))
+        })();
+        #[cfg(target_os = "macos")]
+        let detected = {
+            let mut val: u64 = 0;
+            let mut len = std::mem::size_of::<u64>();
+            let rc = unsafe {
+                libc::sysctlbyname(
+                    c"hw.physicalcpu".as_ptr(),
+                    (&raw mut val).cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            (rc == 0 && val > 0).then_some((val as usize).min(logical))
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let detected: Option<usize> = None;
+        detected.unwrap_or(logical).clamp(2, logical)
+    })
+}
+
+/// Default Rayon thread count for interactive search queries: physical cores capped at 12,
+/// eliminating 2-3x SMT spin/cache-line CPU burn on 16-32 thread desktops with zero latency loss.
+pub fn query_worker_threads() -> usize {
+    worker_threads_for(physical_cores().min(12), system_ram_mib())
+}
+
+/// Lazily configure the global Rayon pool to [`query_worker_threads`] + lean 512 KiB stacks
+/// when opening a local `MmapIndex` outside `zenfindd` (no-op if already configured).
+pub fn ensure_query_thread_pool() {
+    static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INIT.get_or_init(|| configure_thread_pool(query_worker_threads()));
+}
+
 /// Threshold (`20 GiB`) covering physical 8 GB / 12 GB / 16 GB RAM machines
 /// (a physical 16 GB host reports ~15.1–15.9 GiB `MemTotal` after BIOS/iGPU carve-out).
 pub const LOW_RAM_THRESHOLD_MIB: usize = 20 * 1024;

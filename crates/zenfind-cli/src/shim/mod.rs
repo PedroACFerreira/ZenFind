@@ -565,7 +565,7 @@ pub(super) fn base_name(path: &[u8]) -> &[u8] {
 }
 
 pub(super) fn any_of(globs: &[String]) -> String {
-    if globs.is_empty() || globs.len() > 8 || globs.iter().any(|g| is_trivial_pattern(g)) {
+    if globs.is_empty() || globs.len() > 32 || globs.iter().any(|g| is_trivial_pattern(g)) {
         return String::new();
     }
     let terms: Vec<String> = globs.iter().map(|g| format!("glob:\"{g}\"")).collect();

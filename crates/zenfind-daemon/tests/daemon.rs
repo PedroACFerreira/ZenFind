@@ -699,6 +699,7 @@ fn graceful_restart_lease_replays_delta_and_skips_slow_root_recrawl() {
             rbuf.extend_from_slice(&(r.path.len() as u64).to_le_bytes());
             rbuf.extend_from_slice(r.path.as_bytes());
             rbuf.extend_from_slice(&r.dev_id.to_le_bytes());
+            rbuf.push(1);
         }
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
