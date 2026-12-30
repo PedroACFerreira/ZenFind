@@ -286,7 +286,7 @@ impl Watch {
                     if target.stop.load(Ordering::Acquire) {
                         break;
                     }
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, 1);
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, 1);
                 }
 
                 FSEventStreamStop(stream);
@@ -407,9 +407,7 @@ extern "C" fn report(
         }
         if ev_flags & (LOST_OR_ROOT_FLAGS | MOUNT_OR_UNMOUNT) != 0 {
             let ancestor_roots = target.roots_covered_by_ancestor(reported);
-            let mapped = (ev_flags & LOST_OR_ROOT_FLAGS != 0)
-                .then(|| target.index_path(reported))
-                .flatten();
+            let mapped = target.index_path(reported);
             if !ancestor_roots.is_empty() || mapped.is_some() {
                 for root in &ancestor_roots {
                     events.push((root.clone(), change::LOST));

@@ -133,7 +133,8 @@ fn run_worker_bounded(
         .map_or(WORKER_STALL_LIMIT, Duration::from_secs);
     let mut child = cmd.spawn()?;
     let started = Instant::now();
-    let (mut last_progress, mut last_read, mut last_cpu) = (started, 0u64, 0u64);
+    let (mut last_progress, mut last_sample, mut last_read, mut last_cpu) =
+        (started, None::<Instant>, 0u64, 0u64);
     loop {
         if let Some(status) = child.try_wait()? {
             return Ok(status);
@@ -150,11 +151,14 @@ fn run_worker_bounded(
                 "build worker interrupted by daemon shutdown",
             ));
         }
-        if let Some((read, cpu)) = worker_progress(&child) {
-            let idle_ticks = last_progress.elapsed().as_secs() / IDLE_SECS_PER_CPU_TICK;
-            if read > last_read || cpu.saturating_sub(last_cpu) > idle_ticks {
-                last_progress = Instant::now();
-                (last_read, last_cpu) = (read.max(last_read), cpu.max(last_cpu));
+        if last_sample.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            last_sample = Some(Instant::now());
+            if let Some((read, cpu)) = worker_progress(&child) {
+                let idle_ticks = last_progress.elapsed().as_secs() / IDLE_SECS_PER_CPU_TICK;
+                if read > last_read || cpu.saturating_sub(last_cpu) > idle_ticks {
+                    last_progress = Instant::now();
+                    (last_read, last_cpu) = (read.max(last_read), cpu.max(last_cpu));
+                }
             }
         }
         if last_progress.elapsed() >= limit {

@@ -246,7 +246,11 @@ fn plocate_matches_entry(plan: &PlocatePlan, full_path: &[u8]) -> bool {
 }
 
 pub(super) fn run_plocate(plan: &PlocatePlan, sink: &mut Sink) -> Result<i32, Stop> {
-    let field = if plan.basename_only { "lit" } else { "path" };
+    let field = if plan.basename_only {
+        "lit"
+    } else {
+        "path:lit"
+    };
     let mut exact = !plan.existing_only && plan.regex_mode.is_none();
     let mut literals: Vec<String> = Vec::new();
     for pat in &plan.patterns {

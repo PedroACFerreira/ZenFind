@@ -122,13 +122,16 @@ pub fn set_autoupdate_mode(mode: &str) -> Result<String, String> {
     }
 }
 
+fn is_autoupdate_stamp_fresh(stamp: &Path) -> bool {
+    fs::metadata(stamp)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < AUTOUPDATE_INTERVAL)
+}
+
 fn claim_autoupdate_slot(stamp: &Path, lock: &Path) -> bool {
-    if let Ok(meta) = fs::metadata(stamp)
-        && let Ok(modified) = meta.modified()
-        && modified
-            .elapsed()
-            .is_ok_and(|age| age < AUTOUPDATE_INTERVAL)
-    {
+    if is_autoupdate_stamp_fresh(stamp) {
         return false;
     }
     if let Some(parent) = lock.parent() {
@@ -156,6 +159,11 @@ fn claim_autoupdate_slot(stamp: &Path, lock: &Path) -> bool {
     };
     let _ = writeln!(lf, "{}", std::process::id());
     drop(lf);
+
+    if is_autoupdate_stamp_fresh(stamp) {
+        let _ = fs::remove_file(lock);
+        return false;
+    }
 
     let now_secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

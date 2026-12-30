@@ -122,6 +122,11 @@ pub(crate) struct ZeroQueryUpkeep {
     pub(crate) force_single_thread: bool,
 }
 
+#[inline]
+pub(crate) fn effective_reconcile_due(upkeep: ZeroQueryUpkeep, reconcile_ready: bool) -> bool {
+    upkeep.reconcile_due || (upkeep.periodic_candidate && reconcile_ready)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decide_zero_query_upkeep(
     base_entry_count: usize,
@@ -361,6 +366,17 @@ pub(crate) fn evaluate_periodic_upkeep(
         return (false, false);
     }
 
+    struct BtrfsCleanEntry {
+        dev_id: u64,
+        transid: u64,
+        path_sig: u64,
+        at: std::time::Instant,
+        clean: bool,
+    }
+    static BTRFS_CLEAN_MEMO: std::sync::Mutex<Vec<BtrfsCleanEntry>> =
+        std::sync::Mutex::new(Vec::new());
+    const BTRFS_CLEAN_TTL: Duration = Duration::from_secs(60);
+
     let base = live.snapshot_base();
     let live_dirty = live.dirty_roots(&[]);
     let mut memo_dev: Vec<(u64, u64, bool)> = Vec::new();
@@ -375,9 +391,34 @@ pub(crate) fn evaluate_periodic_upkeep(
         {
             return cached;
         }
+        let path_sig = zenfind_core::format::fx_checksum(r.path.as_bytes());
+        if r.dev_id != 0
+            && let Ok(mut g) = BTRFS_CLEAN_MEMO.lock()
+        {
+            g.retain(|e| e.at.elapsed() < BTRFS_CLEAN_TTL);
+            if let Some(e) = g.iter().find(|e| {
+                e.dev_id == r.dev_id && e.transid == r.btrfs_transid && e.path_sig == path_sig
+            }) {
+                let cached = e.clean;
+                memo_dev.push((r.dev_id, r.btrfs_transid, cached));
+                return cached;
+            }
+        }
         let clean = is_btrfs_gen_unchanged(p, r.btrfs_transid);
         if r.dev_id != 0 {
             memo_dev.push((r.dev_id, r.btrfs_transid, clean));
+            if let Ok(mut g) = BTRFS_CLEAN_MEMO.lock() {
+                if g.len() >= 32 {
+                    g.remove(0);
+                }
+                g.push(BtrfsCleanEntry {
+                    dev_id: r.dev_id,
+                    transid: r.btrfs_transid,
+                    path_sig,
+                    at: std::time::Instant::now(),
+                    clean,
+                });
+            }
         }
         clean
     };
@@ -438,20 +479,39 @@ pub(crate) fn write_restart_lease_at(
     boot_id: [u8; 16],
     shutdown_unix_ms: u64,
 ) -> bool {
-    let watcher_ok = |w: &LiveWatcher| {
-        w.is_armed()
-            && !w.info().needs_reconcile
-            && !w.is_blind()
-            && w.unmounted_roots_snapshot().is_empty()
+    let deepest_root_is_offline = |p: &Path, roots: &[RootMeta]| -> bool {
+        roots
+            .iter()
+            .filter(|r| p.starts_with(&r.path))
+            .max_by_key(|r| r.path.len())
+            .is_some_and(|r| r.dev_id == 0 || stat_dev(Path::new(&r.path)) != Some(r.dev_id))
     };
-    if !watcher_ok(w) {
+    let only_offline_roots = |paths: &[PathBuf], roots: &[RootMeta]| -> bool {
+        !paths.is_empty() && paths.iter().all(|p| deepest_root_is_offline(p, roots))
+    };
+    let watcher_ok = |w: &LiveWatcher, roots: &[RootMeta]| -> bool {
+        if !w.is_armed() || w.is_blind() {
+            return false;
+        }
+        let unmounted = w.unmounted_roots_snapshot();
+        if !unmounted.is_empty() && !only_offline_roots(&unmounted, roots) {
+            return false;
+        }
+        if w.info().needs_reconcile && !only_offline_roots(&w.dirty_subtrees_snapshot(), roots) {
+            return false;
+        }
+        true
+    };
+    let pre_base = live.snapshot_base();
+    if !watcher_ok(w, &pre_base.roots) {
         return false;
     }
+    drop(pre_base);
     let _ = w.sync();
-    if !watcher_ok(w) {
+    let (base, delta) = live.snapshot_state();
+    if !watcher_ok(w, &base.roots) {
         return false;
     }
-    let (base, delta) = live.snapshot_state();
     if delta.has_lossy_paths
         || base.roots.is_empty()
         || base.roots.iter().any(|r| r.dev_id == 0)
@@ -1044,6 +1104,8 @@ mod tests {
             Duration::from_secs(3_600),
         );
         assert!(u_wake.compact_due && u_wake.reconcile_due && u_wake.periodic_candidate);
+        assert!(!effective_reconcile_due(u0, true));
+        assert!(effective_reconcile_due(u_wake, true));
     }
 
     #[test]
@@ -1206,19 +1268,31 @@ mod tests {
                 .unwrap()
         };
         let canon_online = PathBuf::from(&scanned[0].meta.path);
+        let canon_usb = PathBuf::from(&scanned[1].meta.path);
         scanned[0].meta.btrfs_transid = 42;
         let idx_path = dir.join("index.zfn");
         let mmap = zenfind_core::index::build_and_write_index(scanned, &idx_path).unwrap();
 
+        let live = Arc::new(LiveIndex::new(mmap));
+        // Pending delta edits on the USB drive BEFORE unplugging must NOT count as actionable online dirty!
+        let usb_live = canon_usb.join("usb_pending.txt");
+        fs::write(&usb_live, b"pending").unwrap();
+        live.upsert_path(&usb_live);
+        assert!(live.delta_dirty_count() > 0);
+
         // Simulate unplugging the external USB drive (`stat_dev` fails or changes to parent mount).
         fs::remove_dir_all(&root_usb).unwrap();
+        let offline_list = vec![canon_usb.to_string_lossy().into_owned()];
+        assert_eq!(live.delta_dirty_count_excluding(&offline_list), 0);
 
-        let live = Arc::new(LiveIndex::new(mmap));
         let mut watcher = LiveWatcher::start(vec![canon_online.clone()], Arc::clone(&live), true);
         let dl = Instant::now() + Duration::from_secs(5);
         while !watcher.is_armed() && Instant::now() < dl {
             thread::sleep(Duration::from_millis(10));
         }
+        // Reproduce macOS/Windows `poller.round()` + Linux `IN_UNMOUNT` marking the offline root dirty!
+        watcher.mark_dirty_root(&canon_usb);
+        watcher.request_reconcile();
 
         // Case 1: Clean restart with offline USB drive and clean Btrfs online drive -> ZERO roots crawled!
         let boot = [0xAB; 16];

@@ -1015,6 +1015,93 @@ impl DeltaOverlay {
             + self.deleted_ranges.len() * 16
     }
 
+    /// Actionable dirty count excluding delta changes belonging to currently offline roots.
+    pub fn dirty_count_excluding_roots(
+        &self,
+        roots: &[crate::format::RootMeta],
+        base_entry_count: u32,
+        excluded: &[String],
+    ) -> usize {
+        if excluded.is_empty() || roots.is_empty() || self.dirty_count() == 0 {
+            return self.dirty_count();
+        }
+        let excluded_flags: Vec<bool> = roots
+            .iter()
+            .map(|r| excluded.iter().any(|ex| ex == &r.path))
+            .collect();
+        if !excluded_flags.iter().any(|&b| b) {
+            return self.dirty_count();
+        }
+        if excluded_flags.iter().all(|&b| b) {
+            return 0;
+        }
+        let mut singles_online = 0usize;
+        let mut ranges_online = 0usize;
+        for (ri, r) in roots.iter().enumerate() {
+            if excluded_flags[ri] {
+                continue;
+            }
+            let lo = r.entry_id;
+            let hi = roots
+                .get(ri + 1)
+                .map_or(base_entry_count, |nr| nr.entry_id)
+                .max(lo);
+            if lo >= hi {
+                continue;
+            }
+            ranges_online += self.deleted_ranges.partition_point(|&(s, _)| s < hi)
+                - self.deleted_ranges.partition_point(|&(s, _)| s < lo);
+            if self.deleted_bits.is_empty() {
+                singles_online += self.deleted_singles.partition_point(|&id| id < hi)
+                    - self.deleted_singles.partition_point(|&id| id < lo);
+            } else {
+                let end = hi.min((self.deleted_bits.len() * 64) as u32);
+                if lo < end {
+                    let w0 = (lo as usize) >> 6;
+                    let w1 = ((end - 1) as usize) >> 6;
+                    for wi in w0..=w1 {
+                        let mut bits = self.deleted_bits[wi];
+                        if wi == w0 {
+                            bits &= u64::MAX << (lo & 63);
+                        }
+                        if wi == w1 {
+                            bits &= u64::MAX >> (63 - ((end - 1) & 63));
+                        }
+                        while bits != 0 {
+                            let id = (wi * 64 + bits.trailing_zeros() as usize) as u32;
+                            if !self.is_subtree_deleted(id) {
+                                singles_online += 1;
+                            }
+                            bits &= bits - 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut alive_online = 0usize;
+        let mut shadowed_online = 0usize;
+        let mut pmo_online = 0usize;
+        for le in &self.added {
+            if !le.alive {
+                continue;
+            }
+            if super::deepest_root_idx_for_str(roots, &le.full_path)
+                .is_some_and(|ri| excluded_flags[ri])
+            {
+                continue;
+            }
+            alive_online += 1;
+            if (le.ext_raw & EXT_FLAG_SHADOWS_BASE) != 0 {
+                shadowed_online += 1;
+            }
+            if le.is_dir && (le.ext_raw & EXT_FLAG_PARENT_MTIME_ONLY) != 0 {
+                pmo_online += 1;
+            }
+        }
+        (singles_online + alive_online).saturating_sub(shadowed_online + pmo_online)
+            + ranges_online * 16
+    }
+
     /// Stream this overlay directly to `path` bound to `base`'s header identity without
     /// allocating a `String` or `DeltaLiveRecord` per live row.
     pub fn write_to_file_for_base(&self, base: &MmapIndex, path: &Path) -> io::Result<()> {

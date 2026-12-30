@@ -15,10 +15,10 @@ use std::time::{Duration, Instant};
 use crate::lease::{
     COMPACT_DIRTY, NOOP_RECONCILE_GAP, RESCAN_URGENT_GAP, compact_min_gap, compact_threshold,
     compact_urgent, consume_restart_lease_with, current_boot_id, decide_zero_query_upkeep,
-    evaluate_periodic_upkeep, index_contains_any_configured_exclude, is_btrfs_gen_unchanged,
-    is_compact_due, now_unix_ms, plan_non_explicit_crawl, read_excludes_fingerprint,
-    remove_restart_lease_files, rescan_min_gap, sweep_stale_temp_files, write_excludes_fingerprint,
-    write_restart_lease_at,
+    effective_reconcile_due, evaluate_periodic_upkeep, index_contains_any_configured_exclude,
+    is_btrfs_gen_unchanged, is_compact_due, now_unix_ms, plan_non_explicit_crawl,
+    read_excludes_fingerprint, remove_restart_lease_files, rescan_min_gap, sweep_stale_temp_files,
+    write_excludes_fingerprint, write_restart_lease_at,
 };
 use crate::stats_cache::{StatsCache, StatsQuestion};
 use crate::worker_proc::{
@@ -154,8 +154,8 @@ impl Drop for WakeFlagGuard {
 struct CounterGuard<'a>(&'a AtomicUsize, bool);
 impl Drop for CounterGuard<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-        if self.1 {
+        let prev = self.0.fetch_sub(1, Ordering::AcqRel);
+        if self.1 && prev == 1 {
             wake_daemon();
         }
     }
@@ -808,41 +808,114 @@ fn main() -> io::Result<()> {
     let max_burst_workers: usize = if low_ram { 2 } else { 6 };
     let base_rss_cap_kib: u64 = if low_ram { 48 * 1024 } else { 96 * 1024 };
     let trim_periodic_dur = Duration::from_secs(if low_ram { 15 } else { 30 });
+    let fast_cold_trim_secs: u64 = if low_ram {
+        2
+    } else if zenfind_core::system_ram_mib() >= 16 * 1024 {
+        60
+    } else {
+        5
+    };
 
     while !ctx.shutdown.load(Ordering::Acquire) && !SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
-        let (needs_reconcile_pre, armed_pre, cap_hit_pre, _, _) = watcher
-            .read()
-            .ok()
-            .and_then(|wg| wg.as_ref().map(LiveWatcher::status_flags))
-            .unwrap_or((false, false, false, false, false));
-        let has_offline = ctx.track.offline_roots.lock().is_ok_and(|g| !g.is_empty());
+        let (needs_reconcile_pre, armed_pre, cap_hit_pre, _, is_blind_pre, has_unmounted_pre) =
+            watcher
+                .read()
+                .ok()
+                .and_then(|wg| {
+                    wg.as_ref().map(|w| {
+                        let (nr, ar, ch, sk, bl) = w.status_flags();
+                        (nr, ar, ch, sk, bl, !w.unmounted_roots_snapshot().is_empty())
+                    })
+                })
+                .unwrap_or((false, false, false, false, false, false));
+        let offline_pre: Vec<String> = ctx
+            .track
+            .offline_roots
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let has_offline = !offline_pre.is_empty();
         let cur_compact_dirty = compact_threshold(live.snapshot_base().entry_count());
         let storm_quiet = ctx.track.storm_hibernating.load(Ordering::Acquire)
             && ctx.track.queries_since_rebuild.load(Ordering::Acquire) == 0
             && !ctx.track.mount_returned.load(Ordering::Acquire);
-        let poll_timeout_ms = if wake_fd < 0
-            || !armed_pre
-            || (needs_reconcile_pre && !storm_quiet)
-            || ctx.indexing.load(Ordering::Acquire)
-            || ctx.track.dirty_heap.load(Ordering::Relaxed)
-            || ctx.track.pages_hot.load(Ordering::Relaxed)
-            || (low_ram && !deep_idle_trimmed)
-            || has_offline
-        {
+        let poll_timeout_ms = if wake_fd < 0 || !armed_pre || ctx.indexing.load(Ordering::Acquire) {
             1_000
-        } else if storm_quiet {
-            300_000
-        } else if cap_hit_pre {
-            30_000
         } else {
-            let dirty = live.delta_dirty_count();
-            if dirty >= cur_compact_dirty / 2 {
+            let dirty = live.delta_dirty_count_excluding(&offline_pre);
+            let mut timeout_ms: u64 = if storm_quiet {
+                300_000
+            } else if cap_hit_pre || dirty >= cur_compact_dirty / 2 {
                 30_000
             } else if dirty > 0 {
                 60_000
             } else {
                 300_000
+            };
+            let now_sec_pre = ctx.started.elapsed().as_secs();
+            let idle_sec_pre =
+                now_sec_pre.saturating_sub(ctx.track.last_mmap_sec.load(Ordering::Relaxed));
+            let heavy_idle_pre =
+                now_sec_pre.saturating_sub(ctx.track.last_heavy_sec.load(Ordering::Relaxed));
+            if has_offline {
+                let rem = Duration::from_secs(5)
+                    .saturating_sub(last_offline_probe.elapsed())
+                    .as_millis() as u64;
+                timeout_ms = timeout_ms.min(rem.max(250));
             }
+            if ctx.track.dirty_heap.load(Ordering::Relaxed) {
+                let rem = 5u64.saturating_sub(heavy_idle_pre) * 1_000;
+                timeout_ms = timeout_ms.min(rem.max(1_000));
+            }
+            if ctx.track.pages_hot.load(Ordering::Relaxed) {
+                let idle_rem = fast_cold_trim_secs.saturating_sub(heavy_idle_pre) * 1_000;
+                let gate_rem = Duration::from_secs(5)
+                    .saturating_sub(last_page_trim.elapsed())
+                    .as_millis() as u64;
+                let cold_due = idle_rem.max(gate_rem);
+                let periodic_due = trim_periodic_dur
+                    .saturating_sub(last_page_trim.elapsed())
+                    .as_millis() as u64;
+                timeout_ms = timeout_ms.min(cold_due.min(periodic_due).max(1_000));
+            }
+            if low_ram && !deep_idle_trimmed {
+                let rem = 120u64.saturating_sub(idle_sec_pre) * 1_000;
+                timeout_ms = timeout_ms.min(rem.max(1_000));
+            }
+            if needs_reconcile_pre && !storm_quiet {
+                let now_ms_pre = ctx.track.now_ms();
+                let last_fail_pre = ctx.track.last_failed_ms.load(Ordering::Acquire);
+                let backoff_rem = if last_fail_pre == 0 {
+                    0
+                } else {
+                    ctx.track
+                        .retry_backoff_ms()
+                        .saturating_sub(now_ms_pre.saturating_sub(last_fail_pre))
+                };
+                let pending_pre = ctx.track.pending_followup.load(Ordering::Acquire);
+                let last_noop_pre = ctx.track.last_noop_ms.load(Ordering::Acquire);
+                let noop_rem = if last_noop_pre == 0 || pending_pre {
+                    0
+                } else {
+                    (NOOP_RECONCILE_GAP.as_millis() as u64)
+                        .saturating_sub(now_ms_pre.saturating_sub(last_noop_pre))
+                };
+                let last_crawl_pre = ctx.track.last_crawl_ms.load(Ordering::Acquire);
+                let crawl_gap_ms = if has_unmounted_pre || pending_pre {
+                    0
+                } else if is_blind_pre {
+                    RESCAN_URGENT_GAP.as_millis() as u64
+                } else {
+                    rescan_min_gap().as_millis() as u64
+                };
+                let crawl_rem = if last_crawl_pre == 0 {
+                    0
+                } else {
+                    crawl_gap_ms.saturating_sub(now_ms_pre.saturating_sub(last_crawl_pre))
+                };
+                timeout_ms = timeout_ms.min(backoff_rem.max(noop_rem).max(crawl_rem).max(1_000));
+            }
+            timeout_ms
         };
 
         let until = Instant::now() + Duration::from_millis(poll_timeout_ms);
@@ -950,8 +1023,7 @@ fn main() -> io::Result<()> {
         if pages_hot || idle_sec < 120 {
             deep_idle_trimmed = false;
         }
-        if cfg!(all(target_os = "linux", target_env = "gnu"))
-            && ctx.track.dirty_heap.load(Ordering::Relaxed)
+        if ctx.track.dirty_heap.load(Ordering::Relaxed)
             && no_inflight
             && !now_indexing
             && heavy_idle_sec >= 5
@@ -959,13 +1031,6 @@ fn main() -> io::Result<()> {
             ctx.track.dirty_heap.store(false, Ordering::Relaxed);
             trim_heap();
         }
-        let fast_cold_trim_secs = if low_ram {
-            2
-        } else if zenfind_core::system_ram_mib() >= 16 * 1024 {
-            60
-        } else {
-            5
-        };
         if pages_hot && armed && !now_indexing {
             let idle_trim_ready = no_inflight
                 && heavy_idle_sec >= fast_cold_trim_secs
@@ -1061,13 +1126,13 @@ fn main() -> io::Result<()> {
             || pending_followup
             || last_noop_ms == 0
             || Duration::from_millis(now_ms.saturating_sub(last_noop_ms)) >= NOOP_RECONCILE_GAP;
-        let reconcile_due = (needs_reconcile || periodic_candidate || excludes_changed)
-            && reconcile_gap_ok
+        let reconcile_ready = reconcile_gap_ok
             && noop_gap_ok
             && (armed || (!early_rescan_done && ctx.started.elapsed() >= ARM_PATIENCE));
+        let watcher_reconcile_due = (needs_reconcile || excludes_changed) && reconcile_ready;
 
         let mut compact_due = false;
-        let cur_dirty = live.delta_dirty_count();
+        let cur_dirty = live.delta_dirty_count_excluding(&offline_snapshot);
         if last_compact_check.elapsed() >= Duration::from_secs(60) || cur_dirty >= cur_compact_dirty
         {
             last_compact_check = Instant::now();
@@ -1111,13 +1176,13 @@ fn main() -> io::Result<()> {
             is_blind_now,
             periodic_candidate,
             compact_due,
-            reconcile_due,
+            watcher_reconcile_due,
             elapsed_since_last_ok,
         );
         if q_count == 0
             && (upkeep.enter_storm_hibernation
                 || upkeep.compact_due != compact_due
-                || upkeep.reconcile_due != reconcile_due
+                || upkeep.reconcile_due != watcher_reconcile_due
                 || upkeep.periodic_candidate != periodic_candidate)
         {
             q_count = ctx.track.queries_since_rebuild.load(Ordering::SeqCst);
@@ -1133,7 +1198,7 @@ fn main() -> io::Result<()> {
                     is_blind_now,
                     periodic_candidate,
                     compact_due,
-                    reconcile_due,
+                    watcher_reconcile_due,
                     elapsed_since_last_ok,
                 );
             }
@@ -1169,12 +1234,12 @@ fn main() -> io::Result<()> {
                     is_blind_now,
                     periodic_candidate,
                     compact_due,
-                    reconcile_due,
+                    watcher_reconcile_due,
                     elapsed_since_last_ok,
                 );
             }
         }
-        let reconcile_due = upkeep.reconcile_due;
+        let reconcile_due = effective_reconcile_due(upkeep, reconcile_ready);
         let compact_due = upkeep.compact_due;
 
         if (reconcile_due || compact_due) && !ctx.indexing.swap(true, Ordering::AcqRel) {
@@ -1606,6 +1671,9 @@ impl ServerCtx {
                             c.live.abort_rebuild();
                             let now = c.track.now_ms();
                             c.track.last_noop_ms.store(now, Ordering::Release);
+                            if job.compact_reason {
+                                c.track.last_rebuild_ms.store(now, Ordering::Release);
+                            }
                             c.track.reset_failures();
                             return;
                         }
@@ -1851,21 +1919,27 @@ impl ServerCtx {
                     after.sort();
 
                     let all_preserved = worker_res.manifest_preserved.unwrap_or(offline_roots);
-                    let crawled_roots: Vec<PathBuf> = if in_memory_compact {
-                        Vec::new()
-                    } else {
-                        new_mmap
-                            .roots
-                            .iter()
-                            .filter(|nr| {
-                                let pb = PathBuf::from(&nr.path);
-                                !all_preserved.contains(&pb)
-                                    && !worker_res.failed_roots.contains(&pb)
-                                    && nr.scanned_unix_sec >= build_start_unix_sec
-                            })
-                            .map(|nr| PathBuf::from(&nr.path))
-                            .collect()
-                    };
+                    let crawled_roots: Vec<PathBuf> = new_mmap
+                        .roots
+                        .iter()
+                        .filter(|nr| {
+                            let pb = PathBuf::from(&nr.path);
+                            if all_preserved.contains(&pb) || worker_res.failed_roots.contains(&pb)
+                            {
+                                return false;
+                            }
+                            if in_memory_compact {
+                                prev_base
+                                    .roots
+                                    .iter()
+                                    .find(|pr| pr.path == nr.path)
+                                    .is_none_or(|pr| nr.scanned_unix_sec > pr.scanned_unix_sec)
+                            } else {
+                                nr.scanned_unix_sec >= build_start_unix_sec
+                            }
+                        })
+                        .map(|nr| PathBuf::from(&nr.path))
+                        .collect();
                     let crawled_any = detect_crawled_any(
                         in_memory_compact,
                         &prev_base.roots,

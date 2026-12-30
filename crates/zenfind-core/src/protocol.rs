@@ -628,7 +628,8 @@ fn write_two_slices_before(
 
 /// Answer with the results `opts` asks for: in one frame if they fit a single chunk, else chunk by
 /// chunk, encoding later ones only once the client has taken the earlier.
-/// Enforces a hard `STREAM_WRITE_DEADLINE` (`60s`) total `Instant` budget across the entire response.
+/// Enforces `STREAM_WRITE_DEADLINE` (`60s`) per write chunk so stalled clients time out cleanly
+/// while multi-gigabyte piped consumers can stream arbitrarily large listings at steady pace.
 pub fn write_live_listing(
     stream: &mut IpcStream,
     live: &crate::index::LiveIndex,

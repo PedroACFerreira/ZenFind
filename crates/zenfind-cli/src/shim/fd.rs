@@ -44,7 +44,7 @@ fn fd_regex(
     if pat.contains('/') && !full_path {
         return None;
     }
-    let field = if full_path { "path" } else { "lit" };
+    let field = if full_path { "path:lit" } else { "lit" };
     let term = |lit: &String| quoted(field, lit) + " ";
     let literals = |rx: &str| -> String {
         extract_regex_required_literals_min(rx, match_case, 2)

@@ -647,12 +647,21 @@ impl Sink {
         self.put(parts, parts, Some(self.end))
     }
 
-    pub(super) fn raw_formatted(
-        &mut self,
-        path_for_tty: &[u8],
-        rendered: &[u8],
-    ) -> Result<(), Stop> {
-        self.put(&[path_for_tty], &[rendered], None)
+    pub(super) fn is_tty_guarded(&self) -> bool {
+        self.tty_guard
+    }
+
+    pub(super) fn has_sent(&self) -> bool {
+        self.sent
+    }
+
+    pub(super) fn raw_formatted(&mut self, rendered: &[u8]) -> Result<(), Stop> {
+        self.buf.extend_from_slice(rendered);
+        self.lines += 1;
+        if !self.hold_flush && self.buf.len() >= Self::FLUSH_AT {
+            self.flush()?;
+        }
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), Stop> {

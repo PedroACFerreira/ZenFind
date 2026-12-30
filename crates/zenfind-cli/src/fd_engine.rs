@@ -442,8 +442,8 @@ fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
             other => other,
         };
         let pfx = match (flags.full_path, eff_kind) {
-            (true, FdPatKind::Fixed) if !pat.contains(['*', '?']) => "path",
-            (_, FdPatKind::Fixed) => "lit",
+            (true, FdPatKind::Fixed) => "path:lit",
+            (false, FdPatKind::Fixed) => "lit",
             (_, FdPatKind::Regex) => "regex",
             (_, FdPatKind::Glob) => "glob",
             (_, FdPatKind::Auto) => unreachable!(),
@@ -727,4 +727,32 @@ fn search(plan: &FdPlan) -> Result<i32, String> {
     let (shown, strip) = (resp.count as u64, plan.strip_prefix.as_deref());
     let ok = write_rich_hits(resp.chunks, strip, flags.jsonl, false).map_err(write_err)?;
     finish(ok, shown, total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_full_path_glob_chars_use_literal_path_prefix() {
+        let cwd = std::env::current_dir().unwrap();
+        let flags = FdFlags {
+            full_path: true,
+            pat_kind: FdPatKind::Fixed,
+            ..Default::default()
+        };
+        let plan = FdPlan {
+            flags,
+            pattern: Some("a*b".to_string()),
+            dirs: vec![cwd.clone()],
+            explicit_dirs: false,
+            strip_prefix: None,
+        };
+        let q = build_branch_query(&plan, &cwd);
+        assert!(q.contains("path:lit:\"a*b\""), "unexpected query: {q}");
+        let parsed = zenfind_core::query::ParsedQuery::parse(&q);
+        assert_eq!(parsed.branches.len(), 1);
+        assert_eq!(parsed.branches[0].path_must.len(), 1);
+        assert!(parsed.branches[0].name_must.is_empty());
+    }
 }

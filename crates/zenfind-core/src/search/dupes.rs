@@ -644,7 +644,11 @@ pub(crate) fn try_eval_unfiltered_name_dupe(
     }
     let match_case = query.modes.match_case;
     // The total is the same in every order.
-    let sort = if take_cap == 0 { SortBy::NameAsc } else { sort };
+    let sort = if take_cap == 0 || sort == SortBy::Relevance {
+        SortBy::NameAsc
+    } else {
+        sort
+    };
     if base.known_name_dupe_top(sort, match_case).is_none() {
         base.ensure_name_tables();
         // A command that runs one search and exits never profits from working this out.
@@ -1067,7 +1071,9 @@ pub(crate) fn try_eval_unfiltered_col_dupe(
                 .collect()
         }
     } else if changes.demoted_vals.is_empty()
-        && let Some(top) = col.top_for(sort, true)
+        && let Some(top) = col
+            .top_for(sort, true)
+            .filter(|s| s.iter().all(|&id| (id as usize) < ec))
     {
         let v: Vec<u32> = top
             .iter()

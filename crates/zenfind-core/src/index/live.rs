@@ -1116,6 +1116,19 @@ impl LiveIndex {
         st.delta.dirty_count()
     }
 
+    /// Pending changes belonging to online roots (excluding `offline_roots` whose deltas must wait until remount).
+    pub fn delta_dirty_count_excluding(&self, offline_roots: &[String]) -> usize {
+        let st = self.state.read().unwrap();
+        if offline_roots.is_empty() {
+            return st.delta.dirty_count();
+        }
+        st.delta.dirty_count_excluding_roots(
+            &st.base.roots,
+            st.base.entry_count() as u32,
+            offline_roots,
+        )
+    }
+
     fn find_base_entry_id_hinted(
         base: &MmapIndex,
         full_path: &Path,

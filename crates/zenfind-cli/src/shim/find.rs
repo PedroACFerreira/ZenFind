@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 #[cfg(unix)]
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::Path;
@@ -925,15 +925,18 @@ pub(super) fn parse_find_args(
     let mut cur_branch: Vec<&str> = Vec::with_capacity(expr_tokens.len());
     let (mut max_depth, mut min_depth) = (None::<usize>, None::<usize>);
     let (mut ti, mut pdepth, mut xdev) = (0usize, 0i32, false);
+    let (mut saw_non_option, mut warn_enabled) = (false, std::io::stdin().is_terminal());
     while ti < expr_tokens.len() {
         let tok = expr_tokens[ti];
         let negated = matches!(cur_branch.last().copied(), Some("!" | "-not"));
         match tok {
             "(" | ")" => {
+                saw_non_option = true;
                 pdepth += if tok == "(" { 1 } else { -1 };
                 cur_branch.push(tok);
             }
             "-o" | "-or" if pdepth == 0 => {
+                saw_non_option = true;
                 if cur_branch.is_empty() {
                     return Err("nested_depth_opt");
                 }
@@ -948,6 +951,11 @@ pub(super) fn parse_find_args(
                     } else {
                         unsupported_find_flag_reason(tok)
                     });
+                }
+                if tok == "-nowarn" {
+                    warn_enabled = false;
+                } else if saw_non_option && warn_enabled {
+                    return Err("late_global_opt_tty_warn");
                 }
                 if depth_opt {
                     let v = next_str(expr_tokens, &mut ti, "missing_depth")?;
@@ -968,6 +976,7 @@ pub(super) fn parse_find_args(
                 }
             }
             _ => {
+                saw_non_option = true;
                 cur_branch.push(tok);
                 if find_takes_one_arg(tok) && ti + 1 < expr_tokens.len() {
                     ti += 1;
@@ -1581,11 +1590,35 @@ fn write_local_plus_time(_sec: i64, _nsec: i64, _out: &mut Vec<u8>) -> Result<()
     Err(Stop::Source("localtime_error").into())
 }
 
+fn write_printf_text_field(
+    raw: &[u8],
+    tty_guard: bool,
+    out_sent: bool,
+    buf: &mut Vec<u8>,
+) -> Result<io::Result<()>, EvalErr> {
+    if tty_guard && zenfind_core::has_tty_control_bytes(raw) {
+        if !out_sent {
+            return Err(Stop::Source("tty_control_char").into());
+        }
+        buf.extend(raw.iter().map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b
+            } else {
+                b'?'
+            }
+        }));
+        return Ok(Ok(()));
+    }
+    Ok(buf.write_all(raw))
+}
+
 fn render_printf_into(
     items: &[PrintfItem],
     ctx: &mut CandCtx<'_>,
     rel: &[u8],
     depth: usize,
+    tty_guard: bool,
+    out_sent: bool,
     buf: &mut Vec<u8>,
 ) -> Result<(), EvalErr> {
     buf.clear();
@@ -1605,23 +1638,24 @@ fn render_printf_into(
         let start = buf.len();
         // Writing to a `Vec` cannot fail.
         let _ = match kind {
-            PrintfKind::Path => buf.write_all(path),
+            PrintfKind::Path => write_printf_text_field(path, tty_guard, out_sent, buf)?,
             PrintfKind::File | PrintfKind::Head => {
                 let end = path.iter().rposition(|&b| b != b'/').map_or(0, |k| k + 1);
                 let slash = path[..end].iter().rposition(|&b| b == b'/');
-                buf.write_all(match (kind, slash) {
-                    (PrintfKind::File, _) if end == 0 => b"/",
+                let slice = match (kind, slash) {
+                    (PrintfKind::File, _) if end == 0 => &b"/"[..],
                     (PrintfKind::File, slash) => &path[slash.map_or(0, |s| s + 1)..],
-                    _ if end == 0 => b"",
-                    (_, slash) => slash.map_or(b".", |s| &path[..s]),
-                })
+                    _ if end == 0 => &b""[..],
+                    (_, slash) => slash.map_or(&b"."[..], |s| &path[..s]),
+                };
+                write_printf_text_field(slice, tty_guard, out_sent, buf)?
             }
             PrintfKind::RelPath => {
                 let clean = rel
                     .iter()
                     .position(|&b| b != b'/')
                     .map_or(&b""[..], |i| &rel[i..]);
-                buf.write_all(clean)
+                write_printf_text_field(clean, tty_guard, out_sent, buf)?
             }
             PrintfKind::Depth => write!(buf, "{depth}"),
             PrintfKind::Size => write!(buf, "{}", ctx.lmeta()?.len()),
@@ -1632,7 +1666,7 @@ fn render_printf_into(
             PrintfKind::TypeChar => buf.write_all(&[type_char(ctx.lmeta()?.file_type())]),
             PrintfKind::LinkTarget => {
                 let link = ctx.read_link_bytes()?.unwrap_or(b"");
-                buf.write_all(link)
+                write_printf_text_field(link, tty_guard, out_sent, buf)?
             }
             PrintfKind::MtimeSec => {
                 let m = ctx.lmeta()?;
@@ -1822,9 +1856,13 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
         match &plan.action {
             FindAction::Print { .. } => out.borrow_mut().line(&[ctx.path])?,
             FindAction::Printf(items) => {
+                let (tty_guard, out_sent) = {
+                    let s = out.borrow();
+                    (s.is_tty_guarded(), s.has_sent())
+                };
                 let mut pbuf = printf_buf.borrow_mut();
-                render_printf_into(items, ctx, rel, depth, &mut pbuf)?;
-                out.borrow_mut().raw_formatted(ctx.path, &pbuf)?;
+                render_printf_into(items, ctx, rel, depth, tty_guard, out_sent, &mut pbuf)?;
+                out.borrow_mut().raw_formatted(&pbuf)?;
             }
         }
         Ok(!plan.quit_first)
