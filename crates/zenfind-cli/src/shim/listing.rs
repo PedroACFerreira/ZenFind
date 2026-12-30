@@ -1,6 +1,7 @@
 //! Target resolution, `zenfindd` watched-tree vouching, and persistent 8-worker `direct_walk` for `zf-shim`.
 
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -8,9 +9,12 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::common::{exact_depth_term, one_of};
+#[cfg(unix)]
+use crate::common::civil_from_days;
+use crate::common::{days_from_civil, exact_depth_term, is_digits, one_of};
 use crate::fd_engine::{TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, type_terms};
 use zenfind_core::paths::{
     canonicalize, is_same_path, is_umbrella_canon_root, lexical_clean_abs, slash_depth,
@@ -27,7 +31,7 @@ use zenfind_core::search::SearchOptions;
 use super::portable::{MetadataExt, OsStrExt};
 use super::{Stop, base_name, each_path};
 
-pub(super) const STAT_CAP: usize = 30_000;
+pub(super) const STAT_CAP: usize = 200_000;
 pub(super) const TYPE_OTHER: u8 = 1 << 7;
 pub(super) const ALL_TYPES: u8 = TYPE_FILE | TYPE_DIR | TYPE_SYMLINK | TYPE_OTHER;
 
@@ -177,6 +181,77 @@ pub(super) fn resolve_target(
             return Err("symlink_in_root");
         }
         canon.to_str().ok_or("non_utf8_root")?.to_string()
+    };
+    if is_virtual_or_snapshot_root(&canon) {
+        return Err("excluded_root");
+    }
+    let excluded = is_excluded_path(&canon)
+        || zenfind_core::scanner::configured_excludes()
+            .iter()
+            .any(|ex| str_is_under_dir(ex, &canon));
+    let dev = fs::metadata(&canon).map_err(|_| "missing_root")?.dev();
+    Ok(Target {
+        prefix: with_slash(raw),
+        raw: raw.to_string(),
+        canon,
+        root_kind: TYPE_DIR,
+        dev,
+        excluded,
+    })
+}
+
+pub(super) fn resolve_find_target(
+    raw: &str,
+    cwd: &Path,
+    follow_root: bool,
+) -> Result<Target, &'static str> {
+    if raw.is_empty() {
+        return Err("empty_root");
+    }
+    let p = cwd.join(raw);
+    let lmeta = fs::symlink_metadata(&p).map_err(|_| "missing_root")?;
+    let is_sym = lmeta.file_type().is_symlink();
+    let meta = if follow_root && is_sym {
+        fs::metadata(&p).map_err(|_| "broken_or_loop_root")?
+    } else {
+        lmeta
+    };
+    if !meta.is_dir() {
+        let clean = lexical_clean_abs(&p, cwd);
+        if clean.to_str().is_some_and(is_virtual_or_snapshot_root) {
+            return Err("excluded_root");
+        }
+        if p.parent()
+            .and_then(|par| canonicalize(par).ok())
+            .is_some_and(|c| c.to_str().is_some_and(is_virtual_or_snapshot_root))
+        {
+            return Err("excluded_root");
+        }
+        if follow_root
+            && is_sym
+            && canonicalize(&p)
+                .ok()
+                .is_some_and(|c| c.to_str().is_some_and(is_virtual_or_snapshot_root))
+        {
+            return Err("excluded_root");
+        }
+        return Ok(Target {
+            raw: raw.to_string(),
+            canon: String::new(),
+            prefix: Vec::new(),
+            root_kind: type_of(meta.file_type()),
+            dev: meta.dev(),
+            excluded: false,
+        });
+    }
+    let canon = if (raw == "." || raw == "./") && !is_sym {
+        cwd.to_str().ok_or("non_utf8_root")?.to_string()
+    } else {
+        canonicalize(&p)
+            .map_err(|_| "canon_failed")?
+            .to_str()
+            .ok_or("non_utf8_root")?
+            .to_string()
     };
     if is_virtual_or_snapshot_root(&canon) {
         return Err("excluded_root");
@@ -749,7 +824,7 @@ impl<'a> Listing<'a> {
 
     fn stat_cap_budget(&self) -> Option<u64> {
         self.stat_calls
-            .map(|sc| STAT_CAP.saturating_sub(sc.get()) as u64)
+            .map(|sc| effective_stat_cap().saturating_sub(sc.get()) as u64)
     }
 
     pub(super) fn run(
@@ -762,6 +837,12 @@ impl<'a> Listing<'a> {
         let pass_q = type_mask_query(self.type_mask);
         let wanted = self.type_mask;
         for (target_idx, target) in self.targets.iter().enumerate() {
+            if target.root_kind != TYPE_DIR {
+                if !on_target(target)? {
+                    return Ok(());
+                }
+                continue;
+            }
             let base = slash_depth(&target.canon);
             let mut q = pass_q.clone();
             for (op, depth) in [
@@ -798,7 +879,7 @@ impl<'a> Listing<'a> {
             }
             let strip = with_slash(&target.canon);
             let probe = self.stat_probe.and_then(|(calls, may_match)| {
-                let budget = STAT_CAP.saturating_sub(calls.get());
+                let budget = effective_stat_cap().saturating_sub(calls.get());
                 (resp.total_matches > budget as u64).then_some((budget, may_match))
             });
             let more = if let Some((budget, may_match)) = probe {
@@ -833,7 +914,7 @@ impl<'a> Listing<'a> {
             }
             let depths = self.min_depth.unwrap_or(0)..=self.max_depth.unwrap_or(usize::MAX);
             if let Some((calls, may_match)) = self.stat_probe {
-                let budget = STAT_CAP.saturating_sub(calls.get());
+                let budget = effective_stat_cap().saturating_sub(calls.get());
                 if self.walked.len() > budget {
                     let mut cands = 0usize;
                     for (rel, kind) in walked_under(&self.walked, &strip) {
@@ -996,14 +1077,21 @@ impl<'a> Listing<'a> {
     }
 
     fn can_direct_walk_slice(targets: &[Target]) -> bool {
-        !targets.is_empty() && targets.iter().all(|t| is_walkable_local_dir(&t.canon))
+        !targets.is_empty()
+            && targets
+                .iter()
+                .filter(|t| t.root_kind == TYPE_DIR)
+                .all(|t| is_walkable_local_dir(&t.canon))
     }
 
     fn dirs_to_vouch_for_walk(&self, targets: &[Target]) -> Vec<String> {
         if !self.xdev {
             let mut roots: Vec<String> = targets
                 .iter()
-                .filter(|t| !self.skipped.iter().any(|s| str_is_under_dir(&t.canon, s)))
+                .filter(|t| {
+                    t.root_kind == TYPE_DIR
+                        && !self.skipped.iter().any(|s| str_is_under_dir(&t.canon, s))
+                })
                 .map(|t| t.canon.clone())
                 .collect();
             sort_dedup_dirs(&mut roots);
@@ -1011,7 +1099,10 @@ impl<'a> Listing<'a> {
         }
         let mut pairs: Vec<(u64, String)> = targets
             .iter()
-            .filter(|t| !self.skipped.iter().any(|s| str_is_under_dir(&t.canon, s)))
+            .filter(|t| {
+                t.root_kind == TYPE_DIR
+                    && !self.skipped.iter().any(|s| str_is_under_dir(&t.canon, s))
+            })
             .map(|t| (t.dev, t.canon.clone()))
             .collect();
         pairs.sort_by(|a, b| {
@@ -1040,8 +1131,12 @@ impl<'a> Listing<'a> {
             }
             let served = &self.targets[..from_idx];
             let keep_for_served = |p: &str| {
-                served.iter().any(|t| str_is_under_dir(p, &t.canon))
-                    && !unserved.iter().any(|t| str_is_under_dir(p, &t.canon))
+                served
+                    .iter()
+                    .any(|t| t.root_kind == TYPE_DIR && str_is_under_dir(p, &t.canon))
+                    && !unserved
+                        .iter()
+                        .any(|t| t.root_kind == TYPE_DIR && str_is_under_dir(p, &t.canon))
             };
             self.walked
                 .retain(|(p, _)| std::str::from_utf8(p).is_ok_and(keep_for_served));
@@ -1085,11 +1180,16 @@ impl<'a> Listing<'a> {
         {
             return Ok(empty_raw_stream());
         }
+        let dir_targets = self
+            .targets
+            .iter()
+            .filter(|t| t.root_kind == TYPE_DIR)
+            .count();
         if self.max_depth == Some(1)
-            && self.targets.len() == 1
+            && dir_targets == 1
             && Self::can_direct_walk_slice(self.targets)
         {
-            return self.walk_direct_from(0, judge);
+            return self.walk_direct_from(target_idx, judge);
         }
         let mut dirs = Vec::new();
         if !self.vouched {
@@ -1135,7 +1235,11 @@ impl<'a> Listing<'a> {
     fn dirs_to_vouch(&self) -> Vec<String> {
         self.targets
             .iter()
-            .filter(|t| !t.excluded && !self.skipped.iter().any(|s| str_is_under_dir(&t.canon, s)))
+            .filter(|t| {
+                t.root_kind == TYPE_DIR
+                    && !t.excluded
+                    && !self.skipped.iter().any(|s| str_is_under_dir(&t.canon, s))
+            })
             .map(|t| t.canon.clone())
             .collect()
     }
@@ -1264,6 +1368,9 @@ enum Refusal {
 }
 
 pub(super) fn below<'a>(target: &Target, canon: &'a str) -> Option<&'a str> {
+    if target.root_kind != TYPE_DIR || target.canon.is_empty() {
+        return None;
+    }
     canon
         .strip_prefix(target.canon.trim_end_matches('/'))?
         .strip_prefix('/')
@@ -1272,7 +1379,9 @@ pub(super) fn below<'a>(target: &Target, canon: &'a str) -> Option<&'a str> {
 
 /// Whether some target is another one or lies inside it.
 pub(super) fn has_overlap(targets: &[Target]) -> bool {
-    let within = |a: &Target, b: &Target| str_is_under_dir(&a.canon, &b.canon);
+    let within = |a: &Target, b: &Target| {
+        a.root_kind == TYPE_DIR && b.root_kind == TYPE_DIR && str_is_under_dir(&a.canon, &b.canon)
+    };
     (1..targets.len()).any(|i| {
         targets[..i]
             .iter()
@@ -1283,9 +1392,317 @@ pub(super) fn has_overlap(targets: &[Target]) -> bool {
 pub(super) fn has_umbrella(targets: &[Target]) -> bool {
     targets
         .iter()
-        .any(|t| is_umbrella_canon_root(Path::new(&t.canon)))
+        .any(|t| t.root_kind == TYPE_DIR && is_umbrella_canon_root(Path::new(&t.canon)))
 }
 
 pub(super) fn is_closed(path: &str) -> bool {
     fs::read_dir(path).is_err_and(|e| e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+pub(super) fn effective_stat_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        env::var("ZENFIND_SHIM_STAT_CAP")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| (1..=STAT_CAP).contains(&n))
+            .unwrap_or(STAT_CAP)
+    })
+}
+
+pub(super) fn charge_stat(stat_calls: &Cell<usize>) -> Result<(), &'static str> {
+    let cur = stat_calls.get();
+    if cur >= effective_stat_cap() {
+        return Err("stat_cap");
+    }
+    stat_calls.set(cur + 1);
+    Ok(())
+}
+
+pub(super) fn is_broken_or_loop_link_err(e: &io::Error) -> bool {
+    if e.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+        return true;
+    }
+    false
+}
+
+/// Cached `st_dev` checks for `find -xdev` / `-mount` and `fd --one-file-system` / `--mount` / `--xdev`.
+pub(super) struct DevTracker<'a> {
+    stat_calls: &'a Cell<usize>,
+    dir_devs: RefCell<HashMap<Vec<u8>, Option<u64>>>,
+    last_parent: RefCell<(usize, Vec<u8>, bool)>,
+}
+
+impl<'a> DevTracker<'a> {
+    pub(super) fn new(stat_calls: &'a Cell<usize>) -> Self {
+        Self {
+            stat_calls,
+            dir_devs: RefCell::new(HashMap::new()),
+            last_parent: RefCell::new((usize::MAX, Vec::new(), false)),
+        }
+    }
+
+    fn dir_dev(&self, dir: &[u8]) -> Result<Option<u64>, &'static str> {
+        if let Some(&dev) = self.dir_devs.borrow().get(dir) {
+            return Ok(dev);
+        }
+        charge_stat(self.stat_calls)?;
+        let dev = match fs::symlink_metadata(Path::new(OsStr::from_bytes(dir))) {
+            Ok(m) => m.file_type().is_dir().then(|| m.dev()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(_) => return Err("lstat_error"),
+        };
+        self.dir_devs.borrow_mut().insert(dir.to_vec(), dev);
+        Ok(dev)
+    }
+
+    /// Whether `rel` and every folder strictly between it and `t` lies on `t.dev`.
+    pub(super) fn on_target_dev(&self, t: &Target, rel: &[u8]) -> Result<bool, &'static str> {
+        let mut full = Vec::with_capacity(t.canon.len() + 1 + rel.len());
+        t.write_canon(rel, &mut full);
+        let base = full.len() - rel.len();
+        for end in memchr::memchr_iter(b'/', rel).chain([rel.len()]) {
+            if self.dir_dev(&full[..base + end])? != Some(t.dev) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(super) fn parent_on_dev(&self, t: &Target, parent: &[u8]) -> Result<bool, Stop> {
+        let id = std::ptr::from_ref(t).addr();
+        {
+            let lp = self.last_parent.borrow();
+            if lp.0 == id && lp.1 == parent {
+                return Ok(lp.2);
+            }
+        }
+        let ok = self.on_target_dev(t, parent).map_err(Stop::Source)?;
+        *self.last_parent.borrow_mut() = (id, parent.to_vec(), ok);
+        Ok(ok)
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn ensure_tz_init() {
+    static TZ_INIT: OnceLock<()> = OnceLock::new();
+    TZ_INIT.get_or_init(|| unsafe {
+        libc::tzset();
+    });
+}
+
+/// The moment a local clock shows `expected` (a `tm`'s year, month, day, hour, minute, second), unless
+/// it skips that time or shows it twice.
+#[cfg(unix)]
+pub(super) fn local_epoch(expected: (i32, i32, i32, i32, i32, i32)) -> Option<i64> {
+    ensure_tz_init();
+    let try_mk = |isdst: i32| -> Option<i64> {
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        tm.tm_year = expected.0;
+        tm.tm_mon = expected.1;
+        tm.tm_mday = expected.2;
+        tm.tm_hour = expected.3;
+        tm.tm_min = expected.4;
+        tm.tm_sec = expected.5;
+        tm.tm_isdst = isdst;
+        // 32-bit on some systems.
+        #[allow(clippy::unnecessary_cast)]
+        let t = unsafe { libc::mktime(&mut tm) } as i64;
+        (t != -1
+            && (
+                tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
+            ) == expected)
+            .then_some(t)
+    };
+    let t_auto = try_mk(-1)?;
+    if let (Some(t0), Some(t1)) = (try_mk(0), try_mk(1))
+        && t0 != t1
+    {
+        return None;
+    }
+    Some(t_auto)
+}
+
+#[cfg(not(unix))]
+pub(super) fn local_epoch(_expected: (i32, i32, i32, i32, i32, i32)) -> Option<i64> {
+    None
+}
+
+/// Subtracts `days` local calendar days from `start_ns` preserving local time-of-day and subsecond ns,
+/// returning `None` if the resulting local timestamp lands in a DST gap or fold.
+#[cfg(unix)]
+pub(super) fn subtract_local_days_ns(
+    start_ns: i128,
+    days: u64,
+    preserve_isdst: bool,
+) -> Option<i128> {
+    if days == 0 {
+        return Some(start_ns);
+    }
+    if days > 365_000 {
+        return None;
+    }
+    ensure_tz_init();
+    let start_sec = start_ns.div_euclid(1_000_000_000) as i64;
+    let subsec_ns = start_ns.rem_euclid(1_000_000_000);
+    #[allow(deprecated)]
+    let raw = start_sec as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&raw, &mut tm) }.is_null() {
+        return None;
+    }
+    let cur_days = days_from_civil(
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+    );
+    let (y2, m2, d2) = civil_from_days(cur_days.checked_sub(days as i64)?);
+    let y2_tm = i32::try_from(y2 - 1900).ok()?;
+    let m2_tm = (m2 - 1) as i32;
+    let d2_tm = d2 as i32;
+    let ep = if preserve_isdst {
+        tm.tm_year = y2_tm;
+        tm.tm_mon = m2_tm;
+        tm.tm_mday = d2_tm;
+        tm.tm_wday = -1;
+        #[allow(deprecated)]
+        let t = unsafe { libc::mktime(&mut tm) };
+        if tm.tm_wday < 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let secs = t as i64;
+        secs
+    } else {
+        local_epoch((y2_tm, m2_tm, d2_tm, tm.tm_hour, tm.tm_min, tm.tm_sec))?
+    };
+    Some((ep as i128) * 1_000_000_000 + subsec_ns)
+}
+
+#[cfg(not(unix))]
+pub(super) fn subtract_local_days_ns(
+    _start_ns: i128,
+    _days: u64,
+    _preserve_isdst: bool,
+) -> Option<i128> {
+    None
+}
+
+pub(super) fn parse_frac_ns(frac: &str) -> Option<i128> {
+    if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut ns = 0i128;
+    for k in 0..9 {
+        ns = ns * 10 + frac.as_bytes().get(k).map_or(0, |&b| (b - b'0') as i128);
+    }
+    Some(ns)
+}
+
+/// Parses `YYYY-MM-DD` or `YYYY-MM-DD[T ]HH:MM[:SS][.frac][Z|+HH:MM|-HH:MM|+HHMM|-HHMM]` into epoch ns.
+pub(super) fn parse_iso_datetime_ns(spec: &str) -> Option<i128> {
+    let num = |s: &str, at: usize, len: usize| -> Option<u32> {
+        s.get(at..at + len).filter(|d| is_digits(d))?.parse().ok()
+    };
+    let b = spec.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let year = num(spec, 0, 4)? as i32;
+    let (month, day) = (num(spec, 5, 2)?, num(spec, 8, 2)?);
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+
+    let tail = &spec[10..];
+    let (hour, min, sec, nsec, tz_offset) = if tail.is_empty() {
+        (0u32, 0u32, 0u32, 0i128, None)
+    } else {
+        if !matches!(tail.as_bytes()[0], b'T' | b' ') {
+            return None;
+        }
+        let rest = &tail[1..];
+        let (rest, tz_offset) = if let Some(s) = rest.strip_suffix(['Z', 'z']) {
+            (s, Some(0i64))
+        } else if let Some(idx) = rest.find(['+', '-']) {
+            if idx == 0 || rest.as_bytes()[idx - 1].is_ascii_whitespace() {
+                return None;
+            }
+            let tz = &rest[idx..];
+            let sign = if tz.as_bytes()[0] == b'+' {
+                1i64
+            } else {
+                -1i64
+            };
+            let off = &tz[1..];
+            let (th, tm) = match off.len() {
+                5 if off.as_bytes()[2] == b':' => (num(off, 0, 2)?, num(off, 3, 2)?),
+                4 => (num(off, 0, 2)?, num(off, 2, 2)?),
+                _ => return None,
+            };
+            if th > 23 || tm > 59 {
+                return None;
+            }
+            (
+                &rest[..idx],
+                Some(sign * (i64::from(th) * 3_600 + i64::from(tm) * 60)),
+            )
+        } else {
+            (rest, None)
+        };
+        let (hms, nsec) = match rest.split_once('.') {
+            Some((h, f)) => (h, parse_frac_ns(f)?),
+            None => (rest, 0i128),
+        };
+        let hb = hms.as_bytes();
+        let (hh, mm, ss) = match hb.len() {
+            5 if hb[2] == b':' => (num(hms, 0, 2)?, num(hms, 3, 2)?, 0),
+            8 if hb[2] == b':' && hb[5] == b':' => {
+                (num(hms, 0, 2)?, num(hms, 3, 2)?, num(hms, 6, 2)?)
+            }
+            _ => return None,
+        };
+        if hh > 23 || mm > 59 || ss > 59 {
+            return None;
+        }
+        (hh, mm, ss, nsec, tz_offset)
+    };
+
+    if let Some(off) = tz_offset {
+        let days = days_from_civil(year as i64, month as i64, day as i64);
+        let epoch = days * 86_400 + (hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64) - off;
+        return Some((epoch as i128) * 1_000_000_000 + nsec);
+    }
+
+    let epoch = local_epoch((
+        year - 1900,
+        month as i32 - 1,
+        day as i32,
+        hour as i32,
+        min as i32,
+        sec as i32,
+    ))?;
+    Some((epoch as i128) * 1_000_000_000 + nsec)
 }

@@ -792,11 +792,13 @@ pub fn shim_main() {
                 find::run_find(&p, &argv0, s)
             })
         }),
-        ProgKind::Fd | ProgKind::Fdfind => fd::parse_fd_args(&raw_args).and_then(|mut p| {
-            // An ignore file met late in the listing can still hand the search over to the real `fd`.
-            let hold = p.targets.len() > 1 || p.flags.skip_ignored;
-            run_with_sink(kind, t0, p.flags.print0, hold, |s| fd::run_fd(&mut p, s))
-        }),
+        ProgKind::Fd | ProgKind::Fdfind => {
+            fd::parse_fd_args(&raw_args, start_ns).and_then(|mut p| {
+                // An ignore file or stat cap met late in the listing can still hand the search over to the real `fd`.
+                let hold = p.needs_hold_flush();
+                run_with_sink(kind, t0, p.flags.print0, hold, |s| fd::run_fd(&mut p, s))
+            })
+        }
     };
 
     match outcome {

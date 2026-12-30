@@ -434,7 +434,7 @@ fn round1_find_fd_stat_prune_printf_multitype_and_sigpipe_parity() {
         for fd_args in [
             &["-l", "main.rs"][..],
             &["-X", "true", "main.rs"],
-            &["--changed-within", "1d", "main.rs"],
+            &["--owner", "0", "main.rs"],
             &["--super_secret_fd_flag_98765"],
             &["-Z"],
         ] {
@@ -444,7 +444,7 @@ fn round1_find_fd_stat_prune_printf_multitype_and_sigpipe_parity() {
         for expected in [
             "passthrough:unsupported_short:-l",
             "passthrough:unsupported_short:-X",
-            "passthrough:unsupported_long:--changed-within",
+            "passthrough:unsupported_long:--owner",
             "passthrough:unsupported_long:other",
             "passthrough:unsupported_short:other",
         ] {
@@ -594,10 +594,26 @@ fn round1_find_fd_stat_prune_printf_multitype_and_sigpipe_parity() {
         "-lname over 30k plain files must query only symlinks and stay accelerated!"
     );
 
+    // With STAT_CAP = 200,000 by default, 30,050 files now complete in-process without handoff:
+    let before_cap_200k = h.accelerated();
+    h.run_pair(
+        "find",
+        "/usr/bin/find",
+        &["stat_cap_dir", "-size", "+0"],
+        &repo,
+    );
+    assert_eq!(
+        h.accelerated(),
+        before_cap_200k + 1,
+        "30k-file -size +0 must stay accelerated under raised 200k STAT_CAP"
+    );
+
+    // Lowering the cap via ZENFIND_SHIM_STAT_CAP=30000 exercises the instant pre-lstat handoff:
     let _ = fs::remove_file(h.telem_dir.join("events.tsv"));
     let t_cap = Instant::now();
     let cap_fast = h
         .shim_cmd("find")
+        .env("ZENFIND_SHIM_STAT_CAP", "30000")
         .env("ZF_REAL_FIND", "/usr/bin/true")
         .args(["stat_cap_dir", "-size", "+0"])
         .current_dir(&repo)
@@ -615,12 +631,6 @@ fn round1_find_fd_stat_prune_printf_multitype_and_sigpipe_parity() {
         cap_elapsed < Duration::from_millis(budget_ms),
         "pre-lstat stat_cap handoff took {cap_elapsed:?} (expected <{budget_ms}ms without 30k lstats)"
     );
-    h.run_pair(
-        "find",
-        "/usr/bin/find",
-        &["stat_cap_dir", "-size", "+0"],
-        &repo,
-    );
 
     let _ = fs::remove_file(h.telem_dir.join("events.tsv"));
     let fastest = (0..5)
@@ -628,6 +638,7 @@ fn round1_find_fd_stat_prune_printf_multitype_and_sigpipe_parity() {
             let t = Instant::now();
             let out = h
                 .shim_cmd("find")
+                .env("ZENFIND_SHIM_STAT_CAP", "30000")
                 .env("ZF_REAL_FIND", "/usr/bin/true")
                 .args(["stat_cap_dir", "-name", "*.dat", "-size", "+0"])
                 .current_dir(&repo)
@@ -652,7 +663,7 @@ fn round1_find_fd_stat_prune_printf_multitype_and_sigpipe_parity() {
          stat_cap_dir -name *0.dat ! -size +0",
     );
     h.check_find(&repo, "stat_cap_dir -name *.dat -size +0");
-    assert_eq!(h.accelerated(), before_probe + n_probe);
+    assert_eq!(h.accelerated(), before_probe + n_probe + 1);
 }
 
 #[test]
@@ -1669,4 +1680,356 @@ fn install_sh_wires_agents_ssh_bashrc_and_usr_local_bin_with_clean_uninstall() {
     let rc_after = fs::read_to_string(home.join(".bashrc")).unwrap();
     assert!(!rc_after.contains("zenfind-path"));
     assert!(rc_after.contains("export FOO=1"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn round7_nondir_symlink_roots_find_predicates_printf_and_fd_filters_parity() {
+    let mut h = TestHarness::new("test-shim-r7");
+    let ws = h.scratch.join("workspace");
+    let repo = ws.join("proj");
+    let git_target = ws.join("external_git");
+    let plain_target = ws.join("external_plain");
+
+    write_files(
+        &repo,
+        &[
+            ("a.txt", "alpha\n"),
+            ("b.txt", "bravo-longer-than-ten\n"),
+            ("single_sub/only.txt", "middle\n"),
+            (".hidden_top.txt", "dot\n"),
+            ("ignored.log", "ignored\n"),
+            (".gitignore", "*.log\n"),
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            ("links/orig.txt", "hardlink-target-payload\n"),
+            ("times/skewed.txt", "skew\n"),
+            ("times/ref_f.txt", "ref\n"),
+            ("times/dst_probe.txt", "dst\n"),
+            ("modes/m_suid_x", "x"),
+            ("modes/m_suid_nox", "x"),
+            ("modes/m_sgid_x", "x"),
+            ("modes/m_sgid_nox", "x"),
+            ("modes/m_sticky_x", "x"),
+            ("modes/m_sticky_nox", "x"),
+            ("modes/m_zero", "x"),
+        ],
+    );
+    fs::create_dir_all(repo.join("sizes")).unwrap();
+    fs::write(repo.join("sizes/s0.bin"), b"").unwrap();
+    fs::write(repo.join("sizes/s10.bin"), vec![b'x'; 10]).unwrap();
+    fs::write(repo.join("sizes/s1000.bin"), vec![b'y'; 1_000]).unwrap();
+    fs::write(repo.join("sizes/s1024.bin"), vec![b'z'; 1_024]).unwrap();
+
+    fs::hard_link(repo.join("links/orig.txt"), repo.join("links/hard2.txt")).unwrap();
+    symlink("orig.txt", repo.join("links/sym_to_orig")).unwrap();
+    symlink(
+        "../sizes/s1000.bin",
+        repo.join("links/sym_to_s1000_long_target_name"),
+    )
+    .unwrap();
+    symlink("no_such_target_anywhere", repo.join("links/sym_broken")).unwrap();
+    symlink("sym_loop_b", repo.join("links/sym_loop_a")).unwrap();
+    symlink("sym_loop_a", repo.join("links/sym_loop_b")).unwrap();
+    mkfifo_at(&repo.join("modes/fifo_p"));
+
+    for (rel, mode) in [
+        ("modes/m_suid_x", 0o4755),
+        ("modes/m_suid_nox", 0o4644),
+        ("modes/m_sgid_x", 0o2755),
+        ("modes/m_sgid_nox", 0o2644),
+        ("modes/m_sticky_x", 0o1755),
+        ("modes/m_sticky_nox", 0o1644),
+        ("modes/m_zero", 0o0000),
+    ] {
+        let c = std::ffi::CString::new(repo.join(rel).to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::chmod(c.as_ptr(), mode) }, 0);
+    }
+
+    write_files(
+        &git_target,
+        &[
+            (".git/HEAD", "ref: refs/heads/main\n"),
+            (".gitignore", "*.tmp\n"),
+            ("keep.rs", "pub fn k() {}\n"),
+            ("skip.tmp", "ignored\n"),
+            ("sub/nested.rs", "pub fn n() {}\n"),
+        ],
+    );
+    write_files(
+        &plain_target,
+        &[("one.rs", "1\n"), ("sub/two.txt", "22222222222\n")],
+    );
+    symlink(&git_target, repo.join("sym_git")).unwrap();
+    symlink(&plain_target, repo.join("sym_plain")).unwrap();
+    symlink(repo.join("a.txt"), repo.join("sym_file")).unwrap();
+
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let set_atime_mtime = |path: &Path, asec: i64, msec: i64| {
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        let ts = [
+            libc::timespec {
+                tv_sec: asec,
+                tv_nsec: 250_000_000,
+            },
+            libc::timespec {
+                tv_sec: msec,
+                tv_nsec: 250_000_000,
+            },
+        ];
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), 0) },
+            0
+        );
+    };
+    // skewed.txt: atime = now - 60s (recent), mtime = now - 7200s (old), ctime = now (just utimensat'd)
+    // ref_f.txt:  atime = now - 3600s, mtime = now - 1800s
+    set_atime_mtime(
+        &repo.join("times/skewed.txt"),
+        now_sec - 60,
+        now_sec - 7_200,
+    );
+    set_atime_mtime(
+        &repo.join("times/ref_f.txt"),
+        now_sec - 3_600,
+        now_sec - 1_800,
+    );
+    // 65 * 86400 + 1800s ago straddles DST when local TZ had a 25-hour fall-back day:
+    set_file_mtime_ns(
+        &repo.join("times/dst_probe.txt"),
+        now_sec - 65 * 86_400 - 1_800,
+        123_456_789,
+    );
+
+    let subvol_ok = Command::new("btrfs")
+        .args(["subvolume", "create"])
+        .arg(repo.join("xdev_vol"))
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if subvol_ok {
+        write_files(&repo, &[("xdev_vol/inside_vol.rs", "vol\n")]);
+    }
+
+    h.start_daemon(&ws);
+
+    // 1. Exact argv-order check on mixed non-dir + dir + non-dir roots & sym vs sym/ vs sym/sub:
+    let before_ord = h.accelerated();
+    for exact_args in [
+        &["a.txt", "single_sub/", "b.txt", "-type", "f"][..],
+        &["b.txt", "single_sub", "a.txt", "-name", "*.txt"],
+        &["sym_plain"],
+        &["sym_file", "-name", "sym_*"],
+        &["links/sym_broken"],
+    ] {
+        let shim_out = h
+            .shim_cmd("find")
+            .args(exact_args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let sys_out = Command::new("/usr/bin/find")
+            .args(exact_args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(shim_out.status.code(), sys_out.status.code());
+        assert_eq!(
+            shim_out.stdout, sys_out.stdout,
+            "exact byte order mismatch for {exact_args:?}"
+        );
+    }
+    assert_eq!(
+        h.accelerated(),
+        before_ord + 5,
+        "non-dir / symlink leaf targets fell back unexpectedly"
+    );
+
+    // 2. Symlinked directory roots (`sym/`, `sym/sub`, `-H sym`), `-samefile`, `-xtype`, `-anewer`/`-cnewer`/`-newerXY`, and rich `-printf`:
+    let before_find = h.accelerated();
+    let cutoff_epoch = format!("@{}", now_sec - 1_800);
+    let find_specs = format!(
+        "sym_plain/\n\
+         sym_plain/ -type f\n\
+         sym_plain/ -printf %p|%f|%h|%P|%d\\n\n\
+         sym_plain/sub -type f\n\
+         sym_git/ -name *.rs\n\
+         -H sym_plain -type d\n\
+         -H sym_plain -maxdepth 0 -xtype l\n\
+         -H sym_plain/ -maxdepth 0 -xtype d\n\
+         -H sym_file -type f -xtype l -printf %p|%y|[%l]\\n\n\
+         links -samefile links/orig.txt\n\
+         links -samefile links/sym_to_orig\n\
+         -H links -samefile links/sym_to_orig\n\
+         links -xtype f\n\
+         links -xtype l\n\
+         links -xtype d\n\
+         sym_plain -xtype d\n\
+         times -newer times/ref_f.txt\n\
+         times -anewer times/ref_f.txt\n\
+         times -cnewer times/ref_f.txt\n\
+         times -neweram times/ref_f.txt\n\
+         times -neweraa times/ref_f.txt\n\
+         times -newermm times/ref_f.txt\n\
+         times -newerca times/ref_f.txt\n\
+         times -newerat {cutoff_epoch}\n\
+         times -newerct {cutoff_epoch}\n\
+         times -newermt now\n\
+         times -newermt 2023-11-14T17:13:20-05:00\n\
+         modes -printf %f|%M|%04m|%.4m|%.0m|%06d|%.0d|%08.4d|%08s|%.4p|%.4i|%b|%u|%U|%g|%G\\r\\n\n\
+         times -printf %f|%TY-%Tm-%Td|%TH:%TM:%TS|%TF|%TR|%TT\\n"
+    );
+    let n_find = h.check_find(&repo, &find_specs);
+    assert_eq!(
+        h.accelerated(),
+        before_find + n_find,
+        "a find root/predicate/printf case fell back unexpectedly"
+    );
+
+    // Multi-word `-newermt` + multi-TZ `-printf` & DST relative days:
+    let before_tz = h.accelerated();
+    let mut expected_tz_accel = 0usize;
+    for tz in ["UTC", "America/New_York", "Asia/Kathmandu"] {
+        for find_args in [
+            &["times", "-newermt", "30 minutes ago"][..],
+            &["times", "-newermt", "2 hours ago"],
+            &["times", "-newermt", "65 days ago"],
+            &[
+                "times/dst_probe.txt",
+                "-printf",
+                "%TY|%Tm|%Td|%TH|%TM|%TS|%TF|%TR|%TT|%T+\n",
+            ],
+        ] {
+            let shim_out = h
+                .shim_cmd("find")
+                .env("TZ", tz)
+                .args(find_args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            let sys_out = Command::new("/usr/bin/find")
+                .env("TZ", tz)
+                .args(find_args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert_eq!(shim_out.status.code(), sys_out.status.code());
+            assert_eq!(
+                sorted_lines(&shim_out.stdout),
+                sorted_lines(&sys_out.stdout),
+                "TZ={tz} find {find_args:?} mismatch"
+            );
+            expected_tz_accel += 1;
+        }
+    }
+    assert_eq!(h.accelerated(), before_tz + expected_tz_accel);
+
+    // Broken symlink under `-H` delegates cleanly and matches GNU `find` exit code + stderr:
+    h.run_pair("find", "/usr/bin/find", &["-H", "links/sym_broken"], &repo);
+    fs::set_permissions(repo.join("modes/m_zero"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 3. `fd` symlinked roots, `-S`/`--size`, `--changed-within`/`--changed-before`, and benign flags:
+    if let Some(fd_bin) = real_fd_bin() {
+        let before_fd = h.accelerated();
+        let fd_specs = format!(
+            ". sym_git\n\
+             -a . sym_git\n\
+             -e rs . sym_git\n\
+             -I . sym_plain\n\
+             -I -a . sym_plain\n\
+             -I -S +1b . sizes\n\
+             -I -S -10b . sizes\n\
+             -I -S 1k . sizes\n\
+             -I -S 1ki . sizes\n\
+             -I -S +10b -S -1k . sizes\n\
+             -I -S +1b . links\n\
+             -I -t d -S +0b . sizes\n\
+             -I --changed-within 10m . times\n\
+             -I --change-newer-than {cutoff_epoch} . times\n\
+             -I --newer 2023-11-14 . times\n\
+             -I --changed-after 2023-11-14T22:13:20Z . times\n\
+             -I --changed-before 10m . times\n\
+             -I --change-older-than {cutoff_epoch} . times\n\
+             -I --older 2099-01-01 . times\n\
+             -I --changed-within 1h . links\n\
+             -H --no-hidden\n\
+             -u --no-hidden\n\
+             -I --ignore\n\
+             -u --ignore\n\
+             -L --no-follow -e txt\n\
+             --follow --no-follow -e txt\n\
+             --one-file-system\n\
+             --mount -e rs\n\
+             --xdev -t f"
+        );
+        let n_fd = h.check_fd_lines(&repo, &fd_specs);
+        assert_eq!(
+            h.accelerated(),
+            before_fd + n_fd,
+            "an fd filter or symlinked-git-root case fell back unexpectedly"
+        );
+
+        let before_fd_tz = h.accelerated();
+        for tz in ["UTC", "America/New_York"] {
+            for fd_args in [
+                &["-I", "--changed-within", "65d", ".", "times"][..],
+                &["-I", "--changed-within", "1h 30m", ".", "times"],
+            ] {
+                let shim_out = h
+                    .shim_cmd("fd")
+                    .env("TZ", tz)
+                    .args(fd_args)
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap();
+                let sys_out = Command::new(fd_bin)
+                    .env("TZ", tz)
+                    .env("XDG_CONFIG_HOME", h.scratch.join("xdg_cfg"))
+                    .env_remove("GIT_CONFIG_COUNT")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env_remove("GIT_CONFIG_SYSTEM")
+                    .args(fd_args)
+                    .current_dir(&repo)
+                    .output()
+                    .unwrap();
+                assert_eq!(shim_out.status.code(), sys_out.status.code());
+                assert_eq!(
+                    sorted_lines(&shim_out.stdout),
+                    sorted_lines(&sys_out.stdout),
+                    "TZ={tz} fd {fd_args:?} mismatch"
+                );
+            }
+        }
+        assert_eq!(h.accelerated(), before_fd_tz + 4);
+    }
+
+    // 4. Verify offline `direct_walk` mode handles mixed leaf+dir targets, symlinked roots, and new filters too:
+    h.sock_path = h.scratch.join("offline_r7.sock");
+    let before_dw = h.accelerated_total();
+    let n_dw_find = h.check_find(
+        &repo,
+        "a.txt single_sub/ b.txt -type f\n\
+         sym_plain/ -type f\n\
+         links -samefile links/orig.txt\n\
+         links -xtype f\n\
+         times -anewer times/ref_f.txt\n\
+         modes -printf %f|%M|%08s|%.4m\\n",
+    );
+    let mut n_dw_fd = 0;
+    if real_fd_bin().is_some() {
+        n_dw_fd = h.check_fd_lines(
+            &repo,
+            ". sym_git\n\
+             -I -S +10b -S -1k . sizes\n\
+             -I --changed-within 10m . times\n\
+             --one-file-system -e rs",
+        );
+    }
+    assert_eq!(
+        h.accelerated_total(),
+        before_dw + n_dw_find + n_dw_fd,
+        "offline direct_walk fell back unexpectedly"
+    );
 }

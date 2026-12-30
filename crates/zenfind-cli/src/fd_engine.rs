@@ -39,6 +39,59 @@ pub enum FdPatKind {
     Fixed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FdSizeLimit {
+    Min(u64),
+    Max(u64),
+    Exact(u64),
+}
+
+impl FdSizeLimit {
+    pub fn matches(self, len: u64) -> bool {
+        match self {
+            Self::Min(n) => len >= n,
+            Self::Max(n) => len <= n,
+            Self::Exact(n) => len == n,
+        }
+    }
+}
+
+pub fn parse_strict_fd_size(raw: &str) -> Result<FdSizeLimit, &'static str> {
+    let (sign, rest) = if let Some(r) = raw.strip_prefix('+') {
+        (1i8, r)
+    } else if let Some(r) = raw.strip_prefix('-') {
+        (-1i8, r)
+    } else {
+        (0i8, raw)
+    };
+    let digits_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return Err("bad_size");
+    }
+    let n = rest[..digits_end].parse::<u64>().map_err(|_| "bad_size")?;
+    let mult: u64 = match rest[digits_end..].to_ascii_lowercase().as_str() {
+        "b" => 1,
+        "k" | "kb" => 1_000,
+        "ki" | "kib" => 1_024,
+        "m" | "mb" => 1_000_000,
+        "mi" | "mib" => 1_048_576,
+        "g" | "gb" => 1_000_000_000,
+        "gi" | "gib" => 1_073_741_824,
+        "t" | "tb" => 1_000_000_000_000,
+        "ti" | "tib" => 1_099_511_627_776,
+        _ => return Err("bad_size"),
+    };
+    let bytes = n.checked_mul(mult).ok_or("bad_size")?;
+    Ok(match sign {
+        1 => FdSizeLimit::Min(bytes),
+        -1 => FdSizeLimit::Max(bytes),
+        _ => FdSizeLimit::Exact(bytes),
+    })
+}
+
 /// The query terms for the file types in `mask`.
 pub fn type_terms(mask: u8) -> Vec<&'static str> {
     [
@@ -84,9 +137,13 @@ pub struct FdFlags {
     pub max_results: Option<usize>,
     pub max_depth: Option<usize>,
     pub min_depth: Option<usize>,
+    pub one_file_system: bool,
     pub size_specs: Vec<String>,
+    pub size_limits: Vec<FdSizeLimit>,
     pub changed_within: Option<String>,
     pub changed_before: Option<String>,
+    pub raw_changed_within: Option<String>,
+    pub raw_changed_before: Option<String>,
     pub base_dir: Option<String>,
     pub exts: Vec<String>,
     pub type_mask: u8,
@@ -159,7 +216,6 @@ fn unsupported_fd_short_reason(ch: u8) -> &'static str {
         b'X' => "unsupported_short:-X",
         b'l' => "unsupported_short:-l",
         b'L' => "unsupported_short:-L",
-        b'S' => "unsupported_short:-S",
         b'o' => "unsupported_short:-o",
         b'C' => "unsupported_short:-C",
         b'n' => "unsupported_short:-n",
@@ -200,6 +256,7 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
         ..Default::default()
     };
     let (mut globbed, mut fixed, mut exact_depth, mut ranged) = (false, false, false, false);
+    let mut follow_err: Option<&'static str> = None;
     let parse_depth = |v: &str| v.parse::<usize>().map_err(|_| "bad_depth");
     let parse_lim = |v: &str| v.parse::<usize>().map_err(|_| "bad_limit");
     let push_ext = |exts: &mut Vec<String>, v: &str| {
@@ -224,9 +281,16 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                 ("--version", None) => return Err("version"),
                 ("--exec" | "--exec-batch", _) => return Err(unsupported_fd_long_reason(flag)),
                 ("--hidden", None) => f.include_hidden = true,
+                ("--no-hidden", None) => f.include_hidden = false,
                 ("--no-ignore", None) => f.skip_ignored = false,
+                ("--ignore", None) => f.skip_ignored = true,
                 ("--no-ignore-vcs", None) if standalone => f.skip_ignored = false,
                 ("--unrestricted", None) => (f.include_hidden, f.skip_ignored) = (true, false),
+                ("--follow", None) if !standalone => follow_err = Some("unsupported_long:--follow"),
+                ("--no-follow", None) if !standalone => follow_err = None,
+                ("--one-file-system" | "--mount" | "--xdev", None) if !standalone => {
+                    f.one_file_system = true;
+                }
                 ("--case-sensitive", None) => f.case_sensitive = Some(true),
                 ("--ignore-case", None) => f.case_sensitive = Some(false),
                 ("--glob", None) => (f.pat_kind, globbed) = (FdPatKind::Glob, true),
@@ -269,16 +333,36 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                         "--type" => parse_type_token(val()?, mode, &mut f.type_mask)?,
                         "--exclude" => f.excludes.push(val()?.into()),
                         "--search-path" => f.search_paths.push(val()?.into()),
-                        "--size" if standalone => {
-                            f.size_specs.push(normalize_fd_size_spec(val()?));
+                        "--size" => {
+                            let v = val()?;
+                            if standalone {
+                                f.size_specs.push(normalize_fd_size_spec(v));
+                            } else {
+                                f.size_limits.push(parse_strict_fd_size(v)?);
+                            }
                         }
-                        "--changed-within" if standalone => {
-                            f.changed_within =
-                                Some(normalize_changed_within(reject_upper_m_unit(val()?)?));
+                        "--changed-within"
+                        | "--change-newer-than"
+                        | "--newer"
+                        | "--changed-after" => {
+                            let v = val()?;
+                            if standalone {
+                                f.changed_within =
+                                    Some(normalize_changed_within(reject_upper_m_unit(v)?));
+                            } else {
+                                reject_upper_m_unit(v).map_err(|_| "bad_time_filter")?;
+                                f.raw_changed_within = Some(v.into());
+                            }
                         }
-                        "--changed-before" if standalone => {
-                            f.changed_before =
-                                Some(normalize_changed_before(reject_upper_m_unit(val()?)?));
+                        "--changed-before" | "--change-older-than" | "--older" => {
+                            let v = val()?;
+                            if standalone {
+                                f.changed_before =
+                                    Some(normalize_changed_before(reject_upper_m_unit(v)?));
+                            } else {
+                                reject_upper_m_unit(v).map_err(|_| "bad_time_filter")?;
+                                f.raw_changed_before = Some(v.into());
+                            }
                         }
                         "--base-directory" => f.base_dir = Some(val()?.into()),
                         "--gen-completions" | "--completions" if standalone => {
@@ -311,10 +395,11 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                     b'0' => f.print0 = true,
                     b'q' => f.quiet = true,
                     b'1' => f.max_results = Some(1),
+                    b'L' if !standalone => follow_err = Some("unsupported_short:-L"),
                     b'l' if standalone => f.list_details = true,
                     b'c' if standalone => f.count_only = true,
                     b'c' | b'd' | b'e' | b't' | b'E' | b'j' | b'n' | b'S'
-                        if standalone || !matches!(bytes[j], b'n' | b'S') =>
+                        if standalone || bytes[j] != b'n' =>
                     {
                         let v = take_short_str(a, j, &args, &mut i, true, "missing_opt_val")?;
                         match bytes[j] {
@@ -328,7 +413,13 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                                     .map_err(|_| "bad_threads")?;
                             }
                             b'n' => f.max_results = Some(parse_lim(v)?),
-                            b'S' => f.size_specs.push(normalize_fd_size_spec(v)),
+                            b'S' => {
+                                if standalone {
+                                    f.size_specs.push(normalize_fd_size_spec(v));
+                                } else {
+                                    f.size_limits.push(parse_strict_fd_size(v)?);
+                                }
+                            }
                             _ => unreachable!(),
                         }
                         break;
@@ -344,6 +435,9 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
         i += 1;
     }
 
+    if let Some(err) = follow_err {
+        return Err(err);
+    }
     let conflict = globbed && fixed || exact_depth && ranged || f.quiet && f.max_results.is_some();
     if !standalone && conflict {
         return Err("conflicting_flags");

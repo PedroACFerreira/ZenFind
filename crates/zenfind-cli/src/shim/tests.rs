@@ -158,14 +158,14 @@ fn walked_under_slices_sorted_entries_in_log_n_and_fd_no_ignore_prunes_hidden_di
     let rules_no_ign = [FdRules::new(cwd.to_str().unwrap(), &cwd, &[], false, false).unwrap()];
     let mut raw_i = os_words("-I .");
     raw_i.push(OsString::from(cwd.to_str().unwrap()));
-    let plan_i = parse_fd_args(&raw_i).unwrap();
+    let plan_i = parse_fd_args(&raw_i, 0).unwrap();
     assert!(
         should_prune_hidden_dirs(&plan_i, &rules_no_ign),
         "`fd -I` without `-H` must still prune hidden directories"
     );
     let mut raw_ih = os_words("-IH .");
     raw_ih.push(OsString::from(cwd.to_str().unwrap()));
-    let plan_ih = parse_fd_args(&raw_ih).unwrap();
+    let plan_ih = parse_fd_args(&raw_ih, 0).unwrap();
     let rules_ih = [FdRules::new(cwd.to_str().unwrap(), &cwd, &[], false, true).unwrap()];
     assert!(!should_prune_hidden_dirs(&plan_ih, &rules_ih));
 }
@@ -240,7 +240,19 @@ fn find_parser_supports_boolean_ast_and_rejects_side_effect_actions() {
         Some("mid_action")
     );
     assert_eq!(
-        parse_newermt_ns("2023-11-14T22:13:20Z"),
+        parse_newermt_ns("2023-11-14T22:13:20Z", 0),
+        Some(1_700_000_000_000_000_000)
+    );
+    assert_eq!(
+        parse_newermt_ns("2023-11-14T17:13:20-05:00", 0),
+        Some(1_700_000_000_000_000_000)
+    );
+    assert_eq!(
+        parse_newermt_ns("now", 1_700_000_000_123_456_789),
+        Some(1_700_000_000_123_456_789)
+    );
+    assert_eq!(
+        parse_newermt_ns("2 hours ago", 1_700_007_200_000_000_000),
         Some(1_700_000_000_000_000_000)
     );
     assert_eq!(
@@ -277,8 +289,20 @@ fn find_parser_supports_boolean_ast_and_rejects_side_effect_actions() {
         Some("unsupported_long:--exec")
     );
     assert_eq!(
-        parse_fd_flags(&os_words("--changed-within 1d"), FdMode::StrictShim).err(),
-        Some("unsupported_long:--changed-within")
+        parse_fd_flags(&os_words("--list-details"), FdMode::StrictShim).err(),
+        Some("unsupported_long:--list-details")
+    );
+    assert!(parse_fd_flags(
+        &os_words("-S +10b -S -1MiB --changed-within 1d --changed-before @1900000000 --no-hidden --ignore --one-file-system -L --no-follow"),
+        FdMode::StrictShim,
+    ).is_ok());
+    assert_eq!(
+        parse_fd_flags(&os_words("--no-follow -L"), FdMode::StrictShim).err(),
+        Some("unsupported_short:-L")
+    );
+    assert_eq!(
+        parse_fd_flags(&os_words("-S 10"), FdMode::StrictShim).err(),
+        Some("bad_size")
     );
     assert_eq!(
         parse_fd_flags(&os_words("--secret_user_flag_xyz"), FdMode::StrictShim).err(),
@@ -338,10 +362,10 @@ fn plocate_parser_covers_common_agent_flags() {
     let shallow = parse_find_args(&os_words(". -maxdepth 1 -type f"), 0).unwrap();
     assert_eq!(shallow.max_depth, Some(1));
     let pf_quit = parse_find_args(
-        &os_words("./// -printf %T+|%A@|%C@|%k|%10s|%-12P|%l\\n -quit"),
+        &os_words("./// -printf %T+|%A@|%C@|%k|%b|%u|%U|%g|%G|%M|%TY-%Tm-%TdT%TH:%TM:%TS|%TF|%TR|%TT|%08s|%.4m|%06d|%-12P|%l\\r\\n -quit"),
         0,
     )
     .unwrap();
     assert!(pf_quit.quit_first);
-    assert!(parse_printf_fmt("%08s").is_err());
+    assert!(parse_printf_fmt("%#8m").is_err());
 }

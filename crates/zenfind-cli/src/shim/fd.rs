@@ -7,31 +7,47 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, IsTerminal};
 #[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::common::{one_of, quoted};
-use crate::fd_engine::{FdFlags, FdMode, FdPatKind, parse_fd_flags};
+use crate::fd_engine::{FdFlags, FdMode, FdPatKind, TYPE_FILE, TYPE_SYMLINK, parse_fd_flags};
 use crate::fd_rules::{FdRules, RULE_NAMES};
-use zenfind_core::paths::{canonicalize, str_is_under_dir};
+use zenfind_core::paths::{canonicalize, is_same_path, lexical_clean_abs, str_is_under_dir};
 use zenfind_core::query::extract_regex_required_literals_min;
 use zenfind_core::search::IGNORED_DIR_NAMES;
 
 use super::listing::{
-    ALL_TYPES, Listing, Target, Verdict, below, has_overlap, has_umbrella, is_closed, logical_cwd,
-    resolve_target, with_slash,
+    ALL_TYPES, DevTracker, Listing, Target, Verdict, below, charge_stat, has_overlap, has_umbrella,
+    is_broken_or_loop_link_err, is_closed, logical_cwd, parse_iso_datetime_ns, resolve_target,
+    subtract_local_days_ns, with_slash,
 };
 #[cfg(not(unix))]
-use super::portable::OsStrExt;
+use super::portable::{MetadataExt, OsStrExt};
 use super::{Sink, Stop, any_of, base_name, compile_bytes_regex, longest_literal, superset_glob};
 
 pub(super) struct FdPlan {
     pub(super) flags: FdFlags,
+    changed_within_ns: Option<i128>,
+    changed_before_ns: Option<i128>,
     matcher: Option<regex::bytes::Regex>,
     pattern_targets_hidden: bool,
     narrow: String,
     pub(super) targets: Vec<Target>,
     rules: Vec<FdRules>,
+}
+
+impl FdPlan {
+    pub(super) fn has_stat_or_xdev(&self) -> bool {
+        self.flags.one_file_system
+            || !self.flags.size_limits.is_empty()
+            || self.changed_within_ns.is_some()
+            || self.changed_before_ns.is_some()
+    }
+
+    pub(super) fn needs_hold_flush(&self) -> bool {
+        self.targets.len() > 1 || self.flags.skip_ignored || self.has_stat_or_xdev()
+    }
 }
 
 /// The regex `fd` matches names (or, with `-p`, absolute paths) against, and a query for a superset.
@@ -181,8 +197,96 @@ fn has_unusual_fd_config() -> bool {
         || sys_git_unusual
 }
 
-pub(super) fn parse_fd_args(raw_args: &[OsString]) -> Result<FdPlan, &'static str> {
+fn ancestors_have_fd_or_ignore(start: Option<&Path>) -> bool {
+    let mut cur = start;
+    while let Some(dir) = cur {
+        if dir.join(".fdignore").exists() || dir.join(".ignore").exists() {
+            return true;
+        }
+        cur = dir.parent();
+    }
+    false
+}
+
+fn parse_fd_time_cutoff_ns(spec: &str, start_ns: i128) -> Option<i128> {
+    if spec.is_empty() || spec.trim_ascii() != spec {
+        return None;
+    }
+    if let Some(epoch) = spec.strip_prefix('@') {
+        if epoch.is_empty() || !epoch.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let secs = epoch.parse::<u64>().ok()?;
+        return (secs <= i64::MAX as u64).then(|| i128::from(secs) * 1_000_000_000);
+    }
+    if let Some(ns) = parse_iso_datetime_ns(spec) {
+        return Some(ns);
+    }
+    let mut rest = spec;
+    let mut days: u64 = 0;
+    let mut subday_ns: i128 = 0;
+    while !rest.is_empty() {
+        let d_end = rest
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if d_end == 0 {
+            return None;
+        }
+        let n = rest[..d_end].parse::<u64>().ok()?;
+        if n > 100_000_000 {
+            return None;
+        }
+        rest = rest[d_end..].trim_start_matches(' ');
+        let u_end = rest
+            .bytes()
+            .position(|b| !b.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        if u_end == 0 {
+            return None;
+        }
+        let unit = &rest[..u_end];
+        rest = rest[u_end..].trim_start_matches(' ');
+        match unit.to_ascii_lowercase().as_str() {
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
+                subday_ns = subday_ns.checked_add(i128::from(n) * 1_000_000)?;
+            }
+            "s" | "sec" | "secs" | "second" | "seconds" => {
+                subday_ns = subday_ns.checked_add(i128::from(n) * 1_000_000_000)?;
+            }
+            "m" | "min" | "mins" | "minute" | "minutes" => {
+                subday_ns = subday_ns.checked_add(i128::from(n) * 60_000_000_000)?;
+            }
+            "h" | "hr" | "hrs" | "hour" | "hours" => {
+                subday_ns = subday_ns.checked_add(i128::from(n) * 3_600_000_000_000)?;
+            }
+            "d" | "day" | "days" => {
+                days = days.checked_add(n)?;
+            }
+            "w" | "week" | "weeks" => {
+                days = days.checked_add(n.checked_mul(7)?)?;
+            }
+            _ => return None,
+        }
+    }
+    let base = if days > 0 {
+        subtract_local_days_ns(start_ns, days, false)?
+    } else {
+        start_ns
+    };
+    base.checked_sub(subday_ns)
+}
+
+pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdPlan, &'static str> {
     let mut flags = parse_fd_flags(raw_args, FdMode::StrictShim)?;
+    let changed_within_ns = match &flags.raw_changed_within {
+        Some(s) => Some(parse_fd_time_cutoff_ns(s, start_ns).ok_or("bad_time_filter")?),
+        None => None,
+    };
+    let changed_before_ns = match &flags.raw_changed_before {
+        Some(s) => Some(parse_fd_time_cutoff_ns(s, start_ns).ok_or("bad_time_filter")?),
+        None => None,
+    };
     match flags.color.as_str() {
         "never" => {}
         "auto" if flags.quiet || !io::stdout().is_terminal() => {}
@@ -213,9 +317,28 @@ pub(super) fn parse_fd_args(raw_args: &[OsString]) -> Result<FdPlan, &'static st
         }
         cwd = canonicalize(&dir).map_err(|_| "bad_base_directory")?;
     }
+    let resolve_fd_root = |raw: &str| -> Result<Target, &'static str> {
+        let t = resolve_target(raw, &cwd, true)?;
+        let lex_abs = lexical_clean_abs(&cwd.join(raw), &cwd);
+        if !is_same_path(Path::new(&t.canon), &lex_abs) {
+            if flags.full_path {
+                return Err("symlink_in_root");
+            }
+            if flags.skip_ignored {
+                let canon_path = Path::new(&t.canon);
+                if !canon_path.join(".git").exists()
+                    || ancestors_have_fd_or_ignore(lex_abs.parent())
+                    || ancestors_have_fd_or_ignore(canon_path.parent())
+                {
+                    return Err("symlink_in_root");
+                }
+            }
+        }
+        Ok(t)
+    };
     let mut targets = Vec::new();
     if explicit.is_empty() {
-        let mut t = resolve_target(".", &cwd, false)?;
+        let mut t = resolve_fd_root(".")?;
         if flags.absolute_path {
             t.prefix = with_slash(&t.canon);
         } else if !flags.print0 || flags.strip_cwd_prefix {
@@ -227,7 +350,7 @@ pub(super) fn parse_fd_args(raw_args: &[OsString]) -> Result<FdPlan, &'static st
             return Err("conflicting_flags");
         }
         for raw in &explicit {
-            let mut t = resolve_target(raw, &cwd, false)?;
+            let mut t = resolve_fd_root(raw)?;
             // `-p` matches the folder as typed (`a/../b`, `a//b`), which the index does not know.
             let typed = raw.strip_suffix('/').unwrap_or(raw);
             let typed = typed.trim_start_matches("./");
@@ -319,6 +442,8 @@ pub(super) fn parse_fd_args(raw_args: &[OsString]) -> Result<FdPlan, &'static st
 
     Ok(FdPlan {
         flags,
+        changed_within_ns,
+        changed_before_ns,
         matcher,
         pattern_targets_hidden,
         narrow,
@@ -364,10 +489,24 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
     let mut rules = std::mem::take(&mut plan.rules);
     let plan = &*plan;
     let flags = &plan.flags;
+    let stat_calls = std::cell::Cell::new(0usize);
+    let devs = DevTracker::new(&stat_calls);
     let index_of = |t: &Target| plan.targets.iter().position(|x| std::ptr::eq(x, t));
     let judge = |rules: &mut [FdRules], canon: &str, closed: bool| {
+        let is_target = plan.targets.iter().any(|t| t.canon == canon);
+        if flags.one_file_system && !is_target {
+            let mut opened = false;
+            for t in plan.targets.iter() {
+                if let Some(rel) = below(t, canon) {
+                    opened |= devs.on_target_dev(t, rel.as_bytes())?;
+                }
+            }
+            if !opened {
+                return Ok(Verdict::Skipped(canon.to_string()));
+            }
+        }
         if closed {
-            return if is_closed(canon) && plan.targets.iter().all(|t| t.canon != canon) {
+            return if is_closed(canon) && !is_target {
                 Ok(Verdict::Skipped(canon.to_string()))
             } else {
                 Err("unreadable_folder")
@@ -386,6 +525,7 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
     };
     let rule_files = one_of(&RULE_NAMES.map(|n| quoted("glob", n)));
     let wanted_fd = match flags.type_mask {
+        0 if !flags.size_limits.is_empty() => TYPE_FILE | TYPE_SYMLINK,
         0 => ALL_TYPES,
         mask => mask,
     };
@@ -481,6 +621,20 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
         listing.walk_pruned = Some(&walk_pruned_fd);
     }
     listing.max_depth = flags.max_depth;
+    listing.xdev = flags.one_file_system;
+    let needs_entry_stat = !flags.size_limits.is_empty()
+        || plan.changed_within_ns.is_some()
+        || plan.changed_before_ns.is_some();
+    if needs_entry_stat
+        && !flags.skip_ignored
+        && plan.matcher.is_none()
+        && flags.exts.is_empty()
+        && flags.excludes.is_empty()
+        && !flags.quiet
+        && flags.max_results.is_none()
+    {
+        listing.stat_calls = Some(&stat_calls);
+    }
     for (t, r) in plan.targets.iter().zip(&rules) {
         let base = t.canon.trim_end_matches('/');
         for &ign in IGNORED_DIR_NAMES {
@@ -515,6 +669,12 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
                     if is_rule_file(name)
                         && let Some(i) = index_of(t)
                     {
+                        if flags.one_file_system
+                            && let Some(slash) = memchr::memrchr(b'/', rel)
+                            && !devs.parent_on_dev(t, &rel[..slash])?
+                        {
+                            return Ok(true);
+                        }
                         let dir = &rel[..rel.len() - name.len()];
                         let full = [t.canon.trim_end_matches('/').as_bytes(), b"/", dir].concat();
                         found[i].insert(full[..full.len() - 1].to_vec());
@@ -599,7 +759,16 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
         },
         |_| Ok(true),
         |t, rel, is_dir, _| {
+            if is_dir && !flags.size_limits.is_empty() {
+                return Ok(true);
+            }
             if !fd_name_matches(plan, base_name(rel)) {
+                return Ok(true);
+            }
+            if flags.one_file_system
+                && let Some(slash) = memchr::memrchr(b'/', rel)
+                && !devs.parent_on_dev(t, &rel[..slash])?
+            {
                 return Ok(true);
             }
             t.write_canon(rel, &mut path);
@@ -618,6 +787,50 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
             }
             if !admitted {
                 return Ok(true);
+            }
+            if needs_entry_stat {
+                charge_stat(&stat_calls).map_err(Stop::Source)?;
+                let p = Path::new(OsStr::from_bytes(&path));
+                let lmeta = match fs::symlink_metadata(p) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+                    Err(_) => return Err(Stop::Source("lstat_error")),
+                };
+                if let Some(cutoff) = plan.changed_within_ns {
+                    let mtime_ns =
+                        i128::from(lmeta.mtime()) * 1_000_000_000 + i128::from(lmeta.mtime_nsec());
+                    if mtime_ns <= cutoff {
+                        return Ok(true);
+                    }
+                }
+                if let Some(cutoff) = plan.changed_before_ns {
+                    let mtime_ns =
+                        i128::from(lmeta.mtime()) * 1_000_000_000 + i128::from(lmeta.mtime_nsec());
+                    if mtime_ns >= cutoff {
+                        return Ok(true);
+                    }
+                }
+                if !flags.size_limits.is_empty() {
+                    let ft = lmeta.file_type();
+                    if ft.is_symlink() {
+                        if !flags.size_limits.iter().all(|lim| lim.matches(lmeta.len())) {
+                            return Ok(true);
+                        }
+                        charge_stat(&stat_calls).map_err(Stop::Source)?;
+                        match fs::metadata(p) {
+                            Ok(target_meta) if target_meta.is_file() => {}
+                            Ok(_) => return Ok(true),
+                            Err(e) if is_broken_or_loop_link_err(&e) => return Ok(true),
+                            Err(_) => return Err(Stop::Source("lstat_error")),
+                        }
+                    } else if ft.is_file() {
+                        if !flags.size_limits.iter().all(|lim| lim.matches(lmeta.len())) {
+                            return Ok(true);
+                        }
+                    } else {
+                        return Ok(true);
+                    }
+                }
             }
             found += 1;
             if flags.quiet {

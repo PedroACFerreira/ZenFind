@@ -10,21 +10,21 @@ use std::io::{self, IsTerminal, Write};
 #[cfg(unix)]
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::Path;
-#[cfg(unix)]
-use std::sync::OnceLock;
 
 use crate::common::{
-    days_from_civil, is_digits, is_trivial_pattern, next_str, os_args_to_str, split_find_size,
-    split_sign,
+    is_digits, is_trivial_pattern, next_str, os_args_to_str, split_find_size, split_sign,
 };
 use crate::fd_engine::{TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, flag_reason};
 use zenfind_core::paths::slash_depth;
 use zenfind_core::query::glob_match_fnmatch;
 use zenfind_core::search::IGNORED_DIR_NAMES;
 
+#[cfg(unix)]
+use super::listing::ensure_tz_init;
 use super::listing::{
-    ALL_TYPES, Listing, STAT_CAP, Target, Verdict, below, has_overlap, has_umbrella, is_closed,
-    logical_cwd, resolve_maxdepth0_target, resolve_target, type_of,
+    ALL_TYPES, DevTracker, Listing, Target, Verdict, below, charge_stat, has_overlap, has_umbrella,
+    is_broken_or_loop_link_err, is_closed, logical_cwd, parse_frac_ns, parse_iso_datetime_ns,
+    resolve_find_target, resolve_maxdepth0_target, subtract_local_days_ns, type_of,
 };
 #[cfg(not(unix))]
 use super::portable::{MetadataExt, OsStrExt, R_OK, W_OK, X_OK};
@@ -67,6 +67,15 @@ pub(super) enum TimeField {
 }
 
 impl TimeField {
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            b'm' => Some(Self::Mtime),
+            b'a' => Some(Self::Atime),
+            b'c' => Some(Self::Ctime),
+            _ => None,
+        }
+    }
+
     fn ns(self, m: &fs::Metadata) -> i128 {
         let (s, ns) = match self {
             Self::Mtime => (m.mtime(), m.mtime_nsec()),
@@ -98,7 +107,15 @@ pub(super) enum StatPred {
         field: TimeField,
         cmp: Cmp,
     },
-    NewerNs(i128),
+    Newer {
+        field: TimeField,
+        ns: i128,
+    },
+    SameFile {
+        dev: u64,
+        ino: u64,
+    },
+    Xtype(u8),
     Empty,
     Access(i32),
     Perm {
@@ -210,8 +227,8 @@ impl FindExpr {
     /// Whether no entry can come out as `v` without at least one `lstat`.
     fn implies_stat(&self, v: bool) -> bool {
         match self {
-            // `-lname` is false for a folder without looking.
-            Self::Stat(sp) => v || !matches!(sp, StatPred::Lname { .. }),
+            // `-lname` and `-xtype` can settle on a folder from the listing without `lstat`.
+            Self::Stat(sp) => v || !matches!(sp, StatPred::Lname { .. } | StatPred::Xtype(_)),
             Self::Not(x) => x.implies_stat(!v),
             Self::And(a, b) | Self::Or(a, b) if v == matches!(self, Self::Or(..)) => {
                 a.implies_stat(v) && b.implies_stat(v)
@@ -223,7 +240,7 @@ impl FindExpr {
 
     pub(super) fn expr_always_needs_stat(&self, wanted: u8) -> bool {
         match self {
-            Self::Stat(StatPred::Lname { .. }) => (wanted & TYPE_DIR) == 0,
+            Self::Stat(StatPred::Lname { .. } | StatPred::Xtype(_)) => (wanted & TYPE_DIR) == 0,
             Self::Stat(_) => true,
             Self::Not(x) => x.expr_always_needs_stat(wanted),
             Self::And(a, b) | Self::Or(a, b) => {
@@ -245,13 +262,28 @@ pub(super) enum PrintfKind {
     Depth,
     Size,
     Blocks1K,
+    Blocks512,
     Ino,
     Nlink,
     ModeOct,
+    SymMode,
+    UserName,
+    UidNum,
+    GroupName,
+    GidNum,
     TypeChar,
     LinkTarget,
     MtimeSec,
     MtimePlus,
+    MtimeY,
+    MtimeM,
+    MtimeD,
+    MtimeH,
+    MtimeMin,
+    MtimeS,
+    MtimeF,
+    MtimeR,
+    MtimeT,
     AtimeSec,
     CtimeSec,
 }
@@ -262,28 +294,25 @@ pub(super) enum PrintfItem {
     Field {
         kind: PrintfKind,
         width: u16,
+        precision: Option<u16>,
         left_align: bool,
+        zero_pad: bool,
     },
 }
 
 impl PrintfItem {
     fn needs_stat(&self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::Field {
-                kind: PrintfKind::Size
-                    | PrintfKind::Blocks1K
-                    | PrintfKind::Ino
-                    | PrintfKind::Nlink
-                    | PrintfKind::ModeOct
-                    | PrintfKind::TypeChar
-                    | PrintfKind::LinkTarget
-                    | PrintfKind::MtimeSec
-                    | PrintfKind::MtimePlus
-                    | PrintfKind::AtimeSec
-                    | PrintfKind::CtimeSec,
-                ..
-            }
+            Self::Lit(_)
+                | Self::Field {
+                    kind: PrintfKind::Path
+                        | PrintfKind::File
+                        | PrintfKind::Head
+                        | PrintfKind::RelPath
+                        | PrintfKind::Depth,
+                    ..
+                }
         )
     }
 
@@ -403,7 +432,10 @@ fn find_takes_one_arg(tok: &str) -> bool {
             | "-fstype"
             | "-context"
             | "-printf"
-    )
+    ) || (tok.len() == 8
+        && tok.starts_with("-newer")
+        && matches!(tok.as_bytes()[6], b'a' | b'c' | b'm' | b'B')
+        && matches!(tok.as_bytes()[7], b'a' | b'c' | b'm' | b'B' | b't'))
 }
 
 #[rustfmt::skip]
@@ -528,22 +560,7 @@ pub(super) fn parse_perm_spec(spec: &str) -> Option<(FindExpr, bool)> {
     Some((FindExpr::Stat(StatPred::Perm { op, mask }), false))
 }
 
-fn is_leap_year(y: i32) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
-}
-
-fn parse_frac_ns(frac: &str) -> Option<i128> {
-    if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let mut ns = 0i128;
-    for k in 0..9 {
-        ns = ns * 10 + frac.as_bytes().get(k).map_or(0, |&b| (b - b'0') as i128);
-    }
-    Some(ns)
-}
-
-pub(super) fn parse_newermt_ns(spec: &str) -> Option<i128> {
+pub(super) fn parse_newermt_ns(spec: &str, start_ns: i128) -> Option<i128> {
     if let Some(epoch_s) = spec.strip_prefix('@') {
         let (sec, ns) = match epoch_s.split_once('.') {
             Some((sec, _)) if sec.starts_with('-') => return None,
@@ -553,115 +570,29 @@ pub(super) fn parse_newermt_ns(spec: &str) -> Option<i128> {
         return Some((sec.parse::<i64>().ok()? as i128) * 1_000_000_000 + ns);
     }
 
-    // The `len` digits at `at`.
-    let num = |s: &str, at: usize, len: usize| -> Option<u32> {
-        s.get(at..at + len).filter(|d| is_digits(d))?.parse().ok()
-    };
-    let b = spec.as_bytes();
-    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
-        return None;
+    let trimmed = spec.trim_ascii();
+    if trimmed.eq_ignore_ascii_case("now") {
+        return Some(start_ns);
     }
-    let year = num(spec, 0, 4)? as i32;
-    let (month, day) = (num(spec, 5, 2)?, num(spec, 8, 2)?);
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
-        return None;
-    }
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year(year) => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if !(1..=max_day).contains(&day) {
-        return None;
-    }
-
-    let tail = &spec[10..];
-    let (hour, min, sec, nsec, is_utc) = if tail.is_empty() {
-        (0u32, 0u32, 0u32, 0i128, false)
-    } else {
-        if !matches!(tail.as_bytes()[0], b'T' | b' ') {
-            return None;
-        }
-        let rest = &tail[1..];
-        let (rest, is_utc) = match rest.strip_suffix('Z') {
-            Some(s) => (s, true),
-            None => (rest, false),
-        };
-        let (hms, nsec) = match rest.split_once('.') {
-            Some((h, f)) => (h, parse_frac_ns(f)?),
-            None => (rest, 0i128),
-        };
-        let hb = hms.as_bytes();
-        let (hh, mm, ss) = match hb.len() {
-            5 if hb[2] == b':' => (num(hms, 0, 2)?, num(hms, 3, 2)?, 0),
-            8 if hb[2] == b':' && hb[5] == b':' => {
-                (num(hms, 0, 2)?, num(hms, 3, 2)?, num(hms, 6, 2)?)
-            }
-            _ => return None,
-        };
-        if hh > 23 || mm > 59 || ss > 59 {
-            return None;
-        }
-        (hh, mm, ss, nsec, is_utc)
-    };
-
-    if is_utc {
-        let days = days_from_civil(year as i64, month as i64, day as i64);
-        let epoch = days * 86_400 + (hour as i64) * 3_600 + (min as i64) * 60 + (sec as i64);
-        return Some((epoch as i128) * 1_000_000_000 + nsec);
-    }
-
-    let epoch = local_epoch((
-        year - 1900,
-        month as i32 - 1,
-        day as i32,
-        hour as i32,
-        min as i32,
-        sec as i32,
-    ))?;
-    Some((epoch as i128) * 1_000_000_000 + nsec)
-}
-
-/// The moment a local clock shows `expected` (a `tm`'s year, month, day, hour, minute, second), unless
-/// it skips that time or shows it twice.
-#[cfg(unix)]
-fn local_epoch(expected: (i32, i32, i32, i32, i32, i32)) -> Option<i64> {
-    static TZ_INIT: OnceLock<()> = OnceLock::new();
-    TZ_INIT.get_or_init(|| unsafe {
-        libc::tzset();
-    });
-    let try_mk = |isdst: i32| -> Option<i64> {
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        tm.tm_year = expected.0;
-        tm.tm_mon = expected.1;
-        tm.tm_mday = expected.2;
-        tm.tm_hour = expected.3;
-        tm.tm_min = expected.4;
-        tm.tm_sec = expected.5;
-        tm.tm_isdst = isdst;
-        // 32-bit on some systems.
-        #[allow(clippy::unnecessary_cast)]
-        let t = unsafe { libc::mktime(&mut tm) } as i64;
-        (t != -1
-            && (
-                tm.tm_year, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec,
-            ) == expected)
-            .then_some(t)
-    };
-    let t_auto = try_mk(-1)?;
-    if let (Some(t0), Some(t1)) = (try_mk(0), try_mk(1))
-        && t0 != t1
+    let parts: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+    if let [n_str, unit_str, ago_str] = parts.as_slice()
+        && ago_str.eq_ignore_ascii_case("ago")
+        && is_digits(n_str)
     {
-        return None;
+        let n: u64 = n_str.parse().ok().filter(|&v| v <= 100_000_000)?;
+        return match unit_str.to_ascii_lowercase().as_str() {
+            "sec" | "secs" | "second" | "seconds" => Some(start_ns - (n as i128) * 1_000_000_000),
+            "min" | "mins" | "minute" | "minutes" => Some(start_ns - (n as i128) * 60_000_000_000),
+            "hour" | "hours" => Some(start_ns - (n as i128) * 3_600_000_000_000),
+            "day" | "days" => subtract_local_days_ns(start_ns, n, true),
+            "week" | "weeks" => n
+                .checked_mul(7)
+                .and_then(|d| subtract_local_days_ns(start_ns, d, true)),
+            _ => None,
+        };
     }
-    Some(t_auto)
-}
 
-#[cfg(not(unix))]
-fn local_epoch(_expected: (i32, i32, i32, i32, i32, i32)) -> Option<i64> {
-    None
+    parse_iso_datetime_ns(spec)
 }
 
 pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static str> {
@@ -673,6 +604,7 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
             b'\\' => {
                 lit.push(match rest.next().ok_or(BAD)? {
                     b'n' => b'\n',
+                    b'r' => b'\r',
                     b't' => b'\t',
                     b'\\' => b'\\',
                     b'0' if !rest.peek().is_some_and(|nx| matches!(nx, b'0'..=b'7')) => 0,
@@ -685,9 +617,15 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                     lit.push(b'%');
                     continue;
                 }
-                let left_align = rest.next_if_eq(&b'-').is_some();
-                if rest.peek().is_some_and(|&d| d == b'0') {
-                    return Err(BAD);
+                let (mut left_align, mut zero_pad) = (false, false);
+                loop {
+                    if rest.next_if_eq(&b'-').is_some() {
+                        left_align = true;
+                    } else if rest.next_if_eq(&b'0').is_some() {
+                        zero_pad = true;
+                    } else {
+                        break;
+                    }
                 }
                 let mut width = 0u16;
                 while let Some(d) = rest.next_if(u8::is_ascii_digit) {
@@ -697,10 +635,32 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                         .filter(|&w| w <= 4096)
                         .ok_or(BAD)?;
                 }
+                let precision = if rest.next_if_eq(&b'.').is_some() {
+                    let mut p = 0u16;
+                    while let Some(d) = rest.next_if(u8::is_ascii_digit) {
+                        p = p
+                            .checked_mul(10)
+                            .and_then(|v| v.checked_add(u16::from(d - b'0')))
+                            .filter(|&v| v <= 4096)
+                            .ok_or(BAD)?;
+                    }
+                    Some(p)
+                } else {
+                    None
+                };
                 let kind = match rest.next().ok_or(BAD)? {
                     b'T' => match rest.next().ok_or(BAD)? {
                         b'@' => PrintfKind::MtimeSec,
                         b'+' => PrintfKind::MtimePlus,
+                        b'Y' => PrintfKind::MtimeY,
+                        b'm' => PrintfKind::MtimeM,
+                        b'd' => PrintfKind::MtimeD,
+                        b'H' => PrintfKind::MtimeH,
+                        b'M' => PrintfKind::MtimeMin,
+                        b'S' => PrintfKind::MtimeS,
+                        b'F' => PrintfKind::MtimeF,
+                        b'R' => PrintfKind::MtimeR,
+                        b'T' => PrintfKind::MtimeT,
                         _ => return Err(BAD),
                     },
                     b'A' if rest.next() == Some(b'@') => PrintfKind::AtimeSec,
@@ -712,9 +672,15 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                     b'd' => PrintfKind::Depth,
                     b's' => PrintfKind::Size,
                     b'k' => PrintfKind::Blocks1K,
+                    b'b' => PrintfKind::Blocks512,
                     b'i' => PrintfKind::Ino,
                     b'n' => PrintfKind::Nlink,
                     b'm' => PrintfKind::ModeOct,
+                    b'M' => PrintfKind::SymMode,
+                    b'u' => PrintfKind::UserName,
+                    b'U' => PrintfKind::UidNum,
+                    b'g' => PrintfKind::GroupName,
+                    b'G' => PrintfKind::GidNum,
                     b'y' => PrintfKind::TypeChar,
                     b'l' => PrintfKind::LinkTarget,
                     _ => return Err(BAD),
@@ -722,7 +688,9 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                 PrintfItem::Field {
                     kind,
                     width,
+                    precision,
                     left_align,
+                    zero_pad,
                 }
             }
             _ => {
@@ -996,7 +964,14 @@ pub(super) fn parse_find_args(
     let mut perm_zero_warnings: Vec<String> = Vec::new();
     let parsed_preds: Vec<FindExpr> = branches
         .iter()
-        .map(|b| FindParser::parse(b.preds, follow_cmdline_links, &mut perm_zero_warnings))
+        .map(|b| {
+            FindParser::parse(
+                b.preds,
+                follow_cmdline_links,
+                start_ns,
+                &mut perm_zero_warnings,
+            )
+        })
         .collect::<Result<_, _>>()?;
     let quits = |b: &Branch<'_>| {
         matches!(
@@ -1083,7 +1058,7 @@ pub(super) fn parse_find_args(
         let cwd = logical_cwd()?;
         let targets = raw_roots
             .iter()
-            .map(|raw| resolve_target(raw, &cwd, follow_cmdline_links))
+            .map(|raw| resolve_find_target(raw, &cwd, follow_cmdline_links))
             .collect::<Result<Vec<_>, _>>()?;
         // An entry in two of the folders has a different depth in each, so one listing cannot serve both.
         if (max_depth.is_some() || min_depth.is_some()) && has_overlap(&targets) {
@@ -1111,11 +1086,48 @@ pub(super) fn parse_find_args(
     })
 }
 
+fn parse_type_mask(raw: &str) -> Result<u8, &'static str> {
+    let mut mask = 0u8;
+    for part in raw.split(',') {
+        let bit = match part {
+            "f" => TYPE_FILE,
+            "d" => TYPE_DIR,
+            "l" => TYPE_SYMLINK,
+            _ => return Err("unsupported_type"),
+        };
+        if mask & bit != 0 {
+            return Err("duplicate_type");
+        }
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+fn parse_newer_spec(tok: &str) -> Option<(TimeField, Option<TimeField>)> {
+    match tok {
+        "-newer" => Some((TimeField::Mtime, Some(TimeField::Mtime))),
+        "-anewer" => Some((TimeField::Atime, Some(TimeField::Mtime))),
+        "-cnewer" => Some((TimeField::Ctime, Some(TimeField::Mtime))),
+        _ if tok.len() == 8 && tok.starts_with("-newer") => {
+            let [x, y] = [tok.as_bytes()[6], tok.as_bytes()[7]];
+            let xf = TimeField::from_byte(x)?;
+            let yf = if y == b't' {
+                None
+            } else {
+                Some(TimeField::from_byte(y)?)
+            };
+            Some((xf, yf))
+        }
+        _ => None,
+    }
+}
+
 /// Parses the tests of one branch.
 struct FindParser<'a, 'w> {
     toks: &'a [&'a str],
     pos: usize,
     follow_cmdline_links: bool,
+    start_ns: i128,
     perm_zero_warnings: &'w mut Vec<String>,
 }
 
@@ -1125,6 +1137,7 @@ impl<'a, 'w> FindParser<'a, 'w> {
     fn parse(
         toks: &'a [&'a str],
         follow_cmdline_links: bool,
+        start_ns: i128,
         perm_zero_warnings: &'w mut Vec<String>,
     ) -> Parsed {
         if toks.is_empty() {
@@ -1134,6 +1147,7 @@ impl<'a, 'w> FindParser<'a, 'w> {
             toks,
             pos: 0,
             follow_cmdline_links,
+            start_ns,
             perm_zero_warnings,
         };
         let parsed = p.any_of()?;
@@ -1231,21 +1245,11 @@ impl<'a, 'w> FindParser<'a, 'w> {
                 }
             }
             "-type" => {
-                let mut mask = 0u8;
-                for part in self.pull("missing_type_arg")?.split(',') {
-                    let bit = match part {
-                        "f" => TYPE_FILE,
-                        "d" => TYPE_DIR,
-                        "l" => TYPE_SYMLINK,
-                        _ => return Err("unsupported_type"),
-                    };
-                    if mask & bit != 0 {
-                        return Err("duplicate_type");
-                    }
-                    mask |= bit;
-                }
-                return Ok(FindExpr::Type(mask));
+                return Ok(FindExpr::Type(parse_type_mask(
+                    self.pull("missing_type_arg")?,
+                )?));
             }
+            "-xtype" => StatPred::Xtype(parse_type_mask(self.pull(bad)?)?),
             "-size" => {
                 let (sign, n, unit) = split_find_size(self.pull(bad)?).ok_or(bad)?;
                 let cmp = Cmp::signed(sign, n);
@@ -1267,16 +1271,36 @@ impl<'a, 'w> FindParser<'a, 'w> {
                     StatPred::TimeDay { field, cmp }
                 }
             }
-            "-newer" => {
+            "-samefile" => {
                 let file = self.pull(bad)?;
                 let meta = if self.follow_cmdline_links {
                     fs::metadata(file)
                 } else {
                     fs::symlink_metadata(file)
-                };
-                StatPred::NewerNs(TimeField::Mtime.ns(&meta.map_err(|_| bad)?))
+                }
+                .map_err(|_| bad)?;
+                StatPred::SameFile {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                }
             }
-            "-newermt" => StatPred::NewerNs(parse_newermt_ns(self.pull(bad)?).ok_or(bad)?),
+            _ if parse_newer_spec(tok).is_some() => {
+                let (field, ref_kind) = parse_newer_spec(tok).unwrap();
+                let arg = self.pull(bad)?;
+                let ns = match ref_kind {
+                    Some(ref_field) => {
+                        let meta = if self.follow_cmdline_links {
+                            fs::metadata(arg)
+                        } else {
+                            fs::symlink_metadata(arg)
+                        }
+                        .map_err(|_| bad)?;
+                        ref_field.ns(&meta)
+                    }
+                    None => parse_newermt_ns(arg, self.start_ns).ok_or(bad)?,
+                };
+                StatPred::Newer { field, ns }
+            }
             "-empty" => StatPred::Empty,
             "-executable" => StatPred::Access(X_OK),
             "-readable" => StatPred::Access(R_OK),
@@ -1339,15 +1363,6 @@ fn eval_pure_expr(e: &FindExpr, path: &[u8], name: &[u8], kind: u8) -> bool {
 fn type_is_listed(mask: u8, kind: u8, wanted_nondir: u8) -> bool {
     let nd = mask & wanted_nondir;
     kind == TYPE_DIR || nd == 0 || nd == wanted_nondir
-}
-
-fn charge_stat(stat_calls: &std::cell::Cell<usize>) -> Result<(), &'static str> {
-    let cur = stat_calls.get();
-    if cur >= STAT_CAP {
-        return Err("stat_cap");
-    }
-    stat_calls.set(cur + 1);
-    Ok(())
 }
 
 enum EvalErr {
@@ -1483,7 +1498,36 @@ fn eval_stat_pred(sp: &StatPred, ctx: &mut CandCtx<'_>) -> Result<bool, EvalErr>
                 }
             })
         }
-        StatPred::NewerNs(ref_ns) => Ok(TimeField::Mtime.ns(ctx.lmeta()?) > *ref_ns),
+        StatPred::Newer { field, ns } => Ok(field.ns(ctx.lmeta()?) > *ns),
+        StatPred::SameFile { dev, ino } => {
+            let m = ctx.lmeta()?;
+            Ok(m.dev() == *dev && m.ino() == *ino)
+        }
+        StatPred::Xtype(mask) => {
+            if ctx.follow_link {
+                ctx.bump_stat()?;
+                let p = Path::new(OsStr::from_bytes(ctx.path));
+                let m = fs::symlink_metadata(p).map_err(|e| EvalErr::io(&e, "lstat_error"))?;
+                return Ok(type_of(m.file_type()) & *mask != 0);
+            }
+            let kind = ctx.exact_kind()?;
+            if kind != TYPE_SYMLINK {
+                return Ok(kind & *mask != 0);
+            }
+            ctx.bump_stat()?;
+            let p = Path::new(OsStr::from_bytes(ctx.path));
+            match fs::metadata(p) {
+                Ok(m) => Ok(type_of(m.file_type()) & *mask != 0),
+                Err(e) if is_broken_or_loop_link_err(&e) => {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        let _ = fs::symlink_metadata(p)
+                            .map_err(|le| EvalErr::io(&le, "lstat_error"))?;
+                    }
+                    Ok((TYPE_SYMLINK & *mask) != 0)
+                }
+                Err(_) => Err(Stop::Source("xtype_error").into()),
+            }
+        }
         StatPred::Empty => {
             let ft = ctx.lmeta()?.file_type();
             if ft.is_file() {
@@ -1562,35 +1606,181 @@ fn type_char(ft: fs::FileType) -> u8 {
     b'U'
 }
 
+fn format_sym_mode(ft: fs::FileType, mode: u32) -> [u8; 10] {
+    let tc = match type_char(ft) {
+        b'f' => b'-',
+        b'U' => b'?',
+        other => other,
+    };
+    let x_or = |has_x: bool, has_special: bool, lo: u8, hi: u8| match (has_special, has_x) {
+        (true, true) => lo,
+        (true, false) => hi,
+        (false, true) => b'x',
+        (false, false) => b'-',
+    };
+    [
+        tc,
+        if mode & 0o400 != 0 { b'r' } else { b'-' },
+        if mode & 0o200 != 0 { b'w' } else { b'-' },
+        x_or(mode & 0o100 != 0, mode & 0o4000 != 0, b's', b'S'),
+        if mode & 0o040 != 0 { b'r' } else { b'-' },
+        if mode & 0o020 != 0 { b'w' } else { b'-' },
+        x_or(mode & 0o010 != 0, mode & 0o2000 != 0, b's', b'S'),
+        if mode & 0o004 != 0 { b'r' } else { b'-' },
+        if mode & 0o002 != 0 { b'w' } else { b'-' },
+        x_or(mode & 0o001 != 0, mode & 0o1000 != 0, b't', b'T'),
+    ]
+}
+
 #[cfg(unix)]
-fn write_local_plus_time(sec: i64, nsec: i64, out: &mut Vec<u8>) -> Result<(), EvalErr> {
-    static TZ_INIT: OnceLock<()> = OnceLock::new();
-    TZ_INIT.get_or_init(|| unsafe {
-        libc::tzset();
-    });
+fn resolve_pw_name(uid: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 1024];
+    while buf.len() <= 65_536 {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res)
+        };
+        if rc == 0 && !res.is_null() && !pwd.pw_name.is_null() {
+            return unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+                .to_bytes()
+                .to_vec();
+        }
+        if rc != libc::ERANGE {
+            break;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+    uid.to_string().into_bytes()
+}
+
+#[cfg(not(unix))]
+fn resolve_pw_name(uid: u32) -> Vec<u8> {
+    uid.to_string().into_bytes()
+}
+
+#[cfg(unix)]
+fn resolve_gr_name(gid: u32) -> Vec<u8> {
+    let mut buf = vec![0u8; 1024];
+    while buf.len() <= 65_536 {
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr().cast(), buf.len(), &mut res)
+        };
+        if rc == 0 && !res.is_null() && !grp.gr_name.is_null() {
+            return unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }
+                .to_bytes()
+                .to_vec();
+        }
+        if rc != libc::ERANGE {
+            break;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+    gid.to_string().into_bytes()
+}
+
+#[cfg(not(unix))]
+fn resolve_gr_name(gid: u32) -> Vec<u8> {
+    gid.to_string().into_bytes()
+}
+
+#[cfg(unix)]
+fn broken_down_local_time(sec: i64) -> Result<(i64, i32, i32, i32, i32, i32), EvalErr> {
+    ensure_tz_init();
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     #[allow(deprecated)]
     let t = sec as libc::time_t;
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
         return Err(Stop::Source("localtime_error").into());
     }
-    let ns = nsec.clamp(0, 999_999_999);
-    let _ = write!(
-        out,
-        "{:04}-{:02}-{:02}+{:02}:{:02}:{:02}.{ns:09}0",
-        i64::from(tm.tm_year) + 1900,
+    let year = i64::from(tm.tm_year) + 1900;
+    if !(0..=9999).contains(&year) {
+        return Err(Stop::Source("localtime_error").into());
+    }
+    Ok((
+        year,
         tm.tm_mon + 1,
         tm.tm_mday,
         tm.tm_hour,
         tm.tm_min,
         tm.tm_sec,
-    );
-    Ok(())
+    ))
 }
 
 #[cfg(not(unix))]
-fn write_local_plus_time(_sec: i64, _nsec: i64, _out: &mut Vec<u8>) -> Result<(), EvalErr> {
+fn broken_down_local_time(_sec: i64) -> Result<(i64, i32, i32, i32, i32, i32), EvalErr> {
     Err(Stop::Source("localtime_error").into())
+}
+
+fn write_local_mtime_part(
+    kind: PrintfKind,
+    sec: i64,
+    nsec: i64,
+    out: &mut Vec<u8>,
+) -> Result<(), EvalErr> {
+    let (year, mon, mday, hour, min, s) = broken_down_local_time(sec)?;
+    let ns = nsec.clamp(0, 999_999_999);
+    let _ = match kind {
+        PrintfKind::MtimePlus => write!(
+            out,
+            "{year:04}-{mon:02}-{mday:02}+{hour:02}:{min:02}:{s:02}.{ns:09}0"
+        ),
+        PrintfKind::MtimeY => write!(out, "{year:04}"),
+        PrintfKind::MtimeM => write!(out, "{mon:02}"),
+        PrintfKind::MtimeD => write!(out, "{mday:02}"),
+        PrintfKind::MtimeH => write!(out, "{hour:02}"),
+        PrintfKind::MtimeMin => write!(out, "{min:02}"),
+        PrintfKind::MtimeS => write!(out, "{s:02}.{ns:09}0"),
+        PrintfKind::MtimeF => write!(out, "{year:04}-{mon:02}-{mday:02}"),
+        PrintfKind::MtimeR => write!(out, "{hour:02}:{min:02}"),
+        PrintfKind::MtimeT => write!(out, "{hour:02}:{min:02}:{s:02}.{ns:09}0"),
+        _ => unreachable!(),
+    };
+    Ok(())
+}
+
+fn write_c_uint(
+    val: u64,
+    octal: bool,
+    width: usize,
+    precision: Option<usize>,
+    left_align: bool,
+    zero_pad: bool,
+    buf: &mut Vec<u8>,
+) {
+    if precision == Some(0) && val == 0 {
+        buf.resize(buf.len() + width, b' ');
+        return;
+    }
+    let start = buf.len();
+    if octal {
+        let _ = write!(buf, "{val:o}");
+    } else {
+        let _ = write!(buf, "{val}");
+    }
+    let digits = buf.len() - start;
+    if let Some(prec) = precision
+        && digits < prec
+    {
+        let zpad = prec - digits;
+        buf.resize(buf.len() + zpad, b'0');
+        buf[start..].rotate_right(zpad);
+    }
+    let rendered = buf.len() - start;
+    if rendered < width {
+        let pad = width - rendered;
+        let pad_ch = if zero_pad && !left_align && precision.is_none() {
+            b'0'
+        } else {
+            b' '
+        };
+        buf.resize(buf.len() + pad, pad_ch);
+        if !left_align {
+            buf[start..].rotate_right(pad);
+        }
+    }
 }
 
 fn write_printf_text_field(
@@ -1615,6 +1805,7 @@ fn write_printf_text_field(
     Ok(buf.write_all(raw))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_printf_into(
     items: &[PrintfItem],
     ctx: &mut CandCtx<'_>,
@@ -1622,12 +1813,14 @@ fn render_printf_into(
     depth: usize,
     tty_guard: bool,
     out_sent: bool,
+    uid_cache: &mut HashMap<u32, Vec<u8>>,
+    gid_cache: &mut HashMap<u32, Vec<u8>>,
     buf: &mut Vec<u8>,
 ) -> Result<(), EvalErr> {
     buf.clear();
     let path = ctx.path;
     for item in items {
-        let (kind, width, left_align) = match item {
+        let (kind, width, precision, left_align, zero_pad) = match item {
             PrintfItem::Lit(bytes) => {
                 let _ = buf.write_all(bytes);
                 continue;
@@ -1635,9 +1828,26 @@ fn render_printf_into(
             PrintfItem::Field {
                 kind,
                 width,
+                precision,
                 left_align,
-            } => (*kind, usize::from(*width), *left_align),
+                zero_pad,
+            } => (
+                *kind,
+                usize::from(*width),
+                precision.map(usize::from),
+                *left_align,
+                *zero_pad,
+            ),
         };
+        if matches!(kind, PrintfKind::Depth | PrintfKind::ModeOct) {
+            let (val, octal) = match kind {
+                PrintfKind::Depth => (depth as u64, false),
+                PrintfKind::ModeOct => (u64::from(ctx.lmeta()?.mode() & 0o7777), true),
+                _ => unreachable!(),
+            };
+            write_c_uint(val, octal, width, precision, left_align, zero_pad, buf);
+            continue;
+        }
         let start = buf.len();
         // Writing to a `Vec` cannot fail.
         let _ = match kind {
@@ -1660,12 +1870,27 @@ fn render_printf_into(
                     .map_or(&b""[..], |i| &rel[i..]);
                 write_printf_text_field(clean, tty_guard, out_sent, buf)?
             }
-            PrintfKind::Depth => write!(buf, "{depth}"),
             PrintfKind::Size => write!(buf, "{}", ctx.lmeta()?.len()),
             PrintfKind::Blocks1K => write!(buf, "{}", ctx.lmeta()?.blocks().div_ceil(2)),
+            PrintfKind::Blocks512 => write!(buf, "{}", ctx.lmeta()?.blocks()),
             PrintfKind::Ino => write!(buf, "{}", ctx.lmeta()?.ino()),
             PrintfKind::Nlink => write!(buf, "{}", ctx.lmeta()?.nlink()),
-            PrintfKind::ModeOct => write!(buf, "{:o}", ctx.lmeta()?.mode() & 0o7777),
+            PrintfKind::SymMode => {
+                let m = ctx.lmeta()?;
+                buf.write_all(&format_sym_mode(m.file_type(), m.mode()))
+            }
+            PrintfKind::UserName => {
+                let uid = ctx.lmeta()?.uid();
+                let name = uid_cache.entry(uid).or_insert_with(|| resolve_pw_name(uid));
+                write_printf_text_field(name, tty_guard, out_sent, buf)?
+            }
+            PrintfKind::UidNum => write!(buf, "{}", ctx.lmeta()?.uid()),
+            PrintfKind::GroupName => {
+                let gid = ctx.lmeta()?.gid();
+                let name = gid_cache.entry(gid).or_insert_with(|| resolve_gr_name(gid));
+                write_printf_text_field(name, tty_guard, out_sent, buf)?
+            }
+            PrintfKind::GidNum => write!(buf, "{}", ctx.lmeta()?.gid()),
             PrintfKind::TypeChar => buf.write_all(&[type_char(ctx.lmeta()?.file_type())]),
             PrintfKind::LinkTarget => {
                 let link = ctx.read_link_bytes()?.unwrap_or(b"");
@@ -1676,9 +1901,18 @@ fn render_printf_into(
                 let ns = m.mtime_nsec().clamp(0, 999_999_999);
                 write!(buf, "{}.{ns:09}0", m.mtime())
             }
-            PrintfKind::MtimePlus => {
+            PrintfKind::MtimePlus
+            | PrintfKind::MtimeY
+            | PrintfKind::MtimeM
+            | PrintfKind::MtimeD
+            | PrintfKind::MtimeH
+            | PrintfKind::MtimeMin
+            | PrintfKind::MtimeS
+            | PrintfKind::MtimeF
+            | PrintfKind::MtimeR
+            | PrintfKind::MtimeT => {
                 let m = ctx.lmeta()?;
-                write_local_plus_time(m.mtime(), m.mtime_nsec(), buf)?;
+                write_local_mtime_part(kind, m.mtime(), m.mtime_nsec(), buf)?;
                 Ok(())
             }
             PrintfKind::AtimeSec => {
@@ -1691,7 +1925,13 @@ fn render_printf_into(
                 let ns = m.ctime_nsec().clamp(0, 999_999_999);
                 write!(buf, "{}.{ns:09}0", m.ctime())
             }
+            PrintfKind::Depth | PrintfKind::ModeOct => unreachable!(),
         };
+        if let Some(prec) = precision
+            && buf.len() - start > prec
+        {
+            buf.truncate(start + prec);
+        }
         let rendered_len = buf.len() - start;
         if rendered_len < width {
             let pad = width - rendered_len;
@@ -1848,6 +2088,8 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     let stat_calls = std::cell::Cell::new(0usize);
     let out = RefCell::new(sink);
     let printf_buf = RefCell::new(Vec::<u8>::with_capacity(256));
+    let uid_cache: RefCell<HashMap<u32, Vec<u8>>> = RefCell::new(HashMap::new());
+    let gid_cache: RefCell<HashMap<u32, Vec<u8>>> = RefCell::new(HashMap::new());
     let wanted = plan.type_mask;
     let non_dir_bits = wanted & !TYPE_DIR;
     let rep_non_dir = if non_dir_bits != 0 {
@@ -1868,7 +2110,17 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
                     (s.is_tty_guarded(), s.has_sent())
                 };
                 let mut pbuf = printf_buf.borrow_mut();
-                render_printf_into(items, ctx, rel, depth, tty_guard, out_sent, &mut pbuf)?;
+                render_printf_into(
+                    items,
+                    ctx,
+                    rel,
+                    depth,
+                    tty_guard,
+                    out_sent,
+                    &mut uid_cache.borrow_mut(),
+                    &mut gid_cache.borrow_mut(),
+                    &mut pbuf,
+                )?;
                 out.borrow_mut().raw_formatted(&pbuf)?;
             }
         }
@@ -1917,7 +2169,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
         }
     };
 
-    if plan.max_depth == Some(0) {
+    if plan.max_depth == Some(0) || plan.targets.iter().all(|t| t.root_kind != TYPE_DIR) {
         let mut res = Ok(());
         for t in plan.targets.iter().filter(|_| min_d == 0) {
             match emit_if_match(t.raw.as_bytes(), t.name(), b"", 0, t.root_kind, true) {
@@ -1981,39 +2233,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
 
     // `-xdev`: `find` lists a folder on another device but never opens it, so an entry shows only when
     // every folder strictly between it and the target is on the target's device.
-    let dir_devs: RefCell<HashMap<Vec<u8>, Option<u64>>> = RefCell::new(HashMap::new());
-    let dir_dev = |dir: &[u8]| -> Result<Option<u64>, &'static str> {
-        if let Some(&dev) = dir_devs.borrow().get(dir) {
-            return Ok(dev);
-        }
-        charge_stat(&stat_calls)?;
-        let dev = match fs::symlink_metadata(Path::new(OsStr::from_bytes(dir))) {
-            Ok(m) => m.file_type().is_dir().then(|| m.dev()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                None
-            }
-            Err(_) => return Err("lstat_error"),
-        };
-        dir_devs.borrow_mut().insert(dir.to_vec(), dev);
-        Ok(dev)
-    };
-    // Whether the folder `rel` and every folder above it, up to the target, is on the target's device.
-    let on_target_dev = |t: &Target, rel: &[u8]| -> Result<bool, &'static str> {
-        let mut full = Vec::with_capacity(t.canon.len() + 1 + rel.len());
-        t.write_canon(rel, &mut full);
-        let base = full.len() - rel.len();
-        for end in memchr::memchr_iter(b'/', rel).chain([rel.len()]) {
-            if dir_dev(&full[..base + end])? != Some(t.dev) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    };
+    let devs = DevTracker::new(&stat_calls);
 
     let mut denied: Vec<Vec<u8>> = Vec::new();
     let mut seen_denied_canon: HashSet<String> = HashSet::new();
@@ -2024,10 +2244,13 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
             .targets
             .iter()
             .filter_map(|t| Some((t, below(t, canon)?)));
-        let is_target = plan.targets.iter().any(|t| t.canon == canon);
+        let is_target = plan
+            .targets
+            .iter()
+            .any(|t| t.root_kind == TYPE_DIR && t.canon == canon);
         // Per target, whether `find -xdev` stops at or above this folder.
         let beyond = |t: &Target, rel: &str| -> Result<bool, &'static str> {
-            Ok(plan.xdev && !on_target_dev(t, rel.as_bytes())?)
+            Ok(plan.xdev && !devs.on_target_dev(t, rel.as_bytes())?)
         };
         if plan.xdev && !is_target {
             let mut opened = false;
@@ -2037,7 +2260,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
                         Some(p) => &rel.as_bytes()[..p],
                         None => b"",
                     };
-                    if (parent.is_empty() || on_target_dev(t, parent)?)
+                    if (parent.is_empty() || devs.on_target_dev(t, parent)?)
                         && plan.max_depth.is_none_or(|m| slash_depth(rel) < m)
                     {
                         return Err("unreadable_folder");
@@ -2102,17 +2325,6 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
             }
         }
         Ok(Verdict::Skipped(canon.to_string()))
-    };
-
-    // Listings are sorted, so entries of one folder mostly arrive together.
-    let mut last_parent: (usize, Vec<u8>, bool) = (usize::MAX, Vec::new(), false);
-    let mut parent_on_dev = |t: &Target, parent: &[u8]| -> Result<bool, Stop> {
-        let id = std::ptr::from_ref(t).addr();
-        if last_parent.0 != id || last_parent.1 != parent {
-            let ok = on_target_dev(t, parent).map_err(Stop::Source)?;
-            last_parent = (id, parent.to_vec(), ok);
-        }
-        Ok(last_parent.2)
     };
 
     let cur_root_pruned = std::cell::Cell::new(false);
@@ -2189,6 +2401,14 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     let run_res = listing.run(
         judge,
         |t| {
+            if t.root_kind != TYPE_DIR {
+                cur_root_pruned.set(false);
+                return if min_d == 0 {
+                    emit_if_match(t.raw.as_bytes(), t.name(), b"", 0, t.root_kind, true)
+                } else {
+                    Ok(true)
+                };
+            }
             cur_root_pruned.set(root_pruned(t));
             if !list_root {
                 return Ok(true);
@@ -2206,7 +2426,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
             }
             if plan.xdev
                 && let Some(slash) = memchr::memrchr(b'/', rel)
-                && (!may_match(t, rel, is_dir) || !parent_on_dev(t, &rel[..slash])?)
+                && (!may_match(t, rel, is_dir) || !devs.parent_on_dev(t, &rel[..slash])?)
             {
                 return Ok(true);
             }
