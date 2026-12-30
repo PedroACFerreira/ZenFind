@@ -447,4 +447,32 @@ fn plocate_parser_covers_common_agent_flags() {
     let ploc_glob = parse_plocate_args(&os_words("-b my-file-[0-9].rs")).unwrap();
     assert_eq!(ploc_glob.patterns, vec!["my-file-[0-9].rs"]);
     assert!(posix_to_rust_regex("^[[:alpha:]_][[:alnum:]_]*\\.rs$", false).is_some());
+
+    let ploc_r2 = parse_plocate_args(&os_words("-AN --all --literal -r [._-]toml$")).unwrap();
+    assert!(ploc_r2.literal_names && ploc_r2.regex_mode == Some(true));
+    assert_eq!(
+        posix_to_rust_regex("[._-]toml$", true).as_deref(),
+        Some("[._-]toml$")
+    );
+    assert_eq!(
+        posix_to_rust_regex("[=+-]toml$", false).as_deref(),
+        Some("[=+-]toml$")
+    );
+    assert_eq!(
+        posix_to_rust_regex("[[.C.]]argo\\.toml", true).as_deref(),
+        Some("[C]argo\\.toml")
+    );
+    assert_eq!(
+        posix_to_rust_regex("foo^bar", true).as_deref(),
+        Some("foo\\^bar")
+    );
+    assert_eq!(
+        posix_to_rust_regex("foo$bar", true).as_deref(),
+        Some("foo\\$bar")
+    );
+    assert_eq!(
+        posix_to_rust_regex("*Cargo\\.toml", true).as_deref(),
+        Some("\\*Cargo\\.toml")
+    );
+    assert!(posix_to_rust_regex("[[=a=]]", true).is_none());
 }

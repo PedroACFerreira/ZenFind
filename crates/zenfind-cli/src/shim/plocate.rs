@@ -31,6 +31,7 @@ pub(super) struct PlocatePlan {
     pub(super) count_only: bool,
     pub(super) ignore_case: bool,
     pub(super) print0: bool,
+    pub(super) literal_names: bool,
     pub(super) existing_only: bool,
     pub(super) regex_mode: Option<bool>,
     pub(super) matchers: Vec<PlocateMatcher>,
@@ -40,7 +41,7 @@ pub(super) struct PlocatePlan {
 
 /// Convert a clean POSIX BRE (`is_bre = true`) or ERE (`is_bre = false`) into a Rust regex.
 pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
-    if ["[.", "[="].iter().any(|p| pat.contains(p)) || (!is_bre && pat.contains("(?")) {
+    if !is_bre && pat.contains("(?") {
         return None;
     }
     let bytes = pat.as_bytes();
@@ -50,7 +51,19 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
         let ch = pat[i..].chars().next()?;
         let clen = ch.len_utf8();
         if in_bracket {
-            if bytes.get(i..i + 2) == Some(b"--") {
+            if bytes.get(i..i + 2) == Some(b"--") || bytes.get(i..i + 2) == Some(b"[=") {
+                return None;
+            }
+            if bytes.get(i..i + 2) == Some(b"[.") {
+                if bytes.get(i + 3..i + 5) == Some(b".]") && bytes[i + 2].is_ascii() {
+                    let sym = bytes[i + 2] as char;
+                    if matches!(sym, '\\' | '[' | ']' | '-' | '^' | '&' | '~') {
+                        out.push('\\');
+                    }
+                    out.push(sym);
+                    i += 5;
+                    continue;
+                }
                 return None;
             }
             if bytes.get(i..i + 2) == Some(b"[:") {
@@ -132,12 +145,26 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
             i += next.len_utf8();
             continue;
         }
-        if is_bre
-            && (ch == '^' && i > 0
-                || ch == '$' && i + 1 < bytes.len()
-                || ch == '*' && (out.is_empty() || out.ends_with(['^', '(', '|'])))
-        {
-            return None;
+        if is_bre {
+            if ch == '^' && !out.is_empty() && !out.ends_with(['(', '|']) {
+                out.push_str("\\^");
+                i += 1;
+                continue;
+            }
+            if ch == '$'
+                && i + 1 < bytes.len()
+                && bytes.get(i + 1..i + 3) != Some(b"\\)")
+                && bytes.get(i + 1..i + 3) != Some(b"\\|")
+            {
+                out.push_str("\\$");
+                i += 1;
+                continue;
+            }
+            if ch == '*' && (out.is_empty() || out.ends_with(['^', '(', '|'])) {
+                out.push_str("\\*");
+                i += 1;
+                continue;
+            }
         }
         if !is_bre && ch == '?' && out.ends_with(['*', '+', '?', '}']) {
             return None;
@@ -153,11 +180,13 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
 
 fn apply_plocate_flag(plan: &mut PlocatePlan, ch: u8) -> Result<(), &'static str> {
     match ch {
+        b'A' => {}
         b'b' => plan.basename_only = true,
         b'w' => plan.basename_only = false,
         b'c' => plan.count_only = true,
         b'i' => plan.ignore_case = true,
         b'0' => plan.print0 = true,
+        b'N' => plan.literal_names = true,
         b'e' => plan.existing_only = true,
         // `--regex` stays in force whether `-r` comes before or after it.
         b'r' => plan.regex_mode = plan.regex_mode.or(Some(true)),
@@ -194,11 +223,13 @@ pub(super) fn parse_plocate_args(raw_args: &[OsString]) -> Result<PlocatePlan, &
                 (_, Some(_)) => return Err("unsupported_flag"),
                 (fl, None) => {
                     let ch = match fl {
+                        "--all" => b'A',
                         "--basename" => b'b',
                         "--wholename" => b'w',
                         "--count" => b'c',
                         "--ignore-case" => b'i',
                         "--null" => b'0',
+                        "--literal" => b'N',
                         "--existing" => b'e',
                         "--regexp" => b'r',
                         "--regex" => b'E',
@@ -280,6 +311,9 @@ fn plocate_matches_entry(plan: &PlocatePlan, full_path: &[u8]) -> bool {
 }
 
 pub(super) fn run_plocate(plan: &PlocatePlan, sink: &mut Sink) -> Result<i32, Stop> {
+    if plan.literal_names {
+        sink.disable_tty_guard();
+    }
     let field = if plan.basename_only {
         "lit"
     } else {

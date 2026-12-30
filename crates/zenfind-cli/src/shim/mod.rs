@@ -777,6 +777,10 @@ impl Sink {
         self.tty_guard
     }
 
+    pub(super) fn disable_tty_guard(&mut self) {
+        self.tty_guard = false;
+    }
+
     pub(super) fn has_sent(&self) -> bool {
         self.sent
     }

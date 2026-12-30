@@ -409,7 +409,10 @@ extern "C" fn report(
         let reported = Path::new(std::ffi::OsStr::from_bytes(raw));
         // Check lost/rescan/root/mount flags BEFORE `index_path` drops ancestor paths such as `/`
         // or `/Users` above a watched `/Users/alice/proj` root!
-        if ev_flags & (USER_DROPPED | KERNEL_DROPPED | ROOT_CHANGED) != 0 {
+        // Only `ROOT_CHANGED` permanently invalidates the watched root descriptor; transient
+        // `USER_DROPPED | KERNEL_DROPPED` bursts report `change::LOST` below while keeping the
+        // live `FSEventStream` usable once the catch-up rescan completes.
+        if ev_flags & ROOT_CHANGED != 0 {
             target.healthy.store(false, Ordering::Release);
         }
         if ev_flags & (LOST_OR_ROOT_FLAGS | MOUNT_OR_UNMOUNT) != 0 {
