@@ -2541,3 +2541,90 @@ fn live_index_rebuild_and_vouch_match_disk_oracle_across_seeded_schedules() {
         }
     }
 }
+
+#[test]
+fn corrupt_zfn_and_delta_overflow_headers_rejected_cleanly() {
+    let scratch = make_scratch_dir("corrupt_zfn_delta");
+    let root = scratch.join("tree");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("ok.rs"), b"fn ok() {}\n").unwrap();
+
+    let idx_path = scratch.join("valid.zfn");
+    zenfind_core::index::build_index_with_logging(
+        std::slice::from_ref(&root),
+        Some(&idx_path),
+        false,
+    )
+    .unwrap();
+
+    // 1. Corrupt `.zfn` section length with `(1 << 32) + 64` (would truncate on 32-bit without `usize::try_from`)
+    // and recompute header checksum so `parse_and_verify_header` passes into section bounds validation.
+    let mut zfn_bytes = fs::read(&idx_path).unwrap();
+    let mut hdr: zenfind_core::format::IndexHeader =
+        unsafe { std::ptr::read_unaligned(zfn_bytes.as_ptr() as *const _) };
+    hdr.roots_sec.len = (1u64 << 32) + 64;
+    hdr.checksum = 0;
+    let hdr_slice = unsafe {
+        std::slice::from_raw_parts(
+            (&hdr as *const zenfind_core::format::IndexHeader) as *const u8,
+            zenfind_core::format::HEADER_SIZE,
+        )
+    };
+    hdr.checksum = zenfind_core::format::fx_checksum(hdr_slice);
+    let hdr_final = unsafe {
+        std::slice::from_raw_parts(
+            (&hdr as *const zenfind_core::format::IndexHeader) as *const u8,
+            zenfind_core::format::HEADER_SIZE,
+        )
+    };
+    zfn_bytes[..zenfind_core::format::HEADER_SIZE].copy_from_slice(hdr_final);
+    let bad_zfn = scratch.join("bad_4g.zfn");
+    fs::write(&bad_zfn, &zfn_bytes).unwrap();
+    assert!(MmapIndex::open(&bad_zfn).is_err());
+
+    // 2. Corrupt `.delta` with `n_live = (1 << 32) + 1`, `plen = u32::MAX`, inverted `lo > hi`, and trailing bytes.
+    let base_delta = scratch.join("base.delta");
+    let live = LiveIndex::new(MmapIndex::open(&idx_path).unwrap());
+    live.write_delta_snapshot(&base_delta).unwrap();
+    let valid_delta = fs::read(&base_delta).unwrap();
+    assert!(zenfind_core::index::DeltaSnapshot::read_from_file(&base_delta).is_ok());
+
+    // 2a. `n_live = (1 << 32) + 1`
+    let mut d_4g = valid_delta.clone();
+    d_4g[44..52].copy_from_slice(&((1u64 << 32) + 1).to_le_bytes());
+    let p_4g = scratch.join("d_4g.delta");
+    fs::write(&p_4g, &d_4g).unwrap();
+    assert!(zenfind_core::index::DeltaSnapshot::read_from_file(&p_4g).is_err());
+
+    // 2b. `n_live = 1` with `plen = u32::MAX` (overflows `pos + plen` on 32-bit without `checked_add`)
+    let mut d_plen = valid_delta[..52].to_vec();
+    d_plen[28..36].copy_from_slice(&0u64.to_le_bytes());
+    d_plen[36..44].copy_from_slice(&0u64.to_le_bytes());
+    d_plen[44..52].copy_from_slice(&1u64.to_le_bytes());
+    d_plen.push(0u8);
+    d_plen.extend_from_slice(&0u64.to_le_bytes());
+    d_plen.extend_from_slice(&0i64.to_le_bytes());
+    d_plen.extend_from_slice(&u32::MAX.to_le_bytes());
+    let p_plen = scratch.join("d_plen.delta");
+    fs::write(&p_plen, &d_plen).unwrap();
+    assert!(zenfind_core::index::DeltaSnapshot::read_from_file(&p_plen).is_err());
+
+    // 2c. Inverted deleted range `lo > hi` and trailing garbage bytes
+    let mut d_inv = valid_delta[..52].to_vec();
+    d_inv[28..36].copy_from_slice(&1u64.to_le_bytes());
+    d_inv[36..44].copy_from_slice(&0u64.to_le_bytes());
+    d_inv[44..52].copy_from_slice(&0u64.to_le_bytes());
+    d_inv.extend_from_slice(&10u32.to_le_bytes());
+    d_inv.extend_from_slice(&5u32.to_le_bytes());
+    let p_inv = scratch.join("d_inv.delta");
+    fs::write(&p_inv, &d_inv).unwrap();
+    assert!(zenfind_core::index::DeltaSnapshot::read_from_file(&p_inv).is_err());
+
+    let mut d_trail = valid_delta.clone();
+    d_trail.push(0xff);
+    let p_trail = scratch.join("d_trail.delta");
+    fs::write(&p_trail, &d_trail).unwrap();
+    assert!(zenfind_core::index::DeltaSnapshot::read_from_file(&p_trail).is_err());
+
+    let _ = fs::remove_dir_all(&scratch);
+}

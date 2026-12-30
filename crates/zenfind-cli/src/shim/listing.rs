@@ -1813,16 +1813,27 @@ pub(super) fn local_epoch(_expected: (i32, i32, i32, i32, i32, i32)) -> Option<i
 
 /// Subtracts `days` local calendar days from `start_ns` preserving local time-of-day and subsecond ns,
 /// returning `None` if the resulting local timestamp lands in a DST gap or fold.
-#[cfg(unix)]
 pub(super) fn subtract_local_days_ns(
     start_ns: i128,
     days: u64,
     preserve_isdst: bool,
 ) -> Option<i128> {
-    if days == 0 {
+    subtract_local_months_days_ns(start_ns, 0, days, preserve_isdst)
+}
+
+/// Subtracts `months` local calendar months (clamping day-of-month to target month length, matching `jiff`)
+/// followed by `days` local calendar days from `start_ns`, returning `None` on DST gap/fold when `!preserve_isdst`.
+#[cfg(unix)]
+pub(super) fn subtract_local_months_days_ns(
+    start_ns: i128,
+    months: u64,
+    days: u64,
+    preserve_isdst: bool,
+) -> Option<i128> {
+    if months == 0 && days == 0 {
         return Some(start_ns);
     }
-    if days > 365_000 {
+    if months > 12_000 || days > 365_000 {
         return None;
     }
     ensure_tz_init();
@@ -1834,11 +1845,23 @@ pub(super) fn subtract_local_days_ns(
     if unsafe { libc::localtime_r(&raw, &mut tm) }.is_null() {
         return None;
     }
-    let cur_days = days_from_civil(
-        i64::from(tm.tm_year) + 1900,
-        i64::from(tm.tm_mon) + 1,
-        i64::from(tm.tm_mday),
-    );
+    let mut y = i64::from(tm.tm_year) + 1900;
+    let mut m = i64::from(tm.tm_mon) + 1;
+    let mut d = i64::from(tm.tm_mday);
+    if months > 0 {
+        let ym = (y * 12 + (m - 1)).checked_sub(months as i64)?;
+        y = ym.div_euclid(12);
+        m = ym.rem_euclid(12) + 1;
+        let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+        let max_d = match m {
+            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+            4 | 6 | 9 | 11 => 30,
+            2 if leap => 29,
+            _ => 28,
+        };
+        d = d.min(max_d);
+    }
+    let cur_days = days_from_civil(y, m, d);
     let (y2, m2, d2) = civil_from_days(cur_days.checked_sub(days as i64)?);
     let y2_tm = i32::try_from(y2 - 1900).ok()?;
     let m2_tm = (m2 - 1) as i32;
@@ -1863,8 +1886,9 @@ pub(super) fn subtract_local_days_ns(
 }
 
 #[cfg(not(unix))]
-pub(super) fn subtract_local_days_ns(
+pub(super) fn subtract_local_months_days_ns(
     _start_ns: i128,
+    _months: u64,
     _days: u64,
     _preserve_isdst: bool,
 ) -> Option<i128> {

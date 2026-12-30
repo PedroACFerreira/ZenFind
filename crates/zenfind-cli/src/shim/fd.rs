@@ -23,7 +23,7 @@ use super::listing::{
     ALL_TYPES, DevTracker, Listing, SPECIAL_TYPES, Target, Verdict, below, charge_stat,
     has_overlap, has_umbrella, is_broken_or_loop_link_err, is_closed, logical_cwd,
     lookup_gid_by_name_or_num, lookup_uid_by_name_or_num, may_access_bytes, parse_iso_datetime_ns,
-    resolve_target, subtract_local_days_ns, type_of, with_slash,
+    resolve_target, type_of, with_slash,
 };
 #[cfg(not(unix))]
 use super::portable::{MetadataExt, OsStrExt, X_OK};
@@ -285,6 +285,7 @@ fn parse_fd_time_cutoff_ns(spec: &str, start_ns: i128) -> Option<i128> {
         return Some(ns);
     }
     let mut rest = spec;
+    let mut months: u64 = 0;
     let mut days: u64 = 0;
     let mut subday_ns: i128 = 0;
     while !rest.is_empty() {
@@ -299,40 +300,66 @@ fn parse_fd_time_cutoff_ns(spec: &str, start_ns: i128) -> Option<i128> {
         if n > 100_000_000 {
             return None;
         }
-        rest = rest[d_end..].trim_start_matches(' ');
+        rest = &rest[d_end..];
+        let frac_ns = if let Some(after_dot) = rest.strip_prefix('.') {
+            let f_end = after_dot
+                .bytes()
+                .position(|b| !b.is_ascii_digit())
+                .unwrap_or(after_dot.len());
+            let f_val = super::listing::parse_frac_ns(&after_dot[..f_end])?;
+            rest = &after_dot[f_end..];
+            Some(f_val)
+        } else {
+            None
+        };
+        rest = rest.trim_start_matches(' ');
         let u_end = rest
-            .bytes()
-            .position(|b| !b.is_ascii_alphabetic())
-            .unwrap_or(rest.len());
+            .char_indices()
+            .find(|&(_, c)| !c.is_alphabetic())
+            .map_or(rest.len(), |(i, _)| i);
         if u_end == 0 {
             return None;
         }
         let unit = &rest[..u_end];
         rest = rest[u_end..].trim_start_matches(' ');
-        match unit.to_ascii_lowercase().as_str() {
-            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => {
-                subday_ns = subday_ns.checked_add(i128::from(n) * 1_000_000)?;
+        if unit == "M" {
+            return None;
+        }
+        let unit_ns = match unit.to_lowercase().as_str() {
+            "ns" | "nsec" | "nsecs" | "nanosecond" | "nanoseconds" => Some(1i128),
+            "us" | "µs" | "μs" | "usec" | "usecs" | "microsecond" | "microseconds" => {
+                Some(1_000i128)
             }
-            "s" | "sec" | "secs" | "second" | "seconds" => {
-                subday_ns = subday_ns.checked_add(i128::from(n) * 1_000_000_000)?;
-            }
-            "m" | "min" | "mins" | "minute" | "minutes" => {
-                subday_ns = subday_ns.checked_add(i128::from(n) * 60_000_000_000)?;
-            }
-            "h" | "hr" | "hrs" | "hour" | "hours" => {
-                subday_ns = subday_ns.checked_add(i128::from(n) * 3_600_000_000_000)?;
-            }
-            "d" | "day" | "days" => {
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => Some(1_000_000i128),
+            "s" | "sec" | "secs" | "second" | "seconds" => Some(1_000_000_000i128),
+            "m" | "min" | "mins" | "minute" | "minutes" => Some(60_000_000_000i128),
+            "h" | "hr" | "hrs" | "hour" | "hours" => Some(3_600_000_000_000i128),
+            "d" | "day" | "days" if frac_ns.is_none() => {
                 days = days.checked_add(n)?;
+                None
             }
-            "w" | "week" | "weeks" => {
+            "w" | "week" | "weeks" if frac_ns.is_none() => {
                 days = days.checked_add(n.checked_mul(7)?)?;
+                None
+            }
+            "mo" | "mos" | "month" | "months" if frac_ns.is_none() => {
+                months = months.checked_add(n)?;
+                None
+            }
+            "y" | "yr" | "yrs" | "year" | "years" if frac_ns.is_none() => {
+                months = months.checked_add(n.checked_mul(12)?)?;
+                None
             }
             _ => return None,
+        };
+        if let Some(scale) = unit_ns {
+            let whole = i128::from(n).checked_mul(scale)?;
+            let extra = frac_ns.map_or(0, |f| (f * scale) / 1_000_000_000);
+            subday_ns = subday_ns.checked_add(whole)?.checked_add(extra)?;
         }
     }
-    let base = if days > 0 {
-        subtract_local_days_ns(start_ns, days, false)?
+    let base = if months > 0 || days > 0 {
+        super::listing::subtract_local_months_days_ns(start_ns, months, days, false)?
     } else {
         start_ns
     };

@@ -733,9 +733,12 @@ impl DeltaSnapshot {
         let base_built_unix_sec = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
         let base_entry_count = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
         let base_header_checksum = u64::from_le_bytes(bytes[20..28].try_into().unwrap());
-        let n_ranges = u64::from_le_bytes(bytes[28..36].try_into().unwrap()) as usize;
-        let n_singles = u64::from_le_bytes(bytes[36..44].try_into().unwrap()) as usize;
-        let n_live = u64::from_le_bytes(bytes[44..52].try_into().unwrap()) as usize;
+        let n_ranges = usize::try_from(u64::from_le_bytes(bytes[28..36].try_into().unwrap()))
+            .map_err(|_| invalid_data("delta ranges count overflow"))?;
+        let n_singles = usize::try_from(u64::from_le_bytes(bytes[36..44].try_into().unwrap()))
+            .map_err(|_| invalid_data("delta singles count overflow"))?;
+        let n_live = usize::try_from(u64::from_le_bytes(bytes[44..52].try_into().unwrap()))
+            .map_err(|_| invalid_data("delta live count overflow"))?;
         let mut pos = DELTA_SNAP_HEADER_LEN;
         let ranges_bytes = n_ranges
             .checked_mul(8)
@@ -756,6 +759,9 @@ impl DeltaSnapshot {
         for _ in 0..n_ranges {
             let lo = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
             let hi = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+            if lo > hi {
+                return Err(invalid_data("corrupt delta deleted range"));
+            }
             deleted_ranges.push((lo, hi));
             pos += 8;
         }
@@ -767,21 +773,24 @@ impl DeltaSnapshot {
         }
         let mut live_entries = Vec::with_capacity(n_live.min((bytes.len() - pos) / 21));
         for _ in 0..n_live {
-            if pos + 21 > bytes.len() {
+            if bytes.len() - pos < 21 {
                 return Err(invalid_data("truncated delta live record"));
             }
             let flags = bytes[pos];
             let size = u64::from_le_bytes(bytes[pos + 1..pos + 9].try_into().unwrap());
             let mtime_sec = i64::from_le_bytes(bytes[pos + 9..pos + 17].try_into().unwrap());
-            let plen = u32::from_le_bytes(bytes[pos + 17..pos + 21].try_into().unwrap()) as usize;
+            let plen = usize::try_from(u32::from_le_bytes(
+                bytes[pos + 17..pos + 21].try_into().unwrap(),
+            ))
+            .map_err(|_| invalid_data("delta path length overflow"))?;
             pos += 21;
-            if pos + plen > bytes.len() {
+            let Some(end_pos) = pos.checked_add(plen).filter(|&e| e <= bytes.len()) else {
                 return Err(invalid_data("truncated delta live path"));
-            }
-            let path = std::str::from_utf8(&bytes[pos..pos + plen])
+            };
+            let path = std::str::from_utf8(&bytes[pos..end_pos])
                 .map_err(|_| invalid_data("invalid utf-8 in delta live path"))?
                 .to_string();
-            pos += plen;
+            pos = end_pos;
             live_entries.push(DeltaLiveRecord {
                 path,
                 is_dir: (flags & 1) != 0,
@@ -789,6 +798,9 @@ impl DeltaSnapshot {
                 size,
                 mtime_sec,
             });
+        }
+        if pos != bytes.len() {
+            return Err(invalid_data("trailing bytes in delta snapshot"));
         }
         Ok(Self {
             base_built_unix_sec,

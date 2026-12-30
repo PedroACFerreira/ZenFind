@@ -2343,3 +2343,127 @@ fn wave2_fd_ignore_scopes_and_find_depth_daystart_perm_parity() {
     assert!(quit_out.stdout.is_empty());
     assert_eq!(h.accelerated_total(), before_depth + 2);
 }
+
+#[test]
+fn round1_fd_calendar_time_and_find_printf_parity() {
+    let mut h = TestHarness::new("test-shim-round1");
+    let dir = h.scratch.join("round1_sub");
+    fs::create_dir_all(&dir).unwrap();
+    let f_rs = dir.join("alpha.rs");
+    let f_toml = dir.join("Cargo.toml");
+    fs::write(&f_rs, b"fn alpha() {}\n").unwrap();
+    fs::write(&f_toml, b"[package]\n").unwrap();
+    h.start_daemon(&dir);
+
+    // 1. `fd` `--changed-within` / `--changed-before` on `ns`, `us`, `µs`, `mo`/`months`, `y`/`years`,
+    // and sub-day fractional durations (`1.5h`, `0.25s`, `2.5min`), plus rejecting `1.5d` / `1.5mo` / `1.5y` / `1M`.
+    if let Some(real_fd) = real_fd_bin() {
+        let before_fd = h.accelerated_total();
+        let valid_specs = [
+            "500ns",
+            "500us",
+            "500µs",
+            "2months",
+            "1mo",
+            "1year",
+            "2yrs",
+            "1.5h",
+            "2.5min",
+            "0.25s",
+            "1year 2months 3days 1.5h",
+        ];
+        for spec in valid_specs {
+            let zf = h
+                .shim_cmd("fd")
+                .args(["--changed-within", spec, ".", dir.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let rf = Command::new(real_fd)
+                .args(["--changed-within", spec, ".", dir.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert_eq!(zf.status.code(), rf.status.code(), "fd spec={spec}");
+            assert_eq!(
+                sorted_lines(&zf.stdout),
+                sorted_lines(&rf.stdout),
+                "fd stdout spec={spec}"
+            );
+        }
+        assert_eq!(
+            h.accelerated_total(),
+            before_fd + valid_specs.len(),
+            "expected all valid fd calendar/fractional time filters to accelerate natively"
+        );
+
+        for bad in ["1.5d", "1.5mo", "1.5y", "1M"] {
+            let zf = h
+                .shim_cmd("fd")
+                .args(["--changed-within", bad, ".", dir.to_str().unwrap()])
+                .output()
+                .unwrap();
+            let rf = Command::new(real_fd)
+                .args(["--changed-within", bad, ".", dir.to_str().unwrap()])
+                .output()
+                .unwrap();
+            assert_eq!(zf.status.code(), rf.status.code(), "bad fd spec={bad}");
+            assert_ne!(zf.status.code(), Some(0), "bad fd spec={bad}");
+        }
+    }
+
+    // 2. `find -printf` `%D`, `%A`/`%C` full sub-specifiers, `\a\b\f\v`, octal `\101\012`/`\401`, `\c`, and multi-branch `-printf`.
+    let before_printf = h.accelerated_total();
+    let fmts = [
+        "%D %f\\n",
+        "%AY-%Am-%Ad %AH:%AM %CF %CR %f\\n",
+        "\\a\\b\\f\\v\\101\\401 %f\\n",
+        "%f\\cIGNORED\\n",
+    ];
+    for fmt in fmts {
+        let zf = h
+            .shim_cmd("find")
+            .args([".", "-maxdepth", "1", "-type", "f", "-printf", fmt])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let rf = Command::new("/usr/bin/find")
+            .args([".", "-maxdepth", "1", "-type", "f", "-printf", fmt])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(zf.status.code(), rf.status.code(), "printf fmt={fmt:?}");
+        if fmt.contains("\\c") {
+            assert_eq!(zf.stdout.len(), rf.stdout.len(), "printf \\c len");
+            assert!(!String::from_utf8_lossy(&zf.stdout).contains("IGNORED"));
+        } else {
+            assert_eq!(
+                sorted_lines(&zf.stdout),
+                sorted_lines(&rf.stdout),
+                "printf stdout fmt={fmt:?}"
+            );
+        }
+    }
+
+    // Multi-branch identical `-printf`:
+    let multi_args = [
+        ".", "(", "-name", "*.rs", "-printf", "%f\\n", ")", "-o", "(", "-name", "*.toml",
+        "-printf", "%f\\n", ")",
+    ];
+    let zf_m = h
+        .shim_cmd("find")
+        .args(multi_args)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let rf_m = Command::new("/usr/bin/find")
+        .args(multi_args)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(zf_m.status.code(), rf_m.status.code());
+    assert_eq!(sorted_lines(&zf_m.stdout), sorted_lines(&rf_m.stdout));
+    assert_eq!(
+        h.accelerated_total(),
+        before_printf + fmts.len() + 1,
+        "expected all round1 find -printf queries to accelerate natively"
+    );
+}

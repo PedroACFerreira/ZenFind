@@ -176,9 +176,9 @@ impl RawMmap {
             return;
         }
         let mask = crate::os_page_size() - 1;
-        let start = (sec.offset as usize) & !mask;
-        let end = (sec.offset as usize)
-            .saturating_add(sec.len as usize)
+        let start = usize::try_from(sec.offset).unwrap_or(self.len) & !mask;
+        let end = usize::try_from(sec.offset.saturating_add(sec.len))
+            .unwrap_or(self.len)
             .min(self.len);
         self.advise_span(start, end, advice);
     }
@@ -191,8 +191,10 @@ impl RawMmap {
             return;
         }
         let mask = crate::os_page_size() - 1;
-        let raw_start = sec.offset as usize;
-        let raw_end = raw_start.saturating_add(sec.len as usize).min(self.len);
+        let raw_start = usize::try_from(sec.offset).unwrap_or(self.len);
+        let raw_end = usize::try_from(sec.offset.saturating_add(sec.len))
+            .unwrap_or(self.len)
+            .min(self.len);
         if let Some(v) = raw_start.checked_add(mask) {
             self.advise_span(v & !mask, raw_end & !mask, advice);
         }
@@ -292,7 +294,7 @@ impl MmapIndex {
         use std::io::Read as _;
         let mut f = File::open(path)?;
         let len = f.metadata()?.len();
-        if (len as usize) < HEADER_SIZE {
+        if len < HEADER_SIZE as u64 {
             return Err(invalid_data("truncated ZenFind index file"));
         }
         let mut raw = [0u8; HEADER_SIZE];
@@ -333,7 +335,7 @@ impl MmapIndex {
                 .offset
                 .checked_add(sec.len)
                 .ok_or_else(|| invalid_data("section overflow"))?;
-            if end as usize > bytes.len() || (sec.offset % align) != 0 {
+            if usize::try_from(end).map_or(true, |e| e > bytes.len()) || (sec.offset % align) != 0 {
                 return Err(invalid_data("corrupt index section bounds or alignment"));
             }
         }

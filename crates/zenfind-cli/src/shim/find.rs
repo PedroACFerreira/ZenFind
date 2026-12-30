@@ -278,6 +278,21 @@ impl FindExpr {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(super) enum PrintfTimeFmt {
+    Epoch,
+    Plus,
+    Y,
+    M,
+    D,
+    H,
+    Min,
+    S,
+    F,
+    R,
+    T,
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) enum PrintfKind {
     Path,
     File,
@@ -288,6 +303,7 @@ pub(super) enum PrintfKind {
     Blocks1K,
     Blocks512,
     Ino,
+    Dev,
     Nlink,
     ModeOct,
     SymMode,
@@ -297,19 +313,7 @@ pub(super) enum PrintfKind {
     GidNum,
     TypeChar,
     LinkTarget,
-    MtimeSec,
-    MtimePlus,
-    MtimeY,
-    MtimeM,
-    MtimeD,
-    MtimeH,
-    MtimeMin,
-    MtimeS,
-    MtimeF,
-    MtimeR,
-    MtimeT,
-    AtimeSec,
-    CtimeSec,
+    Time(TimeField, PrintfTimeFmt),
 }
 
 #[derive(Clone, Debug)]
@@ -661,23 +665,49 @@ pub(super) fn parse_newermt_ns(spec: &str, start_ns: i128) -> Option<i128> {
 pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static str> {
     const BAD: &str = "unsupported_predicate:-printf";
     let (mut items, mut lit) = (Vec::new(), Vec::new());
+    let mut stopped = false;
     let mut rest = fmt.bytes().peekable();
     while let Some(ch) = rest.next() {
         let item = match ch {
             b'\\' => {
-                lit.push(match rest.next().ok_or(BAD)? {
+                let esc = match rest.next().ok_or(BAD)? {
+                    b'a' => b'\x07',
+                    b'b' => b'\x08',
+                    b'f' => b'\x0c',
                     b'n' => b'\n',
                     b'r' => b'\r',
                     b't' => b'\t',
+                    b'v' => b'\x0b',
                     b'\\' => b'\\',
-                    b'0' if !rest.peek().is_some_and(|nx| matches!(nx, b'0'..=b'7')) => 0,
+                    b'c' => {
+                        if !stopped && !lit.is_empty() {
+                            items.push(PrintfItem::Lit(std::mem::take(&mut lit)));
+                        }
+                        stopped = true;
+                        continue;
+                    }
+                    d @ b'0'..=b'7' => {
+                        let mut val = u16::from(d - b'0');
+                        for _ in 0..2 {
+                            let Some(nx) = rest.next_if(|b| matches!(b, b'0'..=b'7')) else {
+                                break;
+                            };
+                            val = val * 8 + u16::from(nx - b'0');
+                        }
+                        (val & 0xff) as u8
+                    }
                     _ => return Err(BAD),
-                });
+                };
+                if !stopped {
+                    lit.push(esc);
+                }
                 continue;
             }
             b'%' => {
                 if rest.next_if_eq(&b'%').is_some() {
-                    lit.push(b'%');
+                    if !stopped {
+                        lit.push(b'%');
+                    }
                     continue;
                 }
                 let (mut left_align, mut zero_pad) = (false, false);
@@ -712,22 +742,28 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                     None
                 };
                 let kind = match rest.next().ok_or(BAD)? {
-                    b'T' => match rest.next().ok_or(BAD)? {
-                        b'@' => PrintfKind::MtimeSec,
-                        b'+' => PrintfKind::MtimePlus,
-                        b'Y' => PrintfKind::MtimeY,
-                        b'm' => PrintfKind::MtimeM,
-                        b'd' => PrintfKind::MtimeD,
-                        b'H' => PrintfKind::MtimeH,
-                        b'M' => PrintfKind::MtimeMin,
-                        b'S' => PrintfKind::MtimeS,
-                        b'F' => PrintfKind::MtimeF,
-                        b'R' => PrintfKind::MtimeR,
-                        b'T' => PrintfKind::MtimeT,
-                        _ => return Err(BAD),
-                    },
-                    b'A' if rest.next() == Some(b'@') => PrintfKind::AtimeSec,
-                    b'C' if rest.next() == Some(b'@') => PrintfKind::CtimeSec,
+                    tc @ (b'T' | b'A' | b'C') => {
+                        let tf = match tc {
+                            b'T' => TimeField::Mtime,
+                            b'A' => TimeField::Atime,
+                            _ => TimeField::Ctime,
+                        };
+                        let sub = match rest.next().ok_or(BAD)? {
+                            b'@' => PrintfTimeFmt::Epoch,
+                            b'+' => PrintfTimeFmt::Plus,
+                            b'Y' => PrintfTimeFmt::Y,
+                            b'm' => PrintfTimeFmt::M,
+                            b'd' => PrintfTimeFmt::D,
+                            b'H' => PrintfTimeFmt::H,
+                            b'M' => PrintfTimeFmt::Min,
+                            b'S' => PrintfTimeFmt::S,
+                            b'F' => PrintfTimeFmt::F,
+                            b'R' => PrintfTimeFmt::R,
+                            b'T' => PrintfTimeFmt::T,
+                            _ => return Err(BAD),
+                        };
+                        PrintfKind::Time(tf, sub)
+                    }
                     b'p' => PrintfKind::Path,
                     b'f' => PrintfKind::File,
                     b'h' => PrintfKind::Head,
@@ -737,6 +773,7 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                     b'k' => PrintfKind::Blocks1K,
                     b'b' => PrintfKind::Blocks512,
                     b'i' => PrintfKind::Ino,
+                    b'D' => PrintfKind::Dev,
                     b'n' => PrintfKind::Nlink,
                     b'm' => PrintfKind::ModeOct,
                     b'M' => PrintfKind::SymMode,
@@ -757,16 +794,20 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                 }
             }
             _ => {
-                lit.push(ch);
+                if !stopped {
+                    lit.push(ch);
+                }
                 continue;
             }
         };
-        if !lit.is_empty() {
-            items.push(PrintfItem::Lit(std::mem::take(&mut lit)));
+        if !stopped {
+            if !lit.is_empty() {
+                items.push(PrintfItem::Lit(std::mem::take(&mut lit)));
+            }
+            items.push(item);
         }
-        items.push(item);
     }
-    if !lit.is_empty() {
+    if !stopped && !lit.is_empty() {
         items.push(PrintfItem::Lit(lit));
     }
     Ok(items)
@@ -816,7 +857,40 @@ struct Branch<'a> {
     act: Act<'a>,
 }
 
-fn classify_find_branch<'a>(b: &'a [&'a str]) -> Result<Branch<'a>, &'static str> {
+fn unwrap_enclosing_parens<'a>(mut b: &'a [&'a str]) -> &'a [&'a str] {
+    while b.len() >= 2 && b[0] == "(" && b[b.len() - 1] == ")" {
+        let (mut i, mut depth, mut wraps_all) = (0usize, 0i32, true);
+        while i + 1 < b.len() {
+            let tok = b[i];
+            if tok == "(" {
+                depth += 1;
+            } else if tok == ")" {
+                depth -= 1;
+                if depth <= 0 {
+                    wraps_all = false;
+                    break;
+                }
+            } else if find_takes_one_arg(tok) && i + 1 < b.len() {
+                i += 1;
+                if i == b.len() - 1 {
+                    // Trailing `")"` was actually the operand of `tok`, not a closing paren!
+                    wraps_all = false;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if wraps_all && depth == 1 {
+            b = &b[1..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
+}
+
+fn classify_find_branch<'a>(raw_b: &'a [&'a str]) -> Result<Branch<'a>, &'static str> {
+    let b = unwrap_enclosing_parens(raw_b);
     // Each action with its position and where the predicates before it end: `X -a -print` is `X -print`.
     let mut actions: Vec<(usize, &'a str, usize)> = Vec::new();
     let (mut i, mut pdepth, mut last_and) = (0usize, 0i32, None);
@@ -1136,24 +1210,46 @@ pub(super) fn parse_find_args(
         (None, action)
     } else {
         if branches.iter().any(|b| matches!(b.act, Act::Printf { .. })) {
-            return Err("unsupported_predicate:-printf");
+            let mut fmts = branches.iter().filter_map(|b| match b.act {
+                Act::Printf { fmt, .. } => Some(fmt),
+                _ => None,
+            });
+            let fmt = fmts.next().ok_or("unsupported_predicate:-printf")?;
+            if branches.iter().any(quits)
+                || branches
+                    .iter()
+                    .any(|b| matches!(b.act, Act::Print { .. } | Act::Prune))
+                || fmts.any(|f| f != fmt)
+            {
+                return Err("unsupported_predicate:-printf");
+            }
+            let items = parse_printf_fmt(fmt)?;
+            for (b, test) in branches.iter().zip(parsed_preds).rev() {
+                expr = match (b.act, expr) {
+                    (Act::Printf { .. }, rest) => make_or(test, rest),
+                    (_, FindExpr::False) => FindExpr::False,
+                    (_, rest) => make_and(FindExpr::Not(Box::new(test)), rest),
+                };
+            }
+            (None, FindAction::Printf(items))
+        } else {
+            let mut ends = branches.iter().filter_map(|b| match b.act {
+                Act::Print { print0, .. } => Some(print0),
+                _ => None,
+            });
+            let print0 = ends.next().ok_or("mid_action")?;
+            if branches.iter().any(quits) || ends.any(|p| p != print0) {
+                return Err("mid_action");
+            }
+            for (b, test) in branches.iter().zip(parsed_preds).rev() {
+                expr = match (b.act, expr) {
+                    (Act::Print { .. }, rest) => make_or(test, rest),
+                    (_, FindExpr::False) => FindExpr::False,
+                    (_, rest) => make_and(FindExpr::Not(Box::new(test)), rest),
+                };
+            }
+            (None, FindAction::Print { print0 })
         }
-        let mut ends = branches.iter().filter_map(|b| match b.act {
-            Act::Print { print0, .. } => Some(print0),
-            _ => None,
-        });
-        let print0 = ends.next().ok_or("mid_action")?;
-        if branches.iter().any(quits) || ends.any(|p| p != print0) {
-            return Err("mid_action");
-        }
-        for (b, test) in branches.iter().zip(parsed_preds).rev() {
-            expr = match (b.act, expr) {
-                (Act::Print { .. }, rest) => make_or(test, rest),
-                (_, FindExpr::False) => FindExpr::False,
-                (_, rest) => make_and(FindExpr::Not(Box::new(test)), rest),
-            };
-        }
-        (None, FindAction::Print { print0 })
     };
 
     let (targets, type_mask) = if max_depth == Some(0) {
@@ -2150,29 +2246,33 @@ fn broken_down_local_time(_sec: i64) -> Result<(i64, i32, i32, i32, i32, i32), E
     Err(Stop::Source("localtime_error").into())
 }
 
-fn write_local_mtime_part(
-    kind: PrintfKind,
+fn write_local_time_part(
+    sub: PrintfTimeFmt,
     sec: i64,
     nsec: i64,
     out: &mut Vec<u8>,
 ) -> Result<(), EvalErr> {
-    let (year, mon, mday, hour, min, s) = broken_down_local_time(sec)?;
     let ns = nsec.clamp(0, 999_999_999);
-    let _ = match kind {
-        PrintfKind::MtimePlus => write!(
+    if matches!(sub, PrintfTimeFmt::Epoch) {
+        let _ = write!(out, "{sec}.{ns:09}0");
+        return Ok(());
+    }
+    let (year, mon, mday, hour, min, s) = broken_down_local_time(sec)?;
+    let _ = match sub {
+        PrintfTimeFmt::Epoch => unreachable!(),
+        PrintfTimeFmt::Plus => write!(
             out,
             "{year:04}-{mon:02}-{mday:02}+{hour:02}:{min:02}:{s:02}.{ns:09}0"
         ),
-        PrintfKind::MtimeY => write!(out, "{year:04}"),
-        PrintfKind::MtimeM => write!(out, "{mon:02}"),
-        PrintfKind::MtimeD => write!(out, "{mday:02}"),
-        PrintfKind::MtimeH => write!(out, "{hour:02}"),
-        PrintfKind::MtimeMin => write!(out, "{min:02}"),
-        PrintfKind::MtimeS => write!(out, "{s:02}.{ns:09}0"),
-        PrintfKind::MtimeF => write!(out, "{year:04}-{mon:02}-{mday:02}"),
-        PrintfKind::MtimeR => write!(out, "{hour:02}:{min:02}"),
-        PrintfKind::MtimeT => write!(out, "{hour:02}:{min:02}:{s:02}.{ns:09}0"),
-        _ => unreachable!(),
+        PrintfTimeFmt::Y => write!(out, "{year:04}"),
+        PrintfTimeFmt::M => write!(out, "{mon:02}"),
+        PrintfTimeFmt::D => write!(out, "{mday:02}"),
+        PrintfTimeFmt::H => write!(out, "{hour:02}"),
+        PrintfTimeFmt::Min => write!(out, "{min:02}"),
+        PrintfTimeFmt::S => write!(out, "{s:02}.{ns:09}0"),
+        PrintfTimeFmt::F => write!(out, "{year:04}-{mon:02}-{mday:02}"),
+        PrintfTimeFmt::R => write!(out, "{hour:02}:{min:02}"),
+        PrintfTimeFmt::T => write!(out, "{hour:02}:{min:02}:{s:02}.{ns:09}0"),
     };
     Ok(())
 }
@@ -2310,6 +2410,7 @@ fn render_printf_into(
             PrintfKind::Blocks1K => write!(buf, "{}", ctx.lmeta()?.blocks().div_ceil(2)),
             PrintfKind::Blocks512 => write!(buf, "{}", ctx.lmeta()?.blocks()),
             PrintfKind::Ino => write!(buf, "{}", ctx.lmeta()?.ino()),
+            PrintfKind::Dev => write!(buf, "{}", ctx.lmeta()?.dev()),
             PrintfKind::Nlink => write!(buf, "{}", ctx.lmeta()?.nlink()),
             PrintfKind::SymMode => {
                 let m = ctx.lmeta()?;
@@ -2332,34 +2433,15 @@ fn render_printf_into(
                 let link = ctx.read_link_bytes()?.unwrap_or(b"");
                 write_printf_text_field(link, tty_guard, out_sent, buf)?
             }
-            PrintfKind::MtimeSec => {
+            PrintfKind::Time(tf, sub) => {
                 let m = ctx.lmeta()?;
-                let ns = m.mtime_nsec().clamp(0, 999_999_999);
-                write!(buf, "{}.{ns:09}0", m.mtime())
-            }
-            PrintfKind::MtimePlus
-            | PrintfKind::MtimeY
-            | PrintfKind::MtimeM
-            | PrintfKind::MtimeD
-            | PrintfKind::MtimeH
-            | PrintfKind::MtimeMin
-            | PrintfKind::MtimeS
-            | PrintfKind::MtimeF
-            | PrintfKind::MtimeR
-            | PrintfKind::MtimeT => {
-                let m = ctx.lmeta()?;
-                write_local_mtime_part(kind, m.mtime(), m.mtime_nsec(), buf)?;
+                let (sec, nsec) = match tf {
+                    TimeField::Mtime => (m.mtime(), m.mtime_nsec()),
+                    TimeField::Atime => (m.atime(), m.atime_nsec()),
+                    TimeField::Ctime => (m.ctime(), m.ctime_nsec()),
+                };
+                write_local_time_part(sub, sec, nsec, buf)?;
                 Ok(())
-            }
-            PrintfKind::AtimeSec => {
-                let m = ctx.lmeta()?;
-                let ns = m.atime_nsec().clamp(0, 999_999_999);
-                write!(buf, "{}.{ns:09}0", m.atime())
-            }
-            PrintfKind::CtimeSec => {
-                let m = ctx.lmeta()?;
-                let ns = m.ctime_nsec().clamp(0, 999_999_999);
-                write!(buf, "{}.{ns:09}0", m.ctime())
             }
             PrintfKind::Depth | PrintfKind::ModeOct => unreachable!(),
         };
