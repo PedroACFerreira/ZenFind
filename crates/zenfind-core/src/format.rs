@@ -15,7 +15,10 @@
 
 use crate::simd::{SimdTier, detect_simd_tier};
 
+#[cfg(target_endian = "little")]
 pub const INDEX_MAGIC: [u8; 8] = *b"ZFNIDX04";
+#[cfg(target_endian = "big")]
+pub const INDEX_MAGIC: [u8; 8] = *b"ZFNIDB04";
 pub const INDEX_VERSION: u32 = 4;
 pub const HEADER_SIZE: usize = 360;
 

@@ -31,7 +31,7 @@ zenfind-core = { path = "../zenfind-core" }
 libc = "0.2"
 
 # Dragging files out and copying them as files (`src/drag_out.rs`).
-[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))'.dependencies]
 calloop = "0.14"
 calloop-wayland-source = "0.4"
 raw-window-handle = "0.6"

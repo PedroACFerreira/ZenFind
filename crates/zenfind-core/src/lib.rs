@@ -558,8 +558,13 @@ fn detect_ram_mib() -> (Option<usize>, Option<usize>) {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        let total = usize::try_from(pages).ok().filter(|&n| n > 0);
-        (total.map(|n| n.saturating_mul(os_page_size()) >> 20), None)
+        let total = u64::try_from(pages).ok().filter(|&n| n > 0);
+        (
+            total.map(|n| {
+                ((n.saturating_mul(os_page_size() as u64)) >> 20).min(usize::MAX as u64) as usize
+            }),
+            None,
+        )
     }
     #[cfg(windows)]
     {
@@ -691,6 +696,16 @@ pub mod win {
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetLogicalDrives() -> u32;
         fn GetDriveTypeW(root: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            root: *const u16,
+            vol_name: *mut u16,
+            vol_name_len: u32,
+            serial: *mut u32,
+            max_comp: *mut u32,
+            flags: *mut u32,
+            fs_name: *mut u16,
+            fs_name_len: u32,
+        ) -> i32;
         fn CreateFileMappingW(
             file: *mut c_void,
             security: *const c_void,
@@ -813,6 +828,57 @@ pub mod win {
             c.working_set as u64 / 1024,
             c.peak_working_set as u64 / 1024,
         )
+    }
+
+    /// Stable volume serial number (or UNC share root hash) for `path`.
+    pub(crate) fn volume_id(path: &std::path::Path) -> u64 {
+        let norm = crate::paths::index_string(path);
+        let bytes = norm.as_bytes();
+        let root_str = if bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic() {
+            format!("{}:\\", bytes[0].to_ascii_uppercase() as char)
+        } else if let Some(rest) = norm.strip_prefix("//") {
+            let mut it = rest.splitn(3, '/');
+            if let (Some(srv), Some(shr)) = (it.next(), it.next())
+                && !srv.is_empty()
+                && !shr.is_empty()
+            {
+                format!("\\\\{srv}\\{shr}\\")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        if !root_str.is_empty() {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = std::ffi::OsStr::new(&root_str)
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let mut serial = 0u32;
+            if unsafe {
+                GetVolumeInformationW(
+                    wide.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut serial,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } != 0
+                && serial != 0
+            {
+                return u64::from(serial);
+            }
+            let mut h = 0xcbf2_9ce4_8422_2325u64;
+            for &b in root_str.as_bytes() {
+                h = (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3);
+            }
+            return h;
+        }
+        0
     }
 
     /// Whether process `pid` is running. One that may not be looked at counts as running.

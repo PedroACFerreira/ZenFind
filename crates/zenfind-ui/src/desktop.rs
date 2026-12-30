@@ -331,12 +331,35 @@ fn try_spawn_editor_spec(spec: &str, path: &str, line: usize) -> Option<String> 
 }
 
 pub fn binary_on_path(bin: &str) -> bool {
-    if bin.contains('/') || Path::new(bin).is_absolute() {
+    if bin.contains('/') || (cfg!(windows) && bin.contains('\\')) || Path::new(bin).is_absolute() {
         return Path::new(bin).is_file();
     }
-    let file = format!("{bin}{}", std::env::consts::EXE_SUFFIX);
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&file).is_file()))
+    #[cfg(windows)]
+    {
+        let has_ext = Path::new(bin).extension().is_some();
+        let exts: Vec<String> = if has_ext {
+            vec![String::new()]
+        } else {
+            std::env::var("PATHEXT")
+                .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+                .split(';')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                exts.iter()
+                    .any(|ext| dir.join(format!("{bin}{ext}")).is_file())
+            })
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let file = format!("{bin}{}", std::env::consts::EXE_SUFFIX);
+        std::env::var_os("PATH")
+            .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&file).is_file()))
+    }
 }
 
 /// Selects `path` in Finder or Windows Explorer.
@@ -1249,6 +1272,7 @@ fn format_iso8601_local_approx() -> String {
         .map_or(0, |d| d.as_secs() as i64);
     unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
+        #[allow(deprecated)]
         let t = secs as libc::time_t;
         libc::tzset();
         if !libc::localtime_r(&t, &mut tm).is_null() {

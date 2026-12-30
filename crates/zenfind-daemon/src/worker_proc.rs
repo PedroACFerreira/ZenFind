@@ -337,9 +337,14 @@ pub(crate) fn build_index_out_of_process(
 ) -> io::Result<WorkerBuildResult> {
     // This very program, even if its file has been replaced since.
     #[cfg(target_os = "linux")]
-    let mut cmd = Command::new("/proc/self/exe");
+    let exe_path = if std::fs::symlink_metadata("/proc/self/exe").is_ok() {
+        PathBuf::from("/proc/self/exe")
+    } else {
+        std::env::current_exe()?
+    };
     #[cfg(not(target_os = "linux"))]
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let exe_path = std::env::current_exe()?;
+    let mut cmd = Command::new(exe_path);
     cmd.arg("--build-worker")
         .arg("--index")
         .arg(index_path)

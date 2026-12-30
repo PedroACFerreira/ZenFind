@@ -276,16 +276,16 @@ impl CaseFoldNeedle {
             return find_single_byte_casefold(haystack, self.mask_a, self.target_a);
         }
         let max_start = haystack.len() - nlen;
-        let limit = max_start + 1;
+        let _limit = max_start + 1;
         match self.tier {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            SimdTier::Avx512Bw if limit >= 4 => unsafe { self.find_avx512(haystack) },
+            SimdTier::Avx512Bw if _limit >= 4 => unsafe { self.find_avx512(haystack) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            SimdTier::Avx2 if limit >= 32 => unsafe { self.find_avx2(haystack) },
+            SimdTier::Avx2 if _limit >= 32 => unsafe { self.find_avx2(haystack) },
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            SimdTier::Avx2 | SimdTier::Sse2 if limit >= 16 => unsafe { self.find_sse2(haystack) },
+            SimdTier::Avx2 | SimdTier::Sse2 if _limit >= 16 => unsafe { self.find_sse2(haystack) },
             #[cfg(target_arch = "aarch64")]
-            SimdTier::Neon if limit >= 16 => unsafe { self.find_neon(haystack) },
+            SimdTier::Neon if _limit >= 16 => unsafe { self.find_neon(haystack) },
             _ => self.find_scalar(haystack, 0),
         }
     }
@@ -1110,6 +1110,10 @@ fn unpack_and_range_mask_scalar<const BW: usize>(
 }
 
 #[inline(always)]
+#[cfg_attr(
+    not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")),
+    allow(unused_variables)
+)]
 fn unpack_and_range_mask_const<const BW: usize>(
     tier: SimdTier,
     win: &[u8],

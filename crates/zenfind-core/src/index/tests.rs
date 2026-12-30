@@ -668,7 +668,14 @@ fn zfnidx04_header_version_rejection_and_bitset_trigrams() {
     let idx = build_and_write_index(scanned, &idx_path).unwrap();
     assert_eq!(idx.header.magic, INDEX_MAGIC);
     assert_eq!(idx.header.version, INDEX_VERSION);
-    assert_eq!(INDEX_MAGIC, *b"ZFNIDX04");
+    assert_eq!(
+        INDEX_MAGIC,
+        if cfg!(target_endian = "big") {
+            *b"ZFNIDB04"
+        } else {
+            *b"ZFNIDX04"
+        }
+    );
     assert_eq!(INDEX_VERSION, 4);
 
     // Verify NameOffBlock spans and O(1) `name_base_count` across every unique name.

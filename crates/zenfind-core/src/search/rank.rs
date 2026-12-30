@@ -1481,23 +1481,34 @@ fn scan_name_encodings(base: &MmapIndex, names: &[&[u8]]) -> Vec<u32> {
 impl<'a> NameDupeBuilder<'a> {
     fn alloc_zeroed_atomics(words: usize) -> Vec<std::sync::atomic::AtomicU64> {
         use std::sync::atomic::AtomicU64;
-        const _: () = assert!(
-            std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
-                && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
-        );
-        let mut raw = std::mem::ManuallyDrop::new(vec![0u64; words]);
-        unsafe {
-            Vec::from_raw_parts(
-                raw.as_mut_ptr().cast::<AtomicU64>(),
-                raw.len(),
-                raw.capacity(),
-            )
+        if std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
+            && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
+        {
+            let mut raw = std::mem::ManuallyDrop::new(vec![0u64; words]);
+            unsafe {
+                Vec::from_raw_parts(
+                    raw.as_mut_ptr().cast::<AtomicU64>(),
+                    raw.len(),
+                    raw.capacity(),
+                )
+            }
+        } else {
+            (0..words).map(|_| AtomicU64::new(0)).collect()
         }
     }
 
     fn atomics_into_u64s(v: Vec<std::sync::atomic::AtomicU64>) -> Vec<u64> {
-        let mut raw = std::mem::ManuallyDrop::new(v);
-        unsafe { Vec::from_raw_parts(raw.as_mut_ptr().cast::<u64>(), raw.len(), raw.capacity()) }
+        use std::sync::atomic::AtomicU64;
+        if std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
+            && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
+        {
+            let mut raw = std::mem::ManuallyDrop::new(v);
+            unsafe {
+                Vec::from_raw_parts(raw.as_mut_ptr().cast::<u64>(), raw.len(), raw.capacity())
+            }
+        } else {
+            v.into_iter().map(AtomicU64::into_inner).collect()
+        }
     }
 
     pub fn new(base: &'a MmapIndex, match_case: bool) -> Self {

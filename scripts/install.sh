@@ -380,6 +380,9 @@ detect_arch() {
             exit 1
             ;;
     esac
+    if [[ "$OS" == "Darwin" && "$ARCH" == "x86_64" ]] && [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == "1" ]]; then
+        ARCH="aarch64"
+    fi
 }
 
 resolve_version() {
@@ -421,22 +424,38 @@ prepare_download() {
 
 # Download an archive of the release, check it and unpack it into TMP_BASE.
 fetch_archive() {
-    local archive="$1" check=(sha256sum -c -) listing verbose
-    command -v sha256sum >/dev/null 2>&1 || check=(shasum -a 256 -c -)
+    local archive="$1" want got listing verbose
     curl -fsSL --proto '=https' --tlsv1.2 "${BASE_URL}/${archive}" -o "${TMP_BASE}/${archive}"
-    (cd "$TMP_BASE" && awk -v f="$archive" '
+    want="$(awk -v f="$archive" '
         length($1) == 64 && substr($0, 65, 1) == " " && (substr($0, 66, 1) == " " || substr($0, 66, 1) == "*") && substr($0, 67) == f {
-            print $1 "  " f
-            found = 1
+            print tolower($1)
             exit
         }
-        END { if (!found) exit 1 }
-    ' SHA256SUMS | "${check[@]}")
+    ' "${TMP_BASE}/SHA256SUMS")"
+    if [[ -z "$want" ]]; then
+        echo "SHA256SUMS has no entry for ${archive}" >&2
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        got="$(sha256sum "${TMP_BASE}/${archive}" | awk '{print tolower($1)}')"
+    elif command -v shasum >/dev/null 2>&1; then
+        got="$(shasum -a 256 "${TMP_BASE}/${archive}" | awk '{print tolower($1)}')"
+    elif command -v sha256 >/dev/null 2>&1; then
+        got="$(sha256 -q "${TMP_BASE}/${archive}" | awk '{print tolower($1)}')"
+    else
+        echo "No SHA-256 tool found (expected sha256sum, shasum, or sha256)." >&2
+        exit 1
+    fi
+    if [[ "$got" != "$want" ]]; then
+        echo "SHA-256 verification failed for ${archive}" >&2
+        exit 1
+    fi
     listing="$(tar -tzf "${TMP_BASE}/${archive}")"
     verbose="$(tar -tvzf "${TMP_BASE}/${archive}")"
     if [[ -z "$listing" ]] \
         || printf '%s\n' "$listing" | LC_ALL=C grep -Eq '(^/|\\|:|(^|/)\.\.(/|$))' \
-        || printf '%s\n' "$verbose" | LC_ALL=C grep -Eq '^[^-d]'; then
+        || printf '%s\n' "$verbose" | LC_ALL=C grep -Eq '^[^-dh]' \
+        || ! printf '%s\n' "$verbose" | LC_ALL=C awk '/^h/ { sub(/^.* link to /, ""); if ($0 ~ /(^\/|\\|:|(^|\/)\.\.(\/|$))/) exit 1 }'; then
         echo "Refusing release archive with unsafe path or link entries: ${archive}" >&2
         exit 1
     fi
@@ -466,6 +485,11 @@ install_launchd_agent() {
     <array>
         <string>${daemon}</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>$(xml_text "${BIN_DIR}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -577,7 +601,7 @@ if [[ -n "$LOCAL_REPO" && -z "$VERSION" ]]; then
     if [[ "$WITH_GUI" -eq 1 ]]; then
         mkdir -p "${APP_DIR}" "${ICON_DIR}"
         install -m 0644 "${LOCAL_REPO}/scripts/zenfind.svg" "${ICON_DIR}/zenfind.svg"
-        sed "s|%h|${HOME}|g" "${LOCAL_REPO}/scripts/zenfind.desktop" > "${APP_DIR}/zenfind.desktop"
+        awk -v h="$HOME" '{gsub(/%h/, h); print}' "${LOCAL_REPO}/scripts/zenfind.desktop" > "${APP_DIR}/zenfind.desktop"
         chmod 0644 "${APP_DIR}/zenfind.desktop"
     fi
     install -m 0644 "${LOCAL_REPO}/systemd/zenfindd-user.service" "${USER_SYSTEMD_DIR}/zenfindd-user.service"
@@ -621,7 +645,7 @@ else
             install_bin "${GUI_EXTRACTED}/zenfind-ui" "zenfind-ui"
             mkdir -p "${APP_DIR}" "${ICON_DIR}"
             install -m 0644 "${GUI_EXTRACTED}/share/zenfind.svg" "${ICON_DIR}/zenfind.svg"
-            sed "s|%h|${HOME}|g" "${GUI_EXTRACTED}/share/zenfind.desktop" > "${APP_DIR}/zenfind.desktop"
+            awk -v h="$HOME" '{gsub(/%h/, h); print}' "${GUI_EXTRACTED}/share/zenfind.desktop" > "${APP_DIR}/zenfind.desktop"
             chmod 0644 "${APP_DIR}/zenfind.desktop"
         else
             echo "Warning: prebuilt zenfind-ui requires a newer system glibc than this OS provides; skipping zenfind-ui (static zf, zfd, zf-shim, and zenfindd are installed and working; build from source with cargo for zenfind-ui on older distros)." >&2
@@ -655,7 +679,11 @@ fi
 maybe_wire_usr_local_links
 
 echo "Installed ZenFind to ${BIN_DIR}"
-echo "Start the background daemon with: systemctl --user enable --now zenfindd-user.service"
+if command -v systemctl >/dev/null 2>&1; then
+    echo "Start the background daemon with: systemctl --user enable --now zenfindd-user.service"
+else
+    echo "Start the background daemon with: zf --daemon"
+fi
 
 if [[ "$ENABLE_FANOTIFY" -eq 0 && "$HAD_FANOTIFY_CAPS" -eq 1 ]]; then
     chmod 0700 "${BIN_DIR}/zenfindd"
@@ -688,6 +716,10 @@ if [[ "$ENABLE_FANOTIFY" -eq 1 ]]; then
 fi
 
 if [[ "$SYSTEM_SERVICE" -eq 1 ]]; then
+    if ! command -v systemctl >/dev/null 2>&1; then
+        echo "--system-service requires systemd (systemctl not found); start the daemon directly with: zf --daemon" >&2
+        exit 2
+    fi
     echo "Installing privileged system service (fanotify whole-drive + direct Btrfs reader)..."
     sys_priv=()
     [[ "${EUID:-$(id -u)}" -eq 0 ]] || sys_priv=(sudo)

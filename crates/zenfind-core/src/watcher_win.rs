@@ -204,7 +204,24 @@ fn is_short_name(name: &[u16]) -> bool {
 }
 
 fn long_path(path: &Path) -> Option<PathBuf> {
-    let short: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut short: Vec<u16> = path.as_os_str().encode_wide().collect();
+    for unit in &mut short {
+        if *unit == u16::from(b'/') {
+            *unit = u16::from(b'\\');
+        }
+    }
+    if short.len() >= 248 && !short.starts_with(&[0x5c, 0x5c, 0x3f, 0x5c]) {
+        if short.starts_with(&[0x5c, 0x5c]) {
+            let mut v = vec![0x5c, 0x5c, 0x3f, 0x5c, 0x55, 0x4e, 0x43, 0x5c];
+            v.extend_from_slice(&short[2..]);
+            short = v;
+        } else {
+            let mut v = vec![0x5c, 0x5c, 0x3f, 0x5c];
+            v.extend_from_slice(&short);
+            short = v;
+        }
+    }
+    short.push(0);
     let mut long = vec![0u16; 32_768];
     let n = unsafe { GetLongPathNameW(short.as_ptr(), long.as_mut_ptr(), long.len() as u32) };
     let long = long.get(..n as usize).filter(|l| !l.is_empty())?;

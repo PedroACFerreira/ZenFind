@@ -1408,8 +1408,16 @@ pub fn peer_credentials(mut stream: &IpcStream) -> io::Result<(u32, u32)> {
     Ok((0, 0))
 }
 
-/// Verify caller credentials (`uid`, `gid`) via `getpeereid`.
-#[cfg(all(unix, not(target_os = "linux")))]
+/// Verify caller credentials (`uid`, `gid`) via `getpeereid` on macOS and BSDs.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "solaris",
+        target_os = "illumos",
+    ))
+))]
 pub fn peer_credentials(stream: &IpcStream) -> io::Result<(u32, u32)> {
     let (mut uid, mut gid) = (u32::MAX, u32::MAX);
     if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
@@ -1418,8 +1426,24 @@ pub fn peer_credentials(stream: &IpcStream) -> io::Result<(u32, u32)> {
     Ok((uid, gid))
 }
 
-/// Verify caller credentials (`uid`, `gid`) via `SO_PEERCRED` on Linux Unix domain sockets.
-#[cfg(target_os = "linux")]
+/// Verify caller credentials (`uid`, `gid`) via `getpeerucred` on Solaris and Illumos.
+#[cfg(any(target_os = "solaris", target_os = "illumos"))]
+pub fn peer_credentials(stream: &IpcStream) -> io::Result<(u32, u32)> {
+    let mut ucred: *mut libc::ucred_t = std::ptr::null_mut();
+    if unsafe { libc::getpeerucred(stream.as_raw_fd(), &mut ucred) } != 0 || ucred.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let uid = unsafe { libc::ucred_geteuid(ucred) };
+    let gid = unsafe { libc::ucred_getegid(ucred) };
+    unsafe { libc::ucred_free(ucred) };
+    if uid == u32::MAX || gid == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((uid, gid))
+}
+
+/// Verify caller credentials (`uid`, `gid`) via `SO_PEERCRED` on Linux and Android Unix domain sockets.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn peer_credentials(stream: &IpcStream) -> io::Result<(u32, u32)> {
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;

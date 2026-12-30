@@ -1276,11 +1276,11 @@ fn zfncfld2_sizedupe_and_dmdupe_exact_parity_across_sorts_and_live_delta() {
             let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
             let ts = [
                 libc::timespec {
-                    tv_sec: sec,
+                    tv_sec: sec as _,
                     tv_nsec: 0,
                 },
                 libc::timespec {
-                    tv_sec: sec,
+                    tv_sec: sec as _,
                     tv_nsec: 0,
                 },
             ];

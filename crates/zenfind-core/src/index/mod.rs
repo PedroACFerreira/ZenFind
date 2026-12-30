@@ -1458,9 +1458,16 @@ impl MmapIndex {
         {
             return None;
         }
-        // `C:` on Windows, nothing elsewhere.
-        let (drive, rest) = raw_path.split_at(drive_root_len(raw_path).saturating_sub(1));
+        // `C:` or `//server/share` on Windows, nothing elsewhere.
+        let root_len = drive_root_len(raw_path);
+        let split_idx = if root_len == 3 && raw_path.get(1) == Some(&b':') {
+            2
+        } else {
+            root_len
+        };
+        let (drive, rest) = raw_path.split_at(split_idx);
         let clean = rest == b"/"
+            || (rest.is_empty() && !drive.is_empty())
             || (!rest.ends_with(b"/")
                 && !rest
                     .split(|&b| b == b'/')
@@ -1482,7 +1489,9 @@ impl MmapIndex {
         let mut buf = Vec::with_capacity(raw_path.len().max(1));
         buf.extend_from_slice(drive);
         if segs.is_empty() {
-            buf.push(b'/');
+            if drive.is_empty() || drive.ends_with(b":") {
+                buf.push(b'/');
+            }
         } else {
             for s in segs {
                 buf.push(b'/');

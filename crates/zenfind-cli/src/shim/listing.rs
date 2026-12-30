@@ -128,8 +128,13 @@ fn is_walkable_local_dir(canon: &str) -> bool {
             return false;
         }
         // Reject procfs, sysfs, tmpfs, devpts, autofs, NFS, SMB/CIFS/SMB2.
+        let f_type = if std::mem::size_of_val(&st.f_type) == 4 {
+            u64::from(st.f_type as u32)
+        } else {
+            st.f_type as u64
+        };
         if matches!(
-            st.f_type as u64,
+            f_type,
             0x9fa0
                 | 0x6265_6572
                 | 0x0102_1994

@@ -1,9 +1,15 @@
-//! `zenfind-ui` — Native, calm, sub-millisecond Linux desktop file & storage finder.
+//! `zenfind-ui` — Native, calm, sub-millisecond desktop file & storage finder.
 
 mod app;
 mod desktop;
 #[cfg_attr(
-    not(all(unix, not(target_os = "macos"))),
+    not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )),
     path = "drag_out_unsupported.rs"
 )]
 mod drag_out;
@@ -55,7 +61,7 @@ const TOUR_HELP: &str = if cfg!(all(unix, any(test, feature = "ui-tour"))) {
 fn print_help() {
     println!(
         "\
-zenfind-ui {} — Instant desktop file & storage finder for Linux
+zenfind-ui {} — Instant desktop file & storage finder
 
 USAGE:
   zenfind-ui [OPTIONS]

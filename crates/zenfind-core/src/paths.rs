@@ -53,11 +53,23 @@ pub(crate) fn is_abs_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(b"/") || drive_root_len(bytes) > 0
 }
 
-/// Length of a leading `C:/`, always 0 off Windows.
+/// Length of a leading `C:/` or Windows UNC `//server/share` root, always 0 off Windows.
 #[inline]
 pub(crate) fn drive_root_len(bytes: &[u8]) -> usize {
     match bytes {
         [d, b':', b'/', ..] if cfg!(windows) && d.is_ascii_alphabetic() => 3,
+        [b'/', b'/', rest @ ..] if cfg!(windows) && !rest.is_empty() && rest[0] != b'/' => {
+            if let Some(s1) = rest.iter().position(|&b| b == b'/') {
+                let after = &rest[s1 + 1..];
+                if !after.is_empty() && after[0] != b'/' {
+                    return match after.iter().position(|&b| b == b'/') {
+                        Some(s2) => 2 + s1 + 1 + s2,
+                        None => bytes.len(),
+                    };
+                }
+            }
+            0
+        }
         _ => 0,
     }
 }
@@ -73,9 +85,14 @@ pub fn trim_trailing_slash(path: &str) -> &str {
 #[cfg(any(windows, test))]
 pub(crate) fn index_spelling(path: &str) -> String {
     let plain = match path.strip_prefix(r"\\?\") {
-        Some(rest) => rest
-            .strip_prefix(r"UNC\")
-            .map_or_else(|| rest.to_string(), |share| format!("//{share}")),
+        Some(rest)
+            if rest
+                .get(..4)
+                .is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) =>
+        {
+            format!("//{}", &rest[4..])
+        }
+        Some(rest) => rest.to_string(),
         None => path.to_string(),
     };
     let mut out = plain.replace('\\', "/");
@@ -103,10 +120,15 @@ pub(crate) fn to_index_bytes(raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 #[inline(always)]
 pub(crate) fn index_path(path: &Path) -> std::borrow::Cow<'_, Path> {
     #[cfg(windows)]
-    if path.as_os_str().as_bytes().contains(&b'\\')
-        && let Some(s) = path.to_str()
     {
-        return std::borrow::Cow::Owned(index_spelling(s).into());
+        let raw = path.as_os_str().as_bytes();
+        if (raw.contains(&b'\\')
+            || !raw.first().is_some_and(u8::is_ascii_uppercase)
+            || raw.len() == 2)
+            && let Some(s) = path.to_str()
+        {
+            return std::borrow::Cow::Owned(index_spelling(s).into());
+        }
     }
     std::borrow::Cow::Borrowed(path)
 }
@@ -186,9 +208,28 @@ pub fn user_index_path() -> PathBuf {
 
 pub fn user_socket_path() -> PathBuf {
     env_nonempty("ZENFIND_SOCKET").unwrap_or_else(|| {
-        env_nonempty("XDG_RUNTIME_DIR")
+        let cand = env_nonempty("XDG_RUNTIME_DIR")
             .unwrap_or_else(user_cache_dir)
-            .join("zenfind.sock")
+            .join("zenfind.sock");
+        #[cfg(unix)]
+        if cand.as_os_str().len() > 100 {
+            let uid = unsafe { libc::geteuid() };
+            let fallback_dir = PathBuf::from(format!("/var/tmp/zenfind-{uid}"));
+            use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&fallback_dir);
+            if let Ok(md) = fs::symlink_metadata(&fallback_dir)
+                && md.is_dir()
+                && !md.file_type().is_symlink()
+                && md.uid() == uid
+                && (md.mode() & 0o077) == 0
+            {
+                return fallback_dir.join("zenfind.sock");
+            }
+        }
+        cand
     })
 }
 
@@ -760,5 +801,12 @@ skip_watch\trelative/path
                 "expected project/scratch path to be allowed: {ok}"
             );
         }
+        assert_eq!(
+            index_spelling(r"\\?\unc\srv\share\sub\a.rs"),
+            "//srv/share/sub/a.rs"
+        );
+        assert_eq!(index_spelling(r"\\?\UNC\Srv\Share"), "//Srv/Share");
+        assert_eq!(index_spelling("c:"), "C:/");
+        assert_eq!(index_spelling("d:/work\\b.txt"), "D:/work/b.txt");
     }
 }

@@ -7,7 +7,7 @@
 
   outputs = { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [ "x86_64-linux" "aarch64-linux" "x86_64-darwin" "aarch64-darwin" ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in {
       packages = forAllSystems (system:
@@ -35,11 +35,11 @@
               description = "Instant whole-disk file finder with Everything syntax, fd/find/plocate shims, and live watching";
               homepage = "https://github.com/PedroACFerreira/ZenFind";
               license = with licenses; [ mit asl20 ];
-              platforms = platforms.linux;
+              platforms = platforms.linux ++ platforms.darwin;
               mainProgram = "zf";
             };
           };
-
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
           # Full suite including the native `zenfind-ui` desktop app.
           gui = let
             guiLibs = with pkgs; [

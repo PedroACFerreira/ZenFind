@@ -278,8 +278,9 @@ pub fn is_safe_archive_entry(entry: &str) -> bool {
     !e.split(['/', '\\']).any(|seg| seg.trim() == "..")
 }
 
-/// Validates one verbose `tar -tvzf` listing line: rejects symlinks (`l`), hardlinks (`h`),
-/// block/char devices (`b`/`c`), FIFOs (`p`), and sockets (`s`), as well as unsafe paths.
+/// Validates one verbose `tar -tvzf` listing line: allows regular files (`-`), directories (`d`),
+/// and safe intra-archive hardlinks (`h`), while rejecting symlinks (`l`), block/char devices
+/// (`b`/`c`), FIFOs (`p`), sockets (`s`), and unsafe paths.
 pub fn is_safe_tar_verbose_line(line: &str) -> bool {
     let clean = line.trim_end_matches(['\r', '\n']);
     if clean.is_empty() {
@@ -288,7 +289,7 @@ pub fn is_safe_tar_verbose_line(line: &str) -> bool {
     let Some(mode_first) = clean.bytes().next() else {
         return false;
     };
-    if !matches!(mode_first, b'-' | b'd') {
+    if !matches!(mode_first, b'-' | b'd' | b'h') {
         return false;
     }
     // Extract member path from standard GNU/BSD `tar -tv` output: 5 whitespace-separated metadata
@@ -326,6 +327,12 @@ pub fn is_safe_tar_verbose_line(line: &str) -> bool {
     let path = rest
         .strip_prefix(' ')
         .unwrap_or(rest.trim_start_matches('\t'));
+    if mode_first == b'h' {
+        let Some((member, target)) = path.split_once(" link to ") else {
+            return false;
+        };
+        return is_safe_archive_entry(member) && is_safe_archive_entry(target);
+    }
     is_safe_archive_entry(path)
 }
 
@@ -1042,11 +1049,20 @@ mod tests {
         assert!(is_safe_tar_verbose_line(
             "-rwxr-xr-x 0/0 3145728 2026-12-29 20:00 zenfind-0.9.0-x86_64-unknown-linux-musl/zf"
         ));
+        assert!(is_safe_tar_verbose_line(
+            "hrwxr-xr-x 0/0 0 2026-12-29 20:00 zenfind-0.9.0-x86_64-unknown-linux-musl/zfd link to zenfind-0.9.0-x86_64-unknown-linux-musl/zf"
+        ));
+        assert!(is_safe_tar_verbose_line(
+            "hrwxr-xr-x  0 root   wheel       0 Dec 29 20:00 zenfind-0.9.0-aarch64-apple-darwin/zf-shim link to zenfind-0.9.0-aarch64-apple-darwin/zf"
+        ));
         assert!(!is_safe_tar_verbose_line(
             "lrwxrwxrwx 0/0 0 2026-12-29 20:00 zenfind-0.9.0/zf -> /etc/passwd"
         ));
         assert!(!is_safe_tar_verbose_line(
             "hrwxr-xr-x 0/0 0 2026-12-29 20:00 zenfind-0.9.0/zf link to /etc/passwd"
+        ));
+        assert!(!is_safe_tar_verbose_line(
+            "hrwxr-xr-x 0/0 0 2026-12-29 20:00 zenfind-0.9.0/zf link to zenfind-0.9.0/../../evil"
         ));
     }
 }

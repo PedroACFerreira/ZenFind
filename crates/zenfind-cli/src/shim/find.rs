@@ -22,8 +22,6 @@ use zenfind_core::paths::slash_depth;
 use zenfind_core::query::glob_match_fnmatch;
 use zenfind_core::search::IGNORED_DIR_NAMES;
 
-#[cfg(not(unix))]
-use super::is_utf8_locale;
 use super::listing::{
     ALL_TYPES, Listing, STAT_CAP, Target, Verdict, below, has_overlap, has_umbrella, is_closed,
     logical_cwd, resolve_maxdepth0_target, resolve_target, type_of,
@@ -1438,8 +1436,12 @@ impl<'a> CandCtx<'a> {
 
 #[cfg(unix)]
 fn may_access(path: &[u8], mode: i32) -> bool {
+    #[cfg(target_os = "android")]
+    const ACCESS_FLAGS: libc::c_int = 0;
+    #[cfg(not(target_os = "android"))]
+    const ACCESS_FLAGS: libc::c_int = libc::AT_EACCESS;
     let path = [path, b"\0"].concat();
-    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr().cast(), mode, libc::AT_EACCESS) == 0 }
+    unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr().cast(), mode, ACCESS_FLAGS) == 0 }
 }
 
 #[cfg(not(unix))]
@@ -1567,6 +1569,7 @@ fn write_local_plus_time(sec: i64, nsec: i64, out: &mut Vec<u8>) -> Result<(), E
         libc::tzset();
     });
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    #[allow(deprecated)]
     let t = sec as libc::time_t;
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
         return Err(Stop::Source("localtime_error").into());
@@ -1794,15 +1797,19 @@ fn error_quotes() -> Option<[&'static str; 2]> {
     {
         return None;
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android"), not(target_env = "musl")))]
     let utf8 = unsafe {
         if libc::setlocale(libc::LC_ALL, c"".as_ptr()).is_null() {
             return None;
         }
-        std::ffi::CStr::from_ptr(libc::nl_langinfo(libc::CODESET)).to_bytes() == b"UTF-8"
+        let cs = libc::nl_langinfo(libc::CODESET);
+        !cs.is_null() && {
+            let b = std::ffi::CStr::from_ptr(cs).to_bytes();
+            b.eq_ignore_ascii_case(b"UTF-8") || b.eq_ignore_ascii_case(b"UTF8")
+        }
     };
-    #[cfg(not(unix))]
-    let utf8 = is_utf8_locale();
+    #[cfg(not(all(unix, not(target_os = "android"), not(target_env = "musl"))))]
+    let utf8 = crate::shim::is_utf8_locale();
     Some(if utf8 {
         ["\u{2018}", "\u{2019}"]
     } else {

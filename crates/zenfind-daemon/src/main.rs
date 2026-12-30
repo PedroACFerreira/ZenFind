@@ -101,9 +101,27 @@ fn poll_daemon_fds(
 
 #[cfg(unix)]
 extern "C" fn on_term_signal(_sig: libc::c_int) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    use libc::___errno as errno_location;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "hurd",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos",
+    )))]
+    use libc::__errno as errno_location;
+    #[cfg(any(target_os = "linux", target_os = "hurd"))]
     use libc::__errno_location as errno_location;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+    ))]
     use libc::__error as errno_location;
     let saved_errno = unsafe { *errno_location() };
     SIGNAL_SHUTDOWN.store(true, Ordering::Relaxed);

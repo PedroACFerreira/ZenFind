@@ -315,12 +315,24 @@ pub(super) fn resolve_real_bin(kind: ProgKind) -> Option<(PathBuf, bool)> {
             .and_then(check)
     };
     let from_path = |suffix: &str| {
+        #[cfg(windows)]
+        let exts: Vec<String> = env::var("PATHEXT")
+            .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        #[cfg(not(windows))]
+        let exts: Vec<String> = vec![env::consts::EXE_SUFFIX.to_string()];
         env::split_paths(&env::var_os("PATH")?)
             .filter(|d| d.is_absolute())
             .flat_map(|d| {
-                search_names
-                    .iter()
-                    .map(move |n| d.join(format!("{n}{suffix}{}", env::consts::EXE_SUFFIX)))
+                let exts = &exts;
+                search_names.iter().flat_map(move |n| {
+                    let d = d.clone();
+                    exts.iter()
+                        .map(move |ext| d.join(format!("{n}{suffix}{ext}")))
+                })
             })
             .find_map(check)
     };

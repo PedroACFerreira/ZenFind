@@ -18,6 +18,23 @@ mod imp {
     use crate::scanner::{RawDirNode, RawEntry, ScanProgress};
 
     const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    #[cfg(any(
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+    ))]
+    const BTRFS_IOC_TREE_SEARCH_V2: libc::c_ulong = 0xE070_9411;
+    #[cfg(not(any(
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "sparc",
+        target_arch = "sparc64",
+    )))]
     const BTRFS_IOC_TREE_SEARCH_V2: libc::c_ulong = 0xC070_9411;
     const BTRFS_INODE_ITEM_KEY: u32 = 1;
     const BTRFS_DIR_INDEX_KEY: u32 = 96;
@@ -65,7 +82,12 @@ mod imp {
         };
         let mut st: libc::statfs = unsafe { std::mem::zeroed() };
         let rc = unsafe { libc::statfs(cpath.as_ptr(), &mut st) };
-        rc == 0 && (st.f_type as u64) == BTRFS_SUPER_MAGIC
+        let f_type = if std::mem::size_of_val(&st.f_type) == 4 {
+            u64::from(st.f_type as u32)
+        } else {
+            st.f_type as u64
+        };
+        rc == 0 && f_type == BTRFS_SUPER_MAGIC
     }
 
     #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]

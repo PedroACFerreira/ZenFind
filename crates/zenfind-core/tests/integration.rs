@@ -1837,16 +1837,16 @@ mod linux_watcher_integration {
         fs::write(proj.join("existing.rs"), b"fn main() {}\n").unwrap();
         fs::write(root_b.join("b.txt"), b"b").unwrap();
 
-        let old_sec: libc::time_t = 1_580_000_000;
+        let old_sec = 1_580_000_000i64;
         {
             let c = CString::new(proj.as_os_str().as_bytes()).unwrap();
             let ts = [
                 libc::timespec {
-                    tv_sec: old_sec,
+                    tv_sec: old_sec as _,
                     tv_nsec: 0,
                 },
                 libc::timespec {
-                    tv_sec: old_sec,
+                    tv_sec: old_sec as _,
                     tv_nsec: 0,
                 },
             ];
@@ -1889,7 +1889,7 @@ mod linux_watcher_integration {
             .iter()
             .find(|h| h.path == canon_proj.to_string_lossy())
             .expect("proj directory hit");
-        assert!(proj_hit.mtime_sec > old_sec as i64);
+        assert!(proj_hit.mtime_sec > old_sec);
 
         let q_rs = execute_live_search(
             &live,

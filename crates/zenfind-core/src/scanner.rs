@@ -45,6 +45,11 @@ const ALLOWED_FSTYPES: &[&str] = &[
     "exfat",
     "virtiofs",
     "9p",
+    "drvfs",
+    "lxfs",
+    "squashfs",
+    "erofs",
+    "udf",
     "ecryptfs",
     "fuse.gocryptfs",
 ];
@@ -453,7 +458,12 @@ pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
 }
 
 /// `(mount point, filesystem type)` of everything mounted.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+))]
 fn mounted_filesystems() -> Vec<(PathBuf, String)> {
     let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     // Room for a few that appear between the two calls.
@@ -470,16 +480,45 @@ fn mounted_filesystems() -> Vec<(PathBuf, String)> {
         .collect()
 }
 
+#[cfg(target_os = "netbsd")]
+fn mounted_filesystems() -> Vec<(PathBuf, String)> {
+    let count = unsafe { libc::getvfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let mut buf: Vec<libc::statvfs> = Vec::with_capacity(count.max(0) as usize + 8);
+    let bytes = buf.capacity() * size_of::<libc::statvfs>();
+    let filled = unsafe { libc::getvfsstat(buf.as_mut_ptr(), bytes as _, libc::MNT_NOWAIT) };
+    unsafe { buf.set_len((filled.max(0) as usize).min(buf.capacity())) };
+    buf.iter()
+        .map(|m| {
+            let at = c_chars(&m.f_mntonname);
+            let fstype = String::from_utf8_lossy(c_chars(&m.f_fstypename)).into_owned();
+            (std::ffi::OsStr::from_bytes(at).into(), fstype)
+        })
+        .collect()
+}
+
 #[cfg(all(
     unix,
-    not(any(target_os = "linux", target_os = "macos", target_os = "freebsd"))
+    not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+    ))
 ))]
 fn mounted_filesystems() -> Vec<(PathBuf, String)> {
     Vec::new()
 }
 
 /// The bytes of a NUL-terminated name in a fixed-size C field.
-#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    target_os = "netbsd",
+))]
 fn c_chars(field: &[libc::c_char]) -> &[u8] {
     let bytes = unsafe { std::slice::from_raw_parts(field.as_ptr().cast::<u8>(), field.len()) };
     &bytes[..memchr::memchr(0, bytes).unwrap_or(bytes.len())]
@@ -719,7 +758,7 @@ fn unescape_mount_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsString::from_vec(out))
 }
 
-/// Number of the drive holding `path` (on Windows its letter), `None` when `path` does not exist.
+/// Number of the drive holding `path` (on Windows its volume serial), `None` when `path` does not exist.
 pub fn stat_dev(path: &Path) -> Option<u64> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     #[cfg(unix)]
@@ -727,8 +766,7 @@ pub fn stat_dev(path: &Path) -> Option<u64> {
     #[cfg(windows)]
     {
         let _ = meta;
-        let name = path.as_os_str().as_bytes();
-        Some(name.first().map_or(0, |b| b.to_ascii_uppercase() as u64))
+        Some(crate::win::volume_id(path))
     }
 }
 
