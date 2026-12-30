@@ -19,7 +19,10 @@ use zenfind_core::telemetry::record_event;
 pub const TYPE_FILE: u8 = 1 << 0;
 pub const TYPE_DIR: u8 = 1 << 1;
 pub const TYPE_SYMLINK: u8 = 1 << 2;
-const TYPE_EMPTY: u8 = 1 << 3;
+pub const TYPE_FIFO: u8 = 1 << 3;
+pub const TYPE_SOCK: u8 = 1 << 4;
+pub const TYPE_BLK: u8 = 1 << 5;
+pub const TYPE_CHR: u8 = 1 << 6;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FdMode {
@@ -121,7 +124,7 @@ pub struct FdFlags {
     pub pat_kind: FdPatKind,
     pub case_sensitive: Option<bool>,
     pub full_path: bool,
-    pub strip_cwd_prefix: bool,
+    pub strip_cwd_prefix: Option<bool>,
     pub include_hidden: bool,
     pub skip_ignored: bool,
     pub absolute_path: bool,
@@ -132,7 +135,11 @@ pub struct FdFlags {
     pub allow_root: bool,
     pub print0: bool,
     pub quiet: bool,
+    pub prune: bool,
+    pub want_empty: bool,
+    pub want_executable: bool,
     pub color: String,
+    pub hyperlink: String,
     pub gen_completions: Option<String>,
     pub max_results: Option<usize>,
     pub max_depth: Option<usize>,
@@ -145,6 +152,8 @@ pub struct FdFlags {
     pub raw_changed_within: Option<String>,
     pub raw_changed_before: Option<String>,
     pub base_dir: Option<String>,
+    pub owner_spec: Option<String>,
+    pub and_patterns: Vec<String>,
     pub exts: Vec<String>,
     pub type_mask: u8,
     pub excludes: Vec<String>,
@@ -161,13 +170,24 @@ pub struct FdPlan {
     pub strip_prefix: Option<String>,
 }
 
-fn parse_type_token(val: &str, mode: FdMode, mask: &mut u8) -> Result<(), &'static str> {
-    match val {
-        "f" | "file" => *mask |= TYPE_FILE,
-        "d" | "dir" | "directory" => *mask |= TYPE_DIR,
-        "l" | "symlink" => *mask |= TYPE_SYMLINK,
-        "e" | "empty" if mode == FdMode::StandaloneZfd => *mask |= TYPE_EMPTY,
-        _ => return Err("unsupported_fd_type"),
+fn parse_type_token(val: &str, mode: FdMode, flags: &mut FdFlags) -> Result<(), &'static str> {
+    let standalone = mode == FdMode::StandaloneZfd;
+    for part in val.split(',').filter(|s| !s.is_empty()) {
+        match part {
+            "f" | "file" => flags.type_mask |= TYPE_FILE,
+            "d" | "dir" | "directory" => flags.type_mask |= TYPE_DIR,
+            "l" | "symlink" => flags.type_mask |= TYPE_SYMLINK,
+            "e" | "empty" => flags.want_empty = true,
+            "x" | "executable" if !standalone => flags.want_executable = true,
+            "p" | "pipe" if !standalone => flags.type_mask |= TYPE_FIFO,
+            "s" | "socket" if !standalone => flags.type_mask |= TYPE_SOCK,
+            "b" | "block-device" if !standalone => flags.type_mask |= TYPE_BLK,
+            "c" | "char-device" if !standalone => flags.type_mask |= TYPE_CHR,
+            _ => return Err("unsupported_fd_type"),
+        }
+    }
+    if val.is_empty() {
+        return Err("unsupported_fd_type");
     }
     Ok(())
 }
@@ -253,6 +273,7 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
         },
         skip_ignored: true,
         color: "auto".into(),
+        hyperlink: "never".into(),
         ..Default::default()
     };
     let (mut globbed, mut fixed, mut exact_depth, mut ranged) = (false, false, false, false);
@@ -309,8 +330,16 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                 ("--json", None) if standalone => f.json = true,
                 ("--jsonl", None) if standalone => f.jsonl = true,
                 ("--allow-root", None) if standalone => f.allow_root = true,
-                ("--strip-cwd-prefix", None | Some("always")) => f.strip_cwd_prefix = true,
-                ("--show-errors", None) if standalone => {}
+                ("--prune", None) if !standalone => f.prune = true,
+                ("--strip-cwd-prefix", None | Some("always")) => f.strip_cwd_prefix = Some(true),
+                ("--strip-cwd-prefix", Some("never")) => f.strip_cwd_prefix = Some(false),
+                ("--strip-cwd-prefix", Some("auto")) => f.strip_cwd_prefix = None,
+                ("--strip-cwd-prefix", Some(_)) => return Err("bad_strip_cwd_prefix"),
+                ("--hyperlink", None | Some("auto")) if !standalone => f.hyperlink = "auto".into(),
+                ("--hyperlink", Some("never")) if !standalone => f.hyperlink = "never".into(),
+                ("--hyperlink", Some("always")) if !standalone => f.hyperlink = "always".into(),
+                ("--hyperlink", Some(_)) if !standalone => return Err("bad_hyperlink"),
+                ("--show-errors", None) => {}
                 _ => {
                     let mut val =
                         || eq_val.map_or_else(|| next_str(&args, &mut i, "missing_opt_val"), Ok);
@@ -330,9 +359,16 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                                 .map_err(|_| "bad_threads")?;
                         }
                         "--extension" => push_ext(&mut f.exts, val()?),
-                        "--type" => parse_type_token(val()?, mode, &mut f.type_mask)?,
+                        "--type" => parse_type_token(val()?, mode, &mut f)?,
                         "--exclude" => f.excludes.push(val()?.into()),
                         "--search-path" => f.search_paths.push(val()?.into()),
+                        "--and" if !standalone => f.and_patterns.push(val()?.into()),
+                        "--owner" if !standalone => f.owner_spec = Some(val()?.into()),
+                        "--path-separator" if !standalone => {
+                            if val()? != "/" {
+                                return Err(unsupported_fd_long_reason(flag));
+                            }
+                        }
                         "--size" => {
                             let v = val()?;
                             if standalone {
@@ -398,7 +434,7 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                     b'L' if !standalone => follow_err = Some("unsupported_short:-L"),
                     b'l' if standalone => f.list_details = true,
                     b'c' if standalone => f.count_only = true,
-                    b'c' | b'd' | b'e' | b't' | b'E' | b'j' | b'n' | b'S'
+                    b'c' | b'd' | b'e' | b't' | b'E' | b'j' | b'n' | b'S' | b'C' | b'o'
                         if standalone || bytes[j] != b'n' =>
                     {
                         let v = take_short_str(a, j, &args, &mut i, true, "missing_opt_val")?;
@@ -406,8 +442,11 @@ pub fn parse_fd_flags(raw_args: &[OsString], mode: FdMode) -> Result<FdFlags, &'
                             b'c' => f.color = strict_color(v, mode)?.into(),
                             b'd' => (f.max_depth, ranged) = (Some(parse_depth(v)?), true),
                             b'e' => push_ext(&mut f.exts, v),
-                            b't' => parse_type_token(v, mode, &mut f.type_mask)?,
+                            b't' => parse_type_token(v, mode, &mut f)?,
                             b'E' => f.excludes.push(v.into()),
+                            b'C' => f.base_dir = Some(v.into()),
+                            b'o' if !standalone => f.owner_spec = Some(v.into()),
+                            b'o' => return Err(unsupported_fd_short_reason(b'o')),
                             b'j' => {
                                 v.parse::<std::num::NonZeroUsize>()
                                     .map_err(|_| "bad_threads")?;
@@ -579,7 +618,7 @@ fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
         terms.push("regular:".into());
     }
     // In `fd`, `-t e` (`--type empty`) intersects with `-t f` / `-t d` rather than OR-ing with them!
-    if (flags.type_mask & TYPE_EMPTY) != 0 {
+    if flags.want_empty {
         terms.push("empty:".into());
     }
     terms.extend(flags.size_specs.iter().map(|sp| quoted("size", sp)));

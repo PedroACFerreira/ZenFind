@@ -289,7 +289,8 @@ impl TestHarness {
     pub fn accelerated(&self) -> usize {
         fs::read_to_string(self.telem_dir.join("events.tsv"))
             .unwrap_or_default()
-            .matches("\tdaemon_paths\t")
+            .lines()
+            .filter(|l| l.contains("\tdaemon_paths\t") || l.contains("\tdaemon_settled_walk\t"))
             .count()
     }
 
@@ -297,7 +298,11 @@ impl TestHarness {
         fs::read_to_string(self.telem_dir.join("events.tsv"))
             .unwrap_or_default()
             .lines()
-            .filter(|l| l.contains("\tdaemon_paths\t") || l.contains("\tdirect_walk\t"))
+            .filter(|l| {
+                l.contains("\tdaemon_paths\t")
+                    || l.contains("\tdaemon_settled_walk\t")
+                    || l.contains("\tdirect_walk\t")
+            })
             .count()
     }
 

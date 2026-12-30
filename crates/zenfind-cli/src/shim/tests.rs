@@ -16,7 +16,7 @@ use super::find::{
 };
 use super::is_self_binary;
 use super::listing::{
-    TYPE_OTHER, is_in_sorted_slash_dirs, resolve_target, type_mask_query, walk_workers_wanted,
+    ALL_TYPES, is_in_sorted_slash_dirs, resolve_target, type_mask_query, walk_workers_wanted,
     walked_under,
 };
 use super::plocate::{parse_plocate_args, posix_to_rust_regex};
@@ -200,7 +200,7 @@ fn find_parser_supports_boolean_ast_and_rejects_side_effect_actions() {
     )
     .unwrap();
     assert_eq!(ok.max_depth, Some(4));
-    assert_eq!(ok.type_mask, TYPE_FILE | TYPE_SYMLINK | TYPE_OTHER);
+    assert_eq!(ok.type_mask, ALL_TYPES & !TYPE_DIR);
     assert_eq!(type_mask_query(ok.type_mask), "!folder: ");
     assert_eq!(
         type_mask_query(TYPE_FILE | TYPE_DIR),
@@ -368,4 +368,37 @@ fn plocate_parser_covers_common_agent_flags() {
     .unwrap();
     assert!(pf_quit.quit_first);
     assert!(parse_printf_fmt("%#8m").is_err());
+
+    // Newly supported zero-handoff flags in find, fd, and plocate:
+    let follow_plan = parse_find_args(&os_words("-L -O2 . -maxdepth 3 -name *.[0-9]"), 0).unwrap();
+    assert!(follow_plan.follow_all_links);
+    assert_eq!(
+        parse_find_args(&os_words("--version"), 0).err(),
+        Some("help_or_version")
+    );
+    assert!(
+        parse_find_args(
+            &os_words(
+                ". -regextype posix-extended -regex .*/(src|tests)/.*\\.rs -nouser -o -nogroup"
+            ),
+            0,
+        )
+        .is_ok()
+    );
+    assert!(parse_find_args(&os_words(". -type f,l,p,s,b,c"), 0).is_ok());
+
+    let fd_ext = parse_fd_flags(
+        &os_words(
+            "-t f -t e -t x --prune --and foo --strip-cwd-prefix=never --hyperlink=never -d 0",
+        ),
+        FdMode::StrictShim,
+    )
+    .unwrap();
+    assert!(fd_ext.prune && fd_ext.want_empty && fd_ext.want_executable);
+    assert_eq!(fd_ext.strip_cwd_prefix, Some(false));
+    assert_eq!(fd_ext.max_depth, Some(0));
+
+    let ploc_glob = parse_plocate_args(&os_words("-b my-file-[0-9].rs")).unwrap();
+    assert_eq!(ploc_glob.patterns, vec!["my-file-[0-9].rs"]);
+    assert!(posix_to_rust_regex("^[[:alpha:]_][[:alnum:]_]*\\.rs$", false).is_some());
 }

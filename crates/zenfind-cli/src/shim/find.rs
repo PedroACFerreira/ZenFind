@@ -14,7 +14,9 @@ use std::path::Path;
 use crate::common::{
     is_digits, is_trivial_pattern, next_str, os_args_to_str, split_find_size, split_sign,
 };
-use crate::fd_engine::{TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, flag_reason};
+use crate::fd_engine::{
+    TYPE_BLK, TYPE_CHR, TYPE_DIR, TYPE_FIFO, TYPE_FILE, TYPE_SOCK, TYPE_SYMLINK, flag_reason,
+};
 use zenfind_core::paths::slash_depth;
 use zenfind_core::query::glob_match_fnmatch;
 use zenfind_core::search::IGNORED_DIR_NAMES;
@@ -22,14 +24,17 @@ use zenfind_core::search::IGNORED_DIR_NAMES;
 #[cfg(unix)]
 use super::listing::ensure_tz_init;
 use super::listing::{
-    ALL_TYPES, DevTracker, Listing, Target, Verdict, below, charge_stat, has_overlap, has_umbrella,
-    is_broken_or_loop_link_err, is_closed, logical_cwd, parse_frac_ns, parse_iso_datetime_ns,
-    resolve_find_target, resolve_maxdepth0_target, subtract_local_days_ns, type_of,
+    ALL_TYPES, DevTracker, Listing, Target, Verdict, below, charge_stat, gid_has_group_entry,
+    has_overlap, has_umbrella, is_broken_or_loop_link_err, is_closed, is_walkable_local_dir,
+    logical_cwd, lookup_gid_by_name_or_num, lookup_uid_by_name_or_num, parse_frac_ns,
+    parse_iso_datetime_ns, resolve_find_target, resolve_maxdepth0_target, subtract_local_days_ns,
+    type_of, uid_has_passwd_entry,
 };
 #[cfg(not(unix))]
 use super::portable::{MetadataExt, OsStrExt, R_OK, W_OK, X_OK};
 use super::{
-    ProgKind, Sink, Stop, any_of, base_name, is_portable_glob, resolve_real_bin, superset_glob,
+    ProgKind, Sink, Stop, any_of, base_name, is_supported_glob, match_posix_glob, resolve_real_bin,
+    superset_glob,
 };
 #[cfg(unix)]
 use libc::{R_OK, W_OK, X_OK};
@@ -130,6 +135,15 @@ pub(super) enum StatPred {
         pat: String,
         case_fold: bool,
     },
+    Nouser,
+    Nogroup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindRegexKind {
+    Emacs,
+    PosixBasic,
+    PosixExtended,
 }
 
 #[derive(Clone, Debug)]
@@ -138,6 +152,7 @@ pub(super) enum FindExpr {
     False,
     Name { pat: String, case_fold: bool },
     Path { pat: String, case_fold: bool },
+    PathRegex(regex::bytes::Regex),
     Type(u8),
     Stat(StatPred),
     Not(Box<FindExpr>),
@@ -165,7 +180,7 @@ impl FindExpr {
     }
 
     fn mentions_path(&self) -> bool {
-        self.any(&|x| matches!(x, Self::Path { .. } | Self::False))
+        self.any(&|x| matches!(x, Self::Path { .. } | Self::PathRegex(_) | Self::False))
     }
 
     fn has_empty(&self) -> bool {
@@ -204,12 +219,9 @@ impl FindExpr {
     /// A name, path or type test, answered from the listing.
     fn listed(&self, path: &[u8], name: &[u8], kind: u8) -> Option<bool> {
         match self {
-            Self::Name { pat, case_fold } => {
-                Some(glob_match_fnmatch(pat.as_bytes(), name, !*case_fold))
-            }
-            Self::Path { pat, case_fold } => {
-                Some(glob_match_fnmatch(pat.as_bytes(), path, !*case_fold))
-            }
+            Self::Name { pat, case_fold } => Some(match_posix_glob(pat, name, !*case_fold)),
+            Self::Path { pat, case_fold } => Some(match_posix_glob(pat, path, !*case_fold)),
+            Self::PathRegex(re) => Some(re.is_match(path)),
             Self::Type(m) => Some(m & kind != 0),
             _ => None,
         }
@@ -348,6 +360,7 @@ pub(super) struct FindPlan {
     pub(super) max_depth: Option<usize>,
     min_depth: Option<usize>,
     follow_cmdline_links: bool,
+    pub(super) follow_all_links: bool,
     xdev: bool,
     pub(super) quit_first: bool,
     perm_zero_warnings: Vec<String>,
@@ -840,12 +853,26 @@ pub(super) fn parse_find_args(
 ) -> Result<FindPlan, &'static str> {
     let args = os_args_to_str(raw_args)?;
     let mut follow_cmdline_links = false;
+    let mut follow_all_links = false;
     let mut idx = 0usize;
     while let Some(&a) = args.get(idx) {
         match a {
-            "-P" | "-H" => follow_cmdline_links = a == "-H",
-            "-L" | "--help" | "--version" => return Err("mode_or_help"),
-            s if s.starts_with("-D") || s.starts_with("-O") => return Err("debug_or_opt"),
+            "-P" => {
+                follow_cmdline_links = false;
+                follow_all_links = false;
+            }
+            "-H" => {
+                follow_cmdline_links = true;
+                follow_all_links = false;
+            }
+            "-L" => {
+                follow_cmdline_links = true;
+                follow_all_links = true;
+            }
+            "--help" | "--version" => return Err("help_or_version"),
+            "-O" | "-O0" | "-O1" | "-O2" | "-O3" => {}
+            s if s.starts_with("-D") => return Err("debug_flag"),
+            s if s.starts_with("-O") => return Err("bad_opt_level"),
             _ => break,
         }
         idx += 1;
@@ -962,6 +989,7 @@ pub(super) fn parse_find_args(
         .map(|b| classify_find_branch(b))
         .collect::<Result<_, _>>()?;
     let mut perm_zero_warnings: Vec<String> = Vec::new();
+    let mut regex_kind = FindRegexKind::Emacs;
     let parsed_preds: Vec<FindExpr> = branches
         .iter()
         .map(|b| {
@@ -970,6 +998,7 @@ pub(super) fn parse_find_args(
                 follow_cmdline_links,
                 start_ns,
                 &mut perm_zero_warnings,
+                &mut regex_kind,
             )
         })
         .collect::<Result<_, _>>()?;
@@ -1065,7 +1094,7 @@ pub(super) fn parse_find_args(
             return Err("overlapping_targets");
         }
         let has_narrow = max_depth.is_some_and(|d| d <= 2) || expr_has_narrowing(&expr);
-        if !has_narrow && has_umbrella(&targets) {
+        if (!has_narrow || follow_all_links) && has_umbrella(&targets) {
             return Err("umbrella_root");
         }
         (targets, possible_types(&expr))
@@ -1079,6 +1108,7 @@ pub(super) fn parse_find_args(
         max_depth,
         min_depth,
         follow_cmdline_links,
+        follow_all_links,
         xdev,
         quit_first: quits(last),
         perm_zero_warnings,
@@ -1093,6 +1123,10 @@ fn parse_type_mask(raw: &str) -> Result<u8, &'static str> {
             "f" => TYPE_FILE,
             "d" => TYPE_DIR,
             "l" => TYPE_SYMLINK,
+            "p" => TYPE_FIFO,
+            "s" => TYPE_SOCK,
+            "b" => TYPE_BLK,
+            "c" => TYPE_CHR,
             _ => return Err("unsupported_type"),
         };
         if mask & bit != 0 {
@@ -1129,6 +1163,7 @@ struct FindParser<'a, 'w> {
     follow_cmdline_links: bool,
     start_ns: i128,
     perm_zero_warnings: &'w mut Vec<String>,
+    regex_kind: &'w mut FindRegexKind,
 }
 
 type Parsed = Result<FindExpr, &'static str>;
@@ -1139,6 +1174,7 @@ impl<'a, 'w> FindParser<'a, 'w> {
         follow_cmdline_links: bool,
         start_ns: i128,
         perm_zero_warnings: &'w mut Vec<String>,
+        regex_kind: &'w mut FindRegexKind,
     ) -> Parsed {
         if toks.is_empty() {
             return Ok(FindExpr::True);
@@ -1149,6 +1185,7 @@ impl<'a, 'w> FindParser<'a, 'w> {
             follow_cmdline_links,
             start_ns,
             perm_zero_warnings,
+            regex_kind,
         };
         let parsed = p.any_of()?;
         if p.pos != toks.len() {
@@ -1228,13 +1265,13 @@ impl<'a, 'w> FindParser<'a, 'w> {
                     "lname" => bad,
                     _ => "missing_path_arg",
                 })?;
-                if case_fold && !pat.is_ascii() {
-                    return Err("unicode_fold");
-                }
                 if is_path && pat.ends_with('/') {
                     return Err("trailing_slash_path");
                 }
-                if (test == "name" && pat.contains('/')) || !is_portable_glob(pat) {
+                if test == "name" && pat.contains('/') {
+                    return Err("slash_in_name");
+                }
+                if !is_supported_glob(pat, case_fold) {
                     return Err("complex_glob");
                 }
                 let pat = pat.to_string();
@@ -1243,6 +1280,16 @@ impl<'a, 'w> FindParser<'a, 'w> {
                     "lname" => StatPred::Lname { pat, case_fold },
                     _ => return Ok(FindExpr::Path { pat, case_fold }),
                 }
+            }
+            "-regextype" => {
+                let raw = self.pull(bad)?;
+                *self.regex_kind = parse_find_regex_kind(raw).ok_or(bad)?;
+                return Ok(FindExpr::True);
+            }
+            "-regex" | "-iregex" => {
+                let pat = self.pull(bad)?;
+                let re = compile_find_regex(pat, *self.regex_kind, tok == "-iregex").ok_or(bad)?;
+                return Ok(FindExpr::PathRegex(re));
             }
             "-type" => {
                 return Ok(FindExpr::Type(parse_type_mask(
@@ -1323,10 +1370,272 @@ impl<'a, 'w> FindParser<'a, 'w> {
                 };
                 StatPred::Number { of, cmp }
             }
+            "-user" => {
+                let raw = self.pull(bad)?;
+                let uid = lookup_uid_by_name_or_num(raw).ok_or(bad)?;
+                StatPred::Number {
+                    of: |m| m.uid().into(),
+                    cmp: Cmp::Eq(u64::from(uid)),
+                }
+            }
+            "-group" => {
+                let raw = self.pull(bad)?;
+                let gid = lookup_gid_by_name_or_num(raw).ok_or(bad)?;
+                StatPred::Number {
+                    of: |m| m.gid().into(),
+                    cmp: Cmp::Eq(u64::from(gid)),
+                }
+            }
+            "-nouser" => StatPred::Nouser,
+            "-nogroup" => StatPred::Nogroup,
             _ => return Err(bad),
         };
         Ok(FindExpr::Stat(stat))
     }
+}
+
+fn parse_find_regex_kind(raw: &str) -> Option<FindRegexKind> {
+    match raw {
+        "emacs" | "findutils-default" => Some(FindRegexKind::Emacs),
+        "posix-basic" | "grep" | "sed" => Some(FindRegexKind::PosixBasic),
+        "posix-extended" | "posix-egrep" | "egrep" | "posix-awk" | "awk" => {
+            Some(FindRegexKind::PosixExtended)
+        }
+        _ => None,
+    }
+}
+
+fn copy_find_regex_bracket(bytes: &[u8], start: usize, out: &mut String) -> Option<usize> {
+    let n = bytes.len();
+    let mut i = start + 1;
+    out.push('[');
+    if i < n && bytes[i] == b'^' {
+        out.push('^');
+        i += 1;
+    }
+    if i < n && bytes[i] == b']' {
+        out.push_str("\\]");
+        i += 1;
+    }
+    while i < n {
+        if bytes[i] == b']' {
+            out.push(']');
+            return Some(i + 1);
+        }
+        if bytes[i] == b'[' && i + 1 < n {
+            let next = bytes[i + 1];
+            if matches!(next, b'.' | b'=') {
+                return None;
+            }
+            if next == b':' {
+                let close = bytes[i + 2..].windows(2).position(|w| w == b":]")?;
+                let cls = std::str::from_utf8(&bytes[i + 2..i + 2 + close]).ok()?;
+                if !matches!(
+                    cls,
+                    "alnum"
+                        | "alpha"
+                        | "ascii"
+                        | "blank"
+                        | "cntrl"
+                        | "digit"
+                        | "graph"
+                        | "lower"
+                        | "print"
+                        | "punct"
+                        | "space"
+                        | "upper"
+                        | "xdigit"
+                ) {
+                    return None;
+                }
+                out.push_str("[:");
+                out.push_str(cls);
+                out.push_str(":]");
+                i += close + 4;
+                continue;
+            }
+        }
+        if i + 2 < n && bytes[i + 1] == b'-' && bytes[i + 2] != b']' {
+            let (lo, hi) = (bytes[i], bytes[i + 2]);
+            let safe = (lo.is_ascii_lowercase() && hi.is_ascii_lowercase() && lo <= hi)
+                || (lo.is_ascii_uppercase() && hi.is_ascii_uppercase() && lo <= hi)
+                || (lo.is_ascii_digit() && hi.is_ascii_digit() && lo <= hi);
+            if !safe {
+                return None;
+            }
+            out.push(lo as char);
+            out.push('-');
+            out.push(hi as char);
+            i += 3;
+            continue;
+        }
+        let b = bytes[i];
+        if b >= 0x80 {
+            let s = std::str::from_utf8(&bytes[i..]).ok()?;
+            let ch = s.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            if matches!(b, b'\\' | b'[' | b'-' | b'&' | b'~') {
+                out.push('\\');
+            }
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_ere_brace(bytes: &[u8], open: usize) -> Option<(usize, &str)> {
+    let close = open + 1 + bytes[open + 1..].iter().position(|&b| b == b'}')?;
+    let inner = std::str::from_utf8(&bytes[open + 1..close]).ok()?;
+    let ok = match inner.split_once(',') {
+        None => !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()),
+        Some((lo, hi)) => {
+            !lo.is_empty()
+                && lo.bytes().all(|b| b.is_ascii_digit())
+                && hi.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    ok.then_some((close + 1, inner))
+}
+
+fn compile_find_regex(
+    pat: &str,
+    kind: FindRegexKind,
+    case_fold: bool,
+) -> Option<regex::bytes::Regex> {
+    if case_fold && !pat.is_ascii() && !super::is_utf8_locale() {
+        return None;
+    }
+    let bytes = pat.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n + 16);
+    out.push_str("\\A(?:");
+    let mut i = 0usize;
+    while i < n {
+        let b = bytes[i];
+        match b {
+            b'\\' => {
+                i += 1;
+                if i >= n {
+                    return None;
+                }
+                let esc = bytes[i];
+                match (kind, esc) {
+                    (_, b'1'..=b'9') => return None,
+                    (FindRegexKind::Emacs | FindRegexKind::PosixBasic, b'(' | b')' | b'|') => {
+                        out.push(esc as char);
+                    }
+                    (FindRegexKind::PosixBasic, b'+' | b'?') => out.push(esc as char),
+                    (FindRegexKind::PosixBasic, b'{') => {
+                        let end = i + 1 + bytes[i + 1..].windows(2).position(|w| w == b"\\}")?;
+                        let inner = std::str::from_utf8(&bytes[i + 1..end]).ok()?;
+                        let ok = match inner.split_once(',') {
+                            None => !inner.is_empty() && inner.bytes().all(|c| c.is_ascii_digit()),
+                            Some((lo, hi)) => {
+                                !lo.is_empty()
+                                    && lo.bytes().all(|c| c.is_ascii_digit())
+                                    && hi.bytes().all(|c| c.is_ascii_digit())
+                            }
+                        };
+                        if !ok {
+                            return None;
+                        }
+                        out.push('{');
+                        out.push_str(inner);
+                        out.push('}');
+                        i = end + 2;
+                        continue;
+                    }
+                    (_, b'`') => out.push_str("\\A"),
+                    (_, b'\'') => out.push_str("\\z"),
+                    (_, b'<' | b'>' | b'b') => out.push_str("(?-u:\\b)"),
+                    (_, b'B') => out.push_str("(?-u:\\B)"),
+                    (_, b'w') => out.push_str("(?-u:[[:alnum:]_])"),
+                    (_, b'W') => out.push_str("(?-u:[^[:alnum:]_])"),
+                    (FindRegexKind::PosixBasic | FindRegexKind::PosixExtended, b's') => {
+                        out.push_str("(?-u:[[:space:]])")
+                    }
+                    (FindRegexKind::PosixBasic | FindRegexKind::PosixExtended, b'S') => {
+                        out.push_str("(?-u:[^[:space:]])")
+                    }
+                    (_, c) if c.is_ascii_punctuation() || c == b' ' => {
+                        out.push('\\');
+                        out.push(c as char);
+                    }
+                    _ => return None,
+                }
+                i += 1;
+            }
+            b'[' => {
+                i = copy_find_regex_bracket(bytes, i, &mut out)?;
+            }
+            b'.' | b'*' | b'^' | b'$' => {
+                if b == b'^' {
+                    out.push_str("\\A");
+                } else if b == b'$' {
+                    out.push_str("\\z");
+                } else {
+                    out.push(b as char);
+                }
+                i += 1;
+            }
+            b'+' | b'?' => {
+                if matches!(kind, FindRegexKind::Emacs | FindRegexKind::PosixExtended) {
+                    out.push(b as char);
+                } else {
+                    out.push('\\');
+                    out.push(b as char);
+                }
+                i += 1;
+            }
+            b'(' | b')' | b'|' => {
+                if kind == FindRegexKind::PosixExtended {
+                    out.push(b as char);
+                } else {
+                    out.push('\\');
+                    out.push(b as char);
+                }
+                i += 1;
+            }
+            b'{' => {
+                if kind == FindRegexKind::PosixExtended {
+                    let (next, inner) = parse_ere_brace(bytes, i)?;
+                    out.push('{');
+                    out.push_str(inner);
+                    out.push('}');
+                    i = next;
+                } else {
+                    out.push_str("\\{");
+                    i += 1;
+                }
+            }
+            b'}' | b']' => {
+                out.push('\\');
+                out.push(b as char);
+                i += 1;
+            }
+            _ if b >= 0x80 => {
+                let s = std::str::from_utf8(&bytes[i..]).ok()?;
+                let ch = s.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            _ => {
+                out.push(b as char);
+                i += 1;
+            }
+        }
+    }
+    out.push(')');
+    out.push_str("\\z");
+    regex::bytes::RegexBuilder::new(&out)
+        .unicode(!pat.is_ascii() && case_fold)
+        .case_insensitive(case_fold)
+        .dot_matches_new_line(true)
+        .build()
+        .ok()
 }
 
 fn possible_types(e: &FindExpr) -> u8 {
@@ -1335,9 +1644,11 @@ fn possible_types(e: &FindExpr) -> u8 {
         FindExpr::False => 0,
         FindExpr::Stat(StatPred::Lname { .. }) => TYPE_SYMLINK,
         FindExpr::Stat(StatPred::Empty) => TYPE_FILE | TYPE_DIR,
-        FindExpr::True | FindExpr::Name { .. } | FindExpr::Path { .. } | FindExpr::Stat(_) => {
-            ALL_TYPES
-        }
+        FindExpr::True
+        | FindExpr::Name { .. }
+        | FindExpr::Path { .. }
+        | FindExpr::PathRegex(_)
+        | FindExpr::Stat(_) => ALL_TYPES,
         // `-empty` opens each folder it is asked about, so a later test must not hide folders from it.
         FindExpr::And(a, b) if a.has_empty() => possible_types(a) & (possible_types(b) | TYPE_DIR),
         FindExpr::And(a, b) => possible_types(a) & possible_types(b),
@@ -1394,6 +1705,8 @@ struct CandCtx<'a> {
     follow_link: bool,
     start_ns: i128,
     stat_calls: &'a std::cell::Cell<usize>,
+    known_uids: &'a RefCell<HashMap<u32, bool>>,
+    known_gids: &'a RefCell<HashMap<u32, bool>>,
     lmeta: Option<fs::Metadata>,
     link_target: Option<Option<OsString>>,
 }
@@ -1562,9 +1875,27 @@ fn eval_stat_pred(sp: &StatPred, ctx: &mut CandCtx<'_>) -> Result<bool, EvalErr>
         }
         StatPred::Number { of, cmp } => Ok(cmp.matches(of(ctx.lmeta()?))),
         StatPred::Lname { pat, case_fold } => match ctx.read_link_bytes()? {
-            Some(tgt) => Ok(glob_match_fnmatch(pat.as_bytes(), tgt, !*case_fold)),
+            Some(tgt) => Ok(match_posix_glob(pat, tgt, !*case_fold)),
             None => Ok(false),
         },
+        StatPred::Nouser => {
+            let uid = ctx.lmeta()?.uid();
+            let has = *ctx
+                .known_uids
+                .borrow_mut()
+                .entry(uid)
+                .or_insert_with(|| uid_has_passwd_entry(uid));
+            Ok(!has)
+        }
+        StatPred::Nogroup => {
+            let gid = ctx.lmeta()?.gid();
+            let has = *ctx
+                .known_gids
+                .borrow_mut()
+                .entry(gid)
+                .or_insert_with(|| gid_has_group_entry(gid));
+            Ok(!has)
+        }
     }
 }
 
@@ -1584,26 +1915,15 @@ fn eval_find_expr(e: &FindExpr, ctx: &mut CandCtx<'_>, wanted_nondir: u8) -> Res
 /// The letter `find -printf %y` prints for a type.
 fn type_char(ft: fs::FileType) -> u8 {
     match type_of(ft) {
-        TYPE_FILE => return b'f',
-        TYPE_DIR => return b'd',
-        TYPE_SYMLINK => return b'l',
-        _ => {}
+        TYPE_FILE => b'f',
+        TYPE_DIR => b'd',
+        TYPE_SYMLINK => b'l',
+        TYPE_FIFO => b'p',
+        TYPE_SOCK => b's',
+        TYPE_BLK => b'b',
+        TYPE_CHR => b'c',
+        _ => b'U',
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt as _;
-        for (is, letter) in [
-            (ft.is_fifo(), b'p'),
-            (ft.is_socket(), b's'),
-            (ft.is_block_device(), b'b'),
-            (ft.is_char_device(), b'c'),
-        ] {
-            if is {
-                return letter;
-            }
-        }
-    }
-    b'U'
 }
 
 fn format_sym_mode(ft: fs::FileType, mode: u32) -> [u8; 10] {
@@ -2090,6 +2410,8 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     let printf_buf = RefCell::new(Vec::<u8>::with_capacity(256));
     let uid_cache: RefCell<HashMap<u32, Vec<u8>>> = RefCell::new(HashMap::new());
     let gid_cache: RefCell<HashMap<u32, Vec<u8>>> = RefCell::new(HashMap::new());
+    let known_uids: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
+    let known_gids: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
     let wanted = plan.type_mask;
     let non_dir_bits = wanted & !TYPE_DIR;
     let rep_non_dir = if non_dir_bits != 0 {
@@ -2127,22 +2449,26 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
         Ok(!plan.quit_first)
     };
     // `false` ends the search.
-    let emit_if_match = |path: &[u8],
-                         name: &[u8],
-                         rel: &[u8],
-                         depth: usize,
-                         entry_kind: u8,
-                         known_exact_kind: bool|
+    let emit_if_match_ext = |path: &[u8],
+                             name: &[u8],
+                             rel: &[u8],
+                             depth: usize,
+                             entry_kind: u8,
+                             known_exact_kind: bool,
+                             follow_link: bool,
+                             lmeta: Option<fs::Metadata>|
      -> Result<bool, Stop> {
         let mut ctx = CandCtx {
             path,
             name,
             entry_kind,
             known_exact_kind,
-            follow_link: depth == 0 && plan.follow_cmdline_links,
+            follow_link,
             start_ns: plan.start_ns,
             stat_calls: &stat_calls,
-            lmeta: None,
+            known_uids: &known_uids,
+            known_gids: &known_gids,
+            lmeta,
             link_target: None,
         };
         let mut judge = || -> Result<bool, EvalErr> {
@@ -2168,6 +2494,24 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
             Err(EvalErr::Stop(s)) => Err(s),
         }
     };
+    let emit_if_match = |path: &[u8],
+                         name: &[u8],
+                         rel: &[u8],
+                         depth: usize,
+                         entry_kind: u8,
+                         known_exact_kind: bool|
+     -> Result<bool, Stop> {
+        emit_if_match_ext(
+            path,
+            name,
+            rel,
+            depth,
+            entry_kind,
+            known_exact_kind,
+            (depth == 0 && plan.follow_cmdline_links) || plan.follow_all_links,
+            None,
+        )
+    };
 
     if plan.max_depth == Some(0) || plan.targets.iter().all(|t| t.root_kind != TYPE_DIR) {
         let mut res = Ok(());
@@ -2189,6 +2533,15 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
 
     if wanted == 0 {
         return Err(Stop::Source("impossible_type"));
+    }
+
+    if plan.follow_all_links {
+        let res = run_find_follow_links(plan, min_d, &stat_calls, &emit_if_match_ext);
+        if matches!(res, Ok(()) | Err(Stop::Pipe)) {
+            emit_perm_zero_warnings(&prog, &plan.perm_zero_warnings);
+            out.borrow_mut().telem_mode = "direct_walk";
+        }
+        return res.map(|()| 0);
     }
     let req_globs = required_name_globs(&plan.expr);
     let narrow = req_globs.as_deref().map_or_else(String::new, any_of);
@@ -2449,6 +2802,8 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     run_res?;
     if listing.any_direct_walked() {
         out.borrow_mut().telem_mode = "direct_walk";
+    } else if listing.any_settled_walk() {
+        out.borrow_mut().telem_mode = "daemon_settled_walk";
     }
     let [open, close] = quotes;
     // Unquoted is how BSD does it, which also leaves out the folder it was started from.
@@ -2463,4 +2818,220 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
         );
     }
     Ok(i32::from(!denied.is_empty()))
+}
+
+fn run_find_follow_links<F>(
+    plan: &FindPlan,
+    min_d: usize,
+    stat_calls: &std::cell::Cell<usize>,
+    emit_if_match_ext: &F,
+) -> Result<(), Stop>
+where
+    F: Fn(&[u8], &[u8], &[u8], usize, u8, bool, bool, Option<fs::Metadata>) -> Result<bool, Stop>,
+{
+    #[allow(clippy::too_many_arguments)]
+    fn walk_dir<F>(
+        plan: &FindPlan,
+        target: &Target,
+        cur_dir: &Path,
+        rel_buf: &mut Vec<u8>,
+        printed_buf: &mut Vec<u8>,
+        depth: usize,
+        min_d: usize,
+        ancestors: &mut Vec<(u64, u64)>,
+        stat_calls: &std::cell::Cell<usize>,
+        emit_if_match_ext: &F,
+    ) -> Result<bool, Stop>
+    where
+        F: Fn(
+            &[u8],
+            &[u8],
+            &[u8],
+            usize,
+            u8,
+            bool,
+            bool,
+            Option<fs::Metadata>,
+        ) -> Result<bool, Stop>,
+    {
+        charge_stat(stat_calls).map_err(Stop::Source)?;
+        let rd = fs::read_dir(cur_dir).map_err(|_| Stop::Source("unreadable_folder"))?;
+        let rel_base = rel_buf.len();
+        for entry in rd {
+            let entry = entry.map_err(|_| Stop::Source("readdir_error"))?;
+            charge_stat(stat_calls).map_err(Stop::Source)?;
+            let name_os = entry.file_name();
+            let name_b = name_os.as_bytes();
+            rel_buf.truncate(rel_base);
+            if rel_base > 0 {
+                rel_buf.push(b'/');
+            }
+            rel_buf.extend_from_slice(name_b);
+            let child_path = cur_dir.join(&name_os);
+            let ft = entry.file_type().map_err(|_| Stop::Source("lstat_error"))?;
+            let (kind, pre_meta, dir_id) = if ft.is_symlink() {
+                charge_stat(stat_calls).map_err(Stop::Source)?;
+                match fs::metadata(&child_path) {
+                    Ok(m) => {
+                        let k = type_of(m.file_type());
+                        let id = (k == TYPE_DIR).then(|| (m.dev(), m.ino()));
+                        (k, Some(m), id)
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        charge_stat(stat_calls).map_err(Stop::Source)?;
+                        match fs::symlink_metadata(&child_path) {
+                            Ok(lm) => (TYPE_SYMLINK, Some(lm), None),
+                            Err(le) if le.kind() == io::ErrorKind::NotFound => continue,
+                            Err(_) => return Err(Stop::Source("lstat_error")),
+                        }
+                    }
+                    Err(_) => return Err(Stop::Source("symlink_loop")),
+                }
+            } else {
+                let k = type_of(ft);
+                let (m_opt, id) = if k == TYPE_DIR {
+                    charge_stat(stat_calls).map_err(Stop::Source)?;
+                    match fs::metadata(&child_path) {
+                        Ok(m) => {
+                            let id = (m.dev(), m.ino());
+                            (Some(m), Some(id))
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(_) => return Err(Stop::Source("lstat_error")),
+                    }
+                } else {
+                    (None, None)
+                };
+                (k, m_opt, id)
+            };
+            target.write_printed(rel_buf, printed_buf);
+            if kind == TYPE_DIR {
+                let id = dir_id.unwrap();
+                if ancestors.contains(&id) {
+                    return Err(Stop::Source("symlink_loop"));
+                }
+                let pruned = depth >= min_d
+                    && plan
+                        .prune
+                        .as_ref()
+                        .is_some_and(|pr| eval_pure_expr(&pr.expr, printed_buf, name_b, TYPE_DIR));
+                if depth >= min_d
+                    && !emit_if_match_ext(
+                        printed_buf,
+                        name_b,
+                        rel_buf,
+                        depth,
+                        TYPE_DIR,
+                        true,
+                        true,
+                        pre_meta,
+                    )?
+                {
+                    return Ok(false);
+                }
+                let xdev_stop = plan.xdev && id.0 != target.dev;
+                if !pruned && !xdev_stop && plan.max_depth.is_none_or(|m| depth < m) {
+                    ancestors.push(id);
+                    let keep_going = walk_dir(
+                        plan,
+                        target,
+                        &child_path,
+                        rel_buf,
+                        printed_buf,
+                        depth + 1,
+                        min_d,
+                        ancestors,
+                        stat_calls,
+                        emit_if_match_ext,
+                    )?;
+                    ancestors.pop();
+                    if !keep_going {
+                        return Ok(false);
+                    }
+                }
+            } else if depth >= min_d
+                && !emit_if_match_ext(
+                    printed_buf,
+                    name_b,
+                    rel_buf,
+                    depth,
+                    kind,
+                    true,
+                    true,
+                    pre_meta,
+                )?
+            {
+                return Ok(false);
+            }
+        }
+        rel_buf.truncate(rel_base);
+        Ok(true)
+    }
+
+    let mut rel_buf = Vec::with_capacity(256);
+    let mut printed_buf = Vec::with_capacity(512);
+    let mut ancestors = Vec::with_capacity(32);
+    for t in &plan.targets {
+        if t.root_kind != TYPE_DIR {
+            if min_d == 0
+                && !emit_if_match_ext(
+                    t.raw.as_bytes(),
+                    t.name(),
+                    b"",
+                    0,
+                    t.root_kind,
+                    true,
+                    true,
+                    None,
+                )?
+            {
+                return Ok(());
+            }
+            continue;
+        }
+        if !is_walkable_local_dir(&t.canon) {
+            return Err(Stop::Source("unwalkable_fs"));
+        }
+        charge_stat(stat_calls).map_err(Stop::Source)?;
+        let root_meta = fs::metadata(&t.canon).map_err(|_| Stop::Source("lstat_error"))?;
+        let pruned = min_d == 0
+            && plan
+                .prune
+                .as_ref()
+                .is_some_and(|pr| eval_pure_expr(&pr.expr, t.raw.as_bytes(), t.name(), TYPE_DIR));
+        if min_d == 0
+            && !emit_if_match_ext(
+                t.raw.as_bytes(),
+                t.name(),
+                b"",
+                0,
+                TYPE_DIR,
+                true,
+                true,
+                Some(root_meta.clone()),
+            )?
+        {
+            return Ok(());
+        }
+        if !pruned && plan.max_depth != Some(0) {
+            rel_buf.clear();
+            ancestors.clear();
+            ancestors.push((root_meta.dev(), root_meta.ino()));
+            if !walk_dir(
+                plan,
+                t,
+                Path::new(&t.canon),
+                &mut rel_buf,
+                &mut printed_buf,
+                1,
+                min_d,
+                &mut ancestors,
+                stat_calls,
+                emit_if_match_ext,
+            )? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
 }

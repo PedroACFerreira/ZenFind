@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use crate::common::civil_from_days;
 use crate::common::{days_from_civil, exact_depth_term, is_digits, one_of};
-use crate::fd_engine::{TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, type_terms};
+use crate::fd_engine::{
+    TYPE_BLK, TYPE_CHR, TYPE_DIR, TYPE_FIFO, TYPE_FILE, TYPE_SOCK, TYPE_SYMLINK, type_terms,
+};
 use zenfind_core::paths::{
     canonicalize, is_same_path, is_umbrella_canon_root, lexical_clean_abs, slash_depth,
     str_is_under_dir,
@@ -33,7 +35,8 @@ use super::{Stop, base_name, each_path};
 
 pub(super) const STAT_CAP: usize = 200_000;
 pub(super) const TYPE_OTHER: u8 = 1 << 7;
-pub(super) const ALL_TYPES: u8 = TYPE_FILE | TYPE_DIR | TYPE_SYMLINK | TYPE_OTHER;
+pub(super) const SPECIAL_TYPES: u8 = TYPE_FIFO | TYPE_SOCK | TYPE_BLK | TYPE_CHR | TYPE_OTHER;
+pub(super) const ALL_TYPES: u8 = TYPE_FILE | TYPE_DIR | TYPE_SYMLINK | SPECIAL_TYPES;
 
 pub(super) struct Target {
     pub(super) raw: String,
@@ -111,7 +114,7 @@ fn is_virtual_or_snapshot_root(path: &str) -> bool {
         || path.contains("/timeshift-btrfs/")
 }
 
-fn is_walkable_local_dir(canon: &str) -> bool {
+pub(super) fn is_walkable_local_dir(canon: &str) -> bool {
     if is_virtual_or_snapshot_root(canon) || is_umbrella_canon_root(Path::new(canon)) {
         return false;
     }
@@ -304,20 +307,37 @@ pub(super) fn with_slash(dir: &str) -> Vec<u8> {
 
 pub(super) fn type_of(ft: fs::FileType) -> u8 {
     if ft.is_dir() {
-        TYPE_DIR
-    } else if ft.is_symlink() {
-        TYPE_SYMLINK
-    } else if ft.is_file() {
-        TYPE_FILE
-    } else {
-        TYPE_OTHER
+        return TYPE_DIR;
     }
+    if ft.is_symlink() {
+        return TYPE_SYMLINK;
+    }
+    if ft.is_file() {
+        return TYPE_FILE;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        if ft.is_fifo() {
+            return TYPE_FIFO;
+        }
+        if ft.is_socket() {
+            return TYPE_SOCK;
+        }
+        if ft.is_block_device() {
+            return TYPE_BLK;
+        }
+        if ft.is_char_device() {
+            return TYPE_CHR;
+        }
+    }
+    TYPE_OTHER
 }
 
 pub(super) fn type_mask_query(mask: u8) -> String {
     match mask {
         ALL_TYPES | 0 => String::new(),
-        _ if mask & TYPE_OTHER == 0 => one_of(&type_terms(mask)) + " ",
+        _ if mask & SPECIAL_TYPES == 0 => one_of(&type_terms(mask)) + " ",
         _ => type_terms(!mask).iter().map(|t| format!("!{t} ")).collect(),
     }
 }
@@ -391,6 +411,7 @@ pub(super) struct Listing<'a> {
     unlisted: Vec<String>,
     walked: Vec<(Vec<u8>, u8)>,
     vouched: bool,
+    settled_walk: bool,
     direct_walked_from: Option<usize>,
     deadline: Instant,
 }
@@ -813,6 +834,7 @@ impl<'a> Listing<'a> {
             unlisted: Vec::new(),
             walked: Vec::new(),
             vouched: false,
+            settled_walk: false,
             direct_walked_from: None,
             deadline: Instant::now() + SHIM_TOTAL_BUDGET,
         }
@@ -820,6 +842,10 @@ impl<'a> Listing<'a> {
 
     pub(super) fn any_direct_walked(&self) -> bool {
         self.direct_walked_from.is_some()
+    }
+
+    pub(super) fn any_settled_walk(&self) -> bool {
+        self.settled_walk
     }
 
     fn stat_cap_budget(&self) -> Option<u64> {
@@ -1274,6 +1300,7 @@ impl<'a> Listing<'a> {
             }
         }
         if !to_walk.is_empty() {
+            self.settled_walk = true;
             let denied = self.walk_many(&to_walk, self.targets, Instant::now() + WALK_BUDGET)?;
             for raw_dir in denied {
                 let canon = std::str::from_utf8(&raw_dir).map_err(|_| "unreadable_folder")?;
@@ -1492,6 +1519,157 @@ impl<'a> DevTracker<'a> {
         *self.last_parent.borrow_mut() = (id, parent.to_vec(), ok);
         Ok(ok)
     }
+}
+
+#[cfg(unix)]
+pub(super) fn lookup_uid_by_name_or_num(spec: &str) -> Option<u32> {
+    if spec.is_empty() || spec.contains('\0') {
+        return None;
+    }
+    if let Ok(cstr) = std::ffi::CString::new(spec) {
+        let mut buf = vec![0u8; 1024];
+        while buf.len() <= 65_536 {
+            let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut res: *mut libc::passwd = std::ptr::null_mut();
+            let rc = unsafe {
+                libc::getpwnam_r(
+                    cstr.as_ptr(),
+                    &mut pwd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut res,
+                )
+            };
+            if rc == 0 && !res.is_null() {
+                #[allow(clippy::unnecessary_cast)]
+                return Some(pwd.pw_uid as u32);
+            }
+            if rc != libc::ERANGE {
+                break;
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    }
+    is_digits(spec).then(|| spec.parse::<u32>().ok()).flatten()
+}
+
+#[cfg(not(unix))]
+pub(super) fn lookup_uid_by_name_or_num(_spec: &str) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+pub(super) fn lookup_gid_by_name_or_num(spec: &str) -> Option<u32> {
+    if spec.is_empty() || spec.contains('\0') {
+        return None;
+    }
+    if let Ok(cstr) = std::ffi::CString::new(spec) {
+        let mut buf = vec![0u8; 1024];
+        while buf.len() <= 65_536 {
+            let mut grp: libc::group = unsafe { std::mem::zeroed() };
+            let mut res: *mut libc::group = std::ptr::null_mut();
+            let rc = unsafe {
+                libc::getgrnam_r(
+                    cstr.as_ptr(),
+                    &mut grp,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    &mut res,
+                )
+            };
+            if rc == 0 && !res.is_null() {
+                #[allow(clippy::unnecessary_cast)]
+                return Some(grp.gr_gid as u32);
+            }
+            if rc != libc::ERANGE {
+                break;
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    }
+    is_digits(spec).then(|| spec.parse::<u32>().ok()).flatten()
+}
+
+#[cfg(not(unix))]
+pub(super) fn lookup_gid_by_name_or_num(_spec: &str) -> Option<u32> {
+    None
+}
+
+#[cfg(unix)]
+pub(super) fn uid_has_passwd_entry(uid: u32) -> bool {
+    let mut buf = vec![0u8; 1024];
+    while buf.len() <= 65_536 {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res)
+        };
+        if rc == 0 {
+            return !res.is_null();
+        }
+        if rc != libc::ERANGE {
+            break;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+    false
+}
+
+#[cfg(not(unix))]
+pub(super) fn uid_has_passwd_entry(_uid: u32) -> bool {
+    true
+}
+
+#[cfg(unix)]
+pub(super) fn gid_has_group_entry(gid: u32) -> bool {
+    let mut buf = vec![0u8; 1024];
+    while buf.len() <= 65_536 {
+        let mut grp: libc::group = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::group = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getgrgid_r(gid, &mut grp, buf.as_mut_ptr().cast(), buf.len(), &mut res)
+        };
+        if rc == 0 {
+            return !res.is_null();
+        }
+        if rc != libc::ERANGE {
+            break;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+    false
+}
+
+#[cfg(not(unix))]
+pub(super) fn gid_has_group_entry(_gid: u32) -> bool {
+    true
+}
+
+#[cfg(unix)]
+pub(super) fn may_access_bytes(path: &[u8], mode: i32) -> bool {
+    if path.contains(&0) {
+        return false;
+    }
+    #[cfg(target_os = "android")]
+    const ACCESS_FLAGS: libc::c_int = 0;
+    #[cfg(not(target_os = "android"))]
+    const ACCESS_FLAGS: libc::c_int = libc::AT_EACCESS;
+    let mut stack = [0u8; 512];
+    let heap;
+    let ptr = if path.len() < stack.len() {
+        stack[..path.len()].copy_from_slice(path);
+        stack[path.len()] = 0;
+        stack.as_ptr().cast::<libc::c_char>()
+    } else {
+        heap = [path, b"\0"].concat();
+        heap.as_ptr().cast::<libc::c_char>()
+    };
+    unsafe { libc::faccessat(libc::AT_FDCWD, ptr, mode, ACCESS_FLAGS) == 0 }
+}
+
+#[cfg(not(unix))]
+pub(super) fn may_access_bytes(path: &[u8], _mode: i32) -> bool {
+    Path::new(OsStr::from_bytes(path)).exists()
 }
 
 #[cfg(unix)]

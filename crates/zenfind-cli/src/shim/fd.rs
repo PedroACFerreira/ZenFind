@@ -11,26 +11,77 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::common::{one_of, quoted};
-use crate::fd_engine::{FdFlags, FdMode, FdPatKind, TYPE_FILE, TYPE_SYMLINK, parse_fd_flags};
+use crate::fd_engine::{
+    FdFlags, FdMode, FdPatKind, TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, parse_fd_flags,
+};
 use crate::fd_rules::{FdRules, RULE_NAMES};
 use zenfind_core::paths::{canonicalize, is_same_path, lexical_clean_abs, str_is_under_dir};
 use zenfind_core::query::extract_regex_required_literals_min;
 use zenfind_core::search::IGNORED_DIR_NAMES;
 
 use super::listing::{
-    ALL_TYPES, DevTracker, Listing, Target, Verdict, below, charge_stat, has_overlap, has_umbrella,
-    is_broken_or_loop_link_err, is_closed, logical_cwd, parse_iso_datetime_ns, resolve_target,
-    subtract_local_days_ns, with_slash,
+    ALL_TYPES, DevTracker, Listing, SPECIAL_TYPES, Target, Verdict, below, charge_stat,
+    has_overlap, has_umbrella, is_broken_or_loop_link_err, is_closed, logical_cwd,
+    lookup_gid_by_name_or_num, lookup_uid_by_name_or_num, may_access_bytes, parse_iso_datetime_ns,
+    resolve_target, subtract_local_days_ns, type_of, with_slash,
 };
 #[cfg(not(unix))]
-use super::portable::{MetadataExt, OsStrExt};
+use super::portable::{MetadataExt, OsStrExt, X_OK};
 use super::{Sink, Stop, any_of, base_name, compile_bytes_regex, longest_literal, superset_glob};
+#[cfg(unix)]
+use libc::X_OK;
+
+#[derive(Clone, Copy)]
+struct OwnerCheck {
+    uid: Option<(u32, bool)>,
+    gid: Option<(u32, bool)>,
+}
+
+impl OwnerCheck {
+    fn parse(spec: &str) -> Option<Self> {
+        let mut parts = spec.split(':');
+        let raw_u = parts.next()?;
+        let raw_g = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        let parse_side = |s: &str, f: fn(&str) -> Option<u32>| -> Option<Option<(u32, bool)>> {
+            if s.is_empty() {
+                return Some(None);
+            }
+            let (neg, rest) = match s.strip_prefix('!') {
+                Some(r) => (true, r),
+                None => (false, s),
+            };
+            if rest.is_empty() {
+                return None;
+            }
+            Some(Some((f(rest)?, neg)))
+        };
+        let uid = parse_side(raw_u, lookup_uid_by_name_or_num)?;
+        let gid = match raw_g {
+            Some(g) => parse_side(g, lookup_gid_by_name_or_num)?,
+            None => None,
+        };
+        if uid.is_none() && gid.is_none() {
+            return None;
+        }
+        Some(Self { uid, gid })
+    }
+
+    fn matches(self, m: &fs::Metadata) -> bool {
+        self.uid.is_none_or(|(u, neg)| (m.uid() == u) != neg)
+            && self.gid.is_none_or(|(g, neg)| (m.gid() == g) != neg)
+    }
+}
 
 pub(super) struct FdPlan {
     pub(super) flags: FdFlags,
     changed_within_ns: Option<i128>,
     changed_before_ns: Option<i128>,
+    owner: Option<OwnerCheck>,
     matcher: Option<regex::bytes::Regex>,
+    and_matchers: Vec<regex::bytes::Regex>,
     pattern_targets_hidden: bool,
     narrow: String,
     pub(super) targets: Vec<Target>,
@@ -40,6 +91,10 @@ pub(super) struct FdPlan {
 impl FdPlan {
     pub(super) fn has_stat_or_xdev(&self) -> bool {
         self.flags.one_file_system
+            || self.flags.want_empty
+            || self.flags.want_executable
+            || (self.flags.type_mask & SPECIAL_TYPES) != 0
+            || self.owner.is_some()
             || !self.flags.size_limits.is_empty()
             || self.changed_within_ns.is_some()
             || self.changed_before_ns.is_some()
@@ -287,13 +342,19 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
         Some(s) => Some(parse_fd_time_cutoff_ns(s, start_ns).ok_or("bad_time_filter")?),
         None => None,
     };
+    let owner = match &flags.owner_spec {
+        Some(spec) => Some(OwnerCheck::parse(spec).ok_or("bad_owner")?),
+        None => None,
+    };
     match flags.color.as_str() {
         "never" => {}
         "auto" if flags.quiet || !io::stdout().is_terminal() => {}
         _ => return Err("tty_color"),
     }
-    if flags.max_depth == Some(0) {
-        return Err("zero_limit");
+    match flags.hyperlink.as_str() {
+        "never" => {}
+        "auto" if flags.quiet || flags.color == "never" || !io::stdout().is_terminal() => {}
+        _ => return Err("tty_hyperlink"),
     }
     flags.max_results = flags.max_results.filter(|&n| n != 0);
     let mut positionals = std::mem::take(&mut flags.positionals).into_iter();
@@ -341,12 +402,14 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
         let mut t = resolve_fd_root(".")?;
         if flags.absolute_path {
             t.prefix = with_slash(&t.canon);
-        } else if !flags.print0 || flags.strip_cwd_prefix {
+        } else if flags.strip_cwd_prefix == Some(false) {
+            t.prefix = b"./".to_vec();
+        } else if !flags.print0 || flags.strip_cwd_prefix == Some(true) {
             t.prefix.clear();
         }
         targets.push(t);
     } else {
-        if flags.strip_cwd_prefix {
+        if flags.strip_cwd_prefix.is_some() {
             return Err("conflicting_flags");
         }
         for raw in &explicit {
@@ -396,6 +459,18 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
         matcher = Some(compile_bytes_regex(&rx, !match_case, None)?);
         narrow = query;
     }
+    let mut and_matchers = Vec::with_capacity(flags.and_patterns.len());
+    for ap in &flags.and_patterns {
+        let match_case = flags
+            .case_sensitive
+            .unwrap_or_else(|| ap.chars().any(char::is_uppercase));
+        let (rx, q) =
+            fd_regex(ap, flags.pat_kind, match_case, flags.full_path).ok_or("complex_pattern")?;
+        and_matchers.push(compile_bytes_regex(&rx, !match_case, None)?);
+        if !q.trim().is_empty() {
+            narrow = format!("{narrow} {q}");
+        }
+    }
     if flags.exts.iter().any(|e| !e.is_ascii() || e.contains('/')) {
         return Err("complex_extension");
     }
@@ -437,14 +512,17 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
         .collect::<Result<Vec<_>, _>>()?;
 
     let pattern_targets_hidden = pattern
-        .as_ref()
-        .is_some_and(|p| p.starts_with('.') || p.contains("/.") || p.contains("\\."));
+        .iter()
+        .chain(&flags.and_patterns)
+        .any(|p| p.starts_with('.') || p.contains("/.") || p.contains("\\."));
 
     Ok(FdPlan {
         flags,
         changed_within_ns,
         changed_before_ns,
+        owner,
         matcher,
+        and_matchers,
         pattern_targets_hidden,
         narrow,
         targets,
@@ -472,8 +550,24 @@ fn has_fd_extension(name: &[u8], ext: &str) -> bool {
 /// Whether the pattern and extensions admit `name`; under `-p` the pattern waits for the whole path.
 fn fd_name_matches(plan: &FdPlan, name: &[u8]) -> bool {
     let exts = &plan.flags.exts;
-    (plan.flags.full_path || plan.matcher.as_ref().is_none_or(|m| m.is_match(name)))
+    (plan.flags.full_path
+        || (plan.matcher.as_ref().is_none_or(|m| m.is_match(name))
+            && plan.and_matchers.iter().all(|m| m.is_match(name))))
         && (exts.is_empty() || exts.iter().any(|e| has_fd_extension(name, e)))
+}
+
+fn effective_fd_type_mask(flags: &FdFlags) -> u8 {
+    let mut mask = flags.type_mask;
+    if flags.want_executable {
+        mask |= TYPE_FILE;
+    }
+    if mask == 0 && flags.want_empty {
+        mask = TYPE_FILE | TYPE_DIR;
+    }
+    if mask == 0 && !flags.size_limits.is_empty() {
+        mask = TYPE_FILE | TYPE_SYMLINK;
+    }
+    if mask == 0 { ALL_TYPES } else { mask }
 }
 
 /// Whether `fd` can prune hidden `.*` directories before descending during `direct_walk`.
@@ -485,6 +579,9 @@ pub(super) fn should_prune_hidden_dirs(plan: &FdPlan, rules: &[FdRules]) -> bool
 }
 
 pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
+    if plan.flags.max_depth == Some(0) {
+        return Ok(i32::from(plan.flags.quiet));
+    }
     const SORT_UP_TO: usize = 1_000;
     let mut rules = std::mem::take(&mut plan.rules);
     let plan = &*plan;
@@ -524,11 +621,7 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
         })
     };
     let rule_files = one_of(&RULE_NAMES.map(|n| quoted("glob", n)));
-    let wanted_fd = match flags.type_mask {
-        0 if !flags.size_limits.is_empty() => TYPE_FILE | TYPE_SYMLINK,
-        0 => ALL_TYPES,
-        mask => mask,
-    };
+    let wanted_fd = effective_fd_type_mask(flags);
     let is_rule_file = |name: &[u8]| RULE_NAMES.iter().any(|r| r.as_bytes() == name);
     let walk_keep_fd = |name: &[u8], kind: u8| -> bool {
         // Folders too: `.git` and `.jj` mark where one repository's ignore rules end.
@@ -623,11 +716,16 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
     listing.max_depth = flags.max_depth;
     listing.xdev = flags.one_file_system;
     let needs_entry_stat = !flags.size_limits.is_empty()
+        || flags.want_empty
+        || flags.want_executable
+        || (flags.type_mask & SPECIAL_TYPES) != 0
+        || plan.owner.is_some()
         || plan.changed_within_ns.is_some()
         || plan.changed_before_ns.is_some();
     if needs_entry_stat
         && !flags.skip_ignored
         && plan.matcher.is_none()
+        && plan.and_matchers.is_empty()
         && flags.exts.is_empty()
         && flags.excludes.is_empty()
         && !flags.quiet
@@ -744,6 +842,7 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
         }
     };
     let mut sorted: Vec<Vec<u8>> = Vec::new();
+    let mut pruned_prefixes: Vec<Vec<u8>> = Vec::new();
     let mut found = 0usize;
     let max = flags.max_results.unwrap_or(usize::MAX);
     let mut path: Vec<u8> = Vec::with_capacity(512);
@@ -759,6 +858,14 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
         },
         |_| Ok(true),
         |t, rel, is_dir, _| {
+            t.write_canon(rel, &mut path);
+            if flags.prune
+                && pruned_prefixes
+                    .iter()
+                    .any(|px| path.starts_with(px) && path.get(px.len()) == Some(&b'/'))
+            {
+                return Ok(true);
+            }
             if is_dir && !flags.size_limits.is_empty() {
                 return Ok(true);
             }
@@ -771,8 +878,10 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
             {
                 return Ok(true);
             }
-            t.write_canon(rel, &mut path);
-            if flags.full_path && plan.matcher.as_ref().is_some_and(|m| !m.is_match(&path)) {
+            if flags.full_path
+                && (plan.matcher.as_ref().is_some_and(|m| !m.is_match(&path))
+                    || plan.and_matchers.iter().any(|m| !m.is_match(&path)))
+            {
                 return Ok(true);
             }
             let rules = &mut shared.borrow_mut()[index_of(t).unwrap_or(0)];
@@ -796,6 +905,41 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
                     Err(_) => return Err(Stop::Source("lstat_error")),
                 };
+                let exact = type_of(lmeta.file_type());
+                if (exact & wanted_fd) == 0 {
+                    return Ok(true);
+                }
+                if flags.want_executable && exact == TYPE_FILE && !may_access_bytes(&path, X_OK) {
+                    return Ok(true);
+                }
+                if flags.want_empty {
+                    if exact == TYPE_FILE {
+                        if lmeta.len() != 0 {
+                            return Ok(true);
+                        }
+                    } else if exact == TYPE_DIR {
+                        charge_stat(&stat_calls).map_err(Stop::Source)?;
+                        match fs::read_dir(p) {
+                            Ok(mut rd) => match rd.next() {
+                                None => {}
+                                Some(Ok(_)) => return Ok(true),
+                                Some(Err(_)) => return Err(Stop::Source("readdir_error")),
+                            },
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+                            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                                return Ok(true);
+                            }
+                            Err(_) => return Err(Stop::Source("readdir_error")),
+                        }
+                    } else {
+                        return Ok(true);
+                    }
+                }
+                if let Some(ow) = plan.owner
+                    && !ow.matches(&lmeta)
+                {
+                    return Ok(true);
+                }
                 if let Some(cutoff) = plan.changed_within_ns {
                     let mtime_ns =
                         i128::from(lmeta.mtime()) * 1_000_000_000 + i128::from(lmeta.mtime_nsec());
@@ -832,6 +976,9 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
                     }
                 }
             }
+            if flags.prune && is_dir {
+                pruned_prefixes.push(path.clone());
+            }
             found += 1;
             if flags.quiet {
                 return Ok(false);
@@ -850,6 +997,8 @@ pub(super) fn run_fd(plan: &mut FdPlan, sink: &mut Sink) -> Result<i32, Stop> {
     )?;
     if listing.any_direct_walked() {
         sink.telem_mode = "direct_walk";
+    } else if listing.any_settled_walk() {
+        sink.telem_mode = "daemon_settled_walk";
     }
     sorted.sort_by(|a, b| Path::new(OsStr::from_bytes(a)).cmp(Path::new(OsStr::from_bytes(b))));
     for line in &sorted {

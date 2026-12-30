@@ -505,6 +505,16 @@ fn exec_real(kind: ProgKind, argv0: &OsStr, raw_args: &[OsString], reason: Optio
     std::process::exit(127);
 }
 
+#[cfg(unix)]
+pub(super) fn ensure_locale_init() {
+    static LOCALE_INIT: OnceLock<()> = OnceLock::new();
+    LOCALE_INIT.get_or_init(|| unsafe {
+        let empty = c"".as_ptr();
+        let _ = libc::setlocale(libc::LC_CTYPE, empty);
+        let _ = libc::setlocale(libc::LC_COLLATE, empty);
+    });
+}
+
 pub(super) fn is_utf8_locale() -> bool {
     ["LC_ALL", "LC_CTYPE", "LANG"]
         .iter()
@@ -515,13 +525,114 @@ pub(super) fn is_utf8_locale() -> bool {
         })
 }
 
-/// Whether `glob_match` agrees with `fnmatch(3)` on `pat`.
+fn skip_posix_glob_bracket(rest: &[u8]) -> Option<usize> {
+    let mut k = usize::from(matches!(rest.first(), Some(b'!' | b'^')));
+    k += usize::from(rest.get(k) == Some(&b']'));
+    while k < rest.len() {
+        if rest[k] == b'\\' {
+            k = k.checked_add(2)?;
+            if k > rest.len() {
+                return None;
+            }
+            continue;
+        }
+        if rest[k] == b'['
+            && let Some(&d @ (b':' | b'.' | b'=')) = rest.get(k + 1)
+            && let Some(rel) = rest.get(k + 2..)?.windows(2).position(|w| w == [d, b']'])
+        {
+            k += 4 + rel;
+            continue;
+        }
+        if rest[k] == b']' {
+            return Some(k + 1);
+        }
+        k += 1;
+    }
+    None
+}
+
+/// Whether `glob_match_fnmatch` agrees with `fnmatch(3)` on `pat` without calling into libc.
 pub(super) fn is_portable_glob(pat: &str) -> bool {
     let dangling = pat.bytes().rev().take_while(|&b| b == b'\\').count() % 2 == 1;
     let bracket = pat.contains('[');
     let exotic =
         bracket && (!pat.is_ascii() || ["[:", "[.", "[=", "-"].iter().any(|c| pat.contains(c)));
     !dangling && !exotic && (is_utf8_locale() || !(bracket || pat.contains('?')))
+}
+
+/// Whether `match_posix_glob` can evaluate `pat` with exact `fnmatch(3)` semantics.
+pub(super) fn is_supported_glob(pat: &str, case_fold: bool) -> bool {
+    if pat.contains('\0') {
+        return false;
+    }
+    if cfg!(all(
+        unix,
+        not(target_os = "illumos"),
+        not(target_os = "solaris")
+    )) || (cfg!(unix) && !case_fold)
+    {
+        true
+    } else {
+        (!case_fold || pat.is_ascii()) && is_portable_glob(pat)
+    }
+}
+
+#[cfg(unix)]
+fn fnmatch_os(pat: &[u8], text: &[u8], case_sensitive: bool) -> bool {
+    if pat.contains(&0) || text.contains(&0) {
+        return false;
+    }
+    ensure_locale_init();
+    #[cfg(not(any(target_os = "illumos", target_os = "solaris")))]
+    let flags: libc::c_int = if case_sensitive {
+        0
+    } else {
+        libc::FNM_CASEFOLD
+    };
+    #[cfg(any(target_os = "illumos", target_os = "solaris"))]
+    let flags: libc::c_int = {
+        if !case_sensitive {
+            return zenfind_core::query::glob_match_fnmatch(pat, text, false);
+        }
+        0
+    };
+    let mut p_stack = [0u8; 256];
+    let mut t_stack = [0u8; 512];
+    let p_heap;
+    let t_heap;
+    let p_ptr = if pat.len() < p_stack.len() {
+        p_stack[..pat.len()].copy_from_slice(pat);
+        p_stack[pat.len()] = 0;
+        p_stack.as_ptr().cast::<libc::c_char>()
+    } else {
+        p_heap = [pat, b"\0"].concat();
+        p_heap.as_ptr().cast::<libc::c_char>()
+    };
+    let t_ptr = if text.len() < t_stack.len() {
+        t_stack[..text.len()].copy_from_slice(text);
+        t_stack[text.len()] = 0;
+        t_stack.as_ptr().cast::<libc::c_char>()
+    } else {
+        t_heap = [text, b"\0"].concat();
+        t_heap.as_ptr().cast::<libc::c_char>()
+    };
+    unsafe { libc::fnmatch(p_ptr, t_ptr, flags) == 0 }
+}
+
+/// Evaluates `pat` against `text` using zero-alloc `glob_match_fnmatch` when portable and
+/// libc `fnmatch(3)` for locale ranges, POSIX classes, backslash escapes, or non-ASCII `-iname`.
+pub(super) fn match_posix_glob(pat: &str, text: &[u8], case_sensitive: bool) -> bool {
+    if (case_sensitive || pat.is_ascii()) && is_portable_glob(pat) {
+        return zenfind_core::query::glob_match_fnmatch(pat.as_bytes(), text, case_sensitive);
+    }
+    #[cfg(unix)]
+    {
+        fnmatch_os(pat.as_bytes(), text, case_sensitive)
+    }
+    #[cfg(not(unix))]
+    {
+        zenfind_core::query::glob_match_fnmatch(pat.as_bytes(), text, case_sensitive)
+    }
 }
 
 /// A `*`-only glob matching everything `pat` matches and possibly more.
@@ -533,7 +644,10 @@ pub(super) fn superset_glob(pat: &str) -> String {
         let mut c = b[i];
         i += 1;
         if c == b'[' {
-            i += match_glob_bracket(&b[i..], 0, true).map_or(0, |(_, len)| len);
+            let skip = skip_posix_glob_bracket(&b[i..])
+                .or_else(|| match_glob_bracket(&b[i..], 0, true).map(|(_, len)| len))
+                .unwrap_or(0);
+            i += skip;
         } else if c == b'\\' && i < b.len() {
             c = b[i];
             i += 1;
@@ -787,7 +901,7 @@ pub fn shim_main() {
             Err("bsd_find_differs")
         }
         ProgKind::Find => find::parse_find_args(&raw_args, start_ns).and_then(|p| {
-            let hold = p.needs_hold_flush() || p.targets.len() > 1;
+            let hold = p.needs_hold_flush() || p.targets.len() > 1 || p.follow_all_links;
             run_with_sink(kind, t0, p.print0(), hold, |s| {
                 find::run_find(&p, &argv0, s)
             })

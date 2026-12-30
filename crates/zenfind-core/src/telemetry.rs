@@ -492,7 +492,7 @@ pub fn record_event(tool: &str, mode: &str, elapsed_us: u64, result_count: u64) 
 /// Conservative baseline wall-clock cost (`µs`) of the stock unindexed command replaced by ZenFind.
 /// Nothing is saved where the disk was walked after all.
 fn conservative_baseline_us(tool: &str, mode: &str) -> u64 {
-    if mode.starts_with("passthrough") || mode == "direct_walk" {
+    if mode.starts_with("passthrough") || mode == "direct_walk" || mode == "daemon_settled_walk" {
         return 0;
     }
     match tool {

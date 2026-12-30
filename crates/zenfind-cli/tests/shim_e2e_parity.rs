@@ -434,7 +434,7 @@ fn round1_find_fd_stat_prune_printf_multitype_and_sigpipe_parity() {
         for fd_args in [
             &["-l", "main.rs"][..],
             &["-X", "true", "main.rs"],
-            &["--owner", "0", "main.rs"],
+            &["--list-details", "main.rs"],
             &["--super_secret_fd_flag_98765"],
             &["-Z"],
         ] {
@@ -444,7 +444,7 @@ fn round1_find_fd_stat_prune_printf_multitype_and_sigpipe_parity() {
         for expected in [
             "passthrough:unsupported_short:-l",
             "passthrough:unsupported_short:-X",
-            "passthrough:unsupported_long:--owner",
+            "passthrough:unsupported_long:--list-details",
             "passthrough:unsupported_long:other",
             "passthrough:unsupported_short:other",
         ] {
@@ -991,7 +991,9 @@ fn round5_fd_full_path_base_directory_and_prefix_parity() {
          --base-directory src -E deep\n--base-directory src -E src/deep\n--base-directory src/.. notes\n\
          --strip-cwd-prefix lib\n--strip-cwd-prefix -0 lib\n--strip-cwd-prefix=always -0 lib\n\
          --strip-cwd-prefix -0 dash\n--strip-cwd-prefix dash\n--strip-cwd-prefix -a lib\n\
-         --strip-cwd-prefix --base-directory src -0 lib\n--strip-cwd-prefix -0 -p src/lib"
+         --strip-cwd-prefix --base-directory src -0 lib\n\
+         --strip-cwd-prefix -0 -p src/lib\n\
+         --strip-cwd-prefix=never lib"
     );
     let before = h.accelerated();
     let n = h.check_fd_lines(&repo, &accelerated);
@@ -1004,7 +1006,7 @@ fn round5_fd_full_path_base_directory_and_prefix_parity() {
          -p src/lib a/../src\n-p ^\\.\n-p src/lib nope\n-g -F lib\n--regex -g -F lib\n--regex=x lib\n\
          --full-path=x lib\n--base-directory nope lib\n--base-directory top.rs lib\n--base-directory=\n\
          --base-directory src lib ./missing\n--strip-cwd-prefix lib src\n\
-         --strip-cwd-prefix --search-path src lib\n--strip-cwd-prefix=never lib\n\
+         --strip-cwd-prefix --search-path src lib\n\
          --strip-cwd-prefix=bad lib\n--base-directory",
     );
     assert_eq!(h.accelerated(), before, "a refused form was accelerated");
@@ -1231,17 +1233,14 @@ fn round6_overlap_deep_trees_and_odd_names_match_the_real_tools() {
          deep -mindepth 255 -maxdepth 265 -type d",
     );
     h.check_fd_lines(&ws, "-I -d 260 . deep\n-I --min-depth 260 . deep");
-    h.check_find(
-        &ws,
-        "names -iname É*\nnames -iname *É*.txt\nnames -ipath *École*",
-    );
     assert_eq!(h.accelerated(), before, "one of these must be handed over");
 
     let before = h.accelerated();
     let n = h.check_find(
         &ws,
         "src srcs -maxdepth 2\nsrc other -mindepth 2\nsrc src/a\nsrc src/a -maxdepth 0\n\
-         deep -maxdepth 200 -name d\ndeep -name end.rs\nnames -iname PLAIN*\nnames -name É*",
+         deep -maxdepth 200 -name d\ndeep -name end.rs\nnames -iname PLAIN*\nnames -name É*\n\
+         names -iname É*\nnames -iname *É*.txt\nnames -ipath *École*",
     );
     let n_fd = h.check_fd_lines(
         &ws,
@@ -2031,5 +2030,136 @@ fn round7_nondir_symlink_roots_find_predicates_printf_and_fd_filters_parity() {
         h.accelerated_total(),
         before_dw + n_dw_find + n_dw_fd,
         "offline direct_walk fell back unexpectedly"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn round_eight_zero_handoff_parity() {
+    let mut h = TestHarness::new("test-shim-r8");
+    let ws = h.scratch.join("workspace");
+    let repo = ws.join("repo");
+    let ext_dir = ws.join("ext_dir");
+
+    write_files(
+        &repo,
+        &[
+            ("my-item-1.rs", "fn a() {}\n"),
+            ("my-item-2.rs", "fn b() {}\n"),
+            ("my-item-x.toml", "[package]\n"),
+            ("empty_sub/.keep", ""),
+            ("sub/alpha_1.txt", "alpha\n"),
+            ("sub/deep/beta_2.txt", "beta\n"),
+            ("exec_dir/run.sh", "#!/bin/sh\necho hi\n"),
+        ],
+    );
+    fs::remove_file(repo.join("empty_sub/.keep")).unwrap();
+    fs::write(repo.join("empty_file.txt"), b"").unwrap();
+    fs::set_permissions(
+        repo.join("exec_dir/run.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    mkfifo_at(&repo.join("sub/pipe_fifo"));
+
+    write_files(
+        &ext_dir,
+        &[
+            ("linked_a.rs", "pub fn la() {}\n"),
+            ("nested/linked_b.txt", "lb\n"),
+        ],
+    );
+    fs::create_dir_all(repo.join("follow_tree")).unwrap();
+    symlink(&ext_dir, repo.join("follow_tree/dir_link")).unwrap();
+    symlink(
+        repo.join("my-item-1.rs"),
+        repo.join("follow_tree/file_link.rs"),
+    )
+    .unwrap();
+    symlink("missing_leaf_target", repo.join("follow_tree/broken_leaf")).unwrap();
+
+    fs::create_dir_all(repo.join("cycle_tree")).unwrap();
+    symlink("..", repo.join("cycle_tree/self_parent")).unwrap();
+
+    h.start_daemon(&ws);
+
+    let uid_num = unsafe { libc::geteuid() }.to_string();
+    let gid_num = unsafe { libc::getegid() }.to_string();
+
+    // 1. GNU `find` new capabilities (100% accelerated):
+    let before_find = h.accelerated_total();
+    let find_specs = format!(
+        "-O2 . -name my-item-[0-9].rs\n\
+         -O3 . -iname MY-ITEM-[12].RS\n\
+         . -name [[:alpha:]]*-[0-9].rs\n\
+         . -type p\n\
+         . -type f,p\n\
+         . -regex .*/my-item-[0-9]+\\.rs\n\
+         . -regextype posix-extended -regex .*/(my-item-[0-9]|alpha_[0-9])\\.(rs|txt)\n\
+         . -regextype posix-basic -regex .*/my-item-[0-9]\\{{1,\\}}\\.rs\n\
+         . -regextype posix-extended -iregex .*/MY-ITEM-[0-9]\\.RS\n\
+         . -user {uid_num} -name my-item-1.rs\n\
+         . -group {gid_num} -name my-item-2.rs\n\
+         . -nouser\n\
+         . -nogroup\n\
+         -L follow_tree\n\
+         -L follow_tree -type f\n\
+         -L follow_tree -type l\n\
+         -L follow_tree -xtype l"
+    );
+    let n_find = h.check_find(&repo, &find_specs);
+    assert_eq!(
+        h.accelerated_total(),
+        before_find + n_find,
+        "a zero-handoff find case fell back unexpectedly"
+    );
+
+    // Symlink loop under `-L` delegates cleanly with 0 partial stdout corruption and identical exit code:
+    h.run_pair("find", "/usr/bin/find", &["-L", "cycle_tree"], &repo);
+
+    // 2. `fd` new capabilities (100% accelerated):
+    if real_fd_bin().is_some() {
+        let before_fd = h.accelerated_total();
+        let fd_specs = format!(
+            "-d 0\n\
+             -t e\n\
+             -t f -t e\n\
+             -t d -t e\n\
+             -t x\n\
+             -t p\n\
+             --prune sub\n\
+             --and item --and [0-9] my\n\
+             -o {uid_num}:{gid_num} my-item\n\
+             -o !999999 my-item\n\
+             --strip-cwd-prefix=never my-item\n\
+             --hyperlink=never my-item"
+        );
+        let n_fd = h.check_fd_lines(&repo, &fd_specs);
+        assert_eq!(
+            h.accelerated_total(),
+            before_fd + n_fd,
+            "a zero-handoff fd case fell back unexpectedly"
+        );
+    }
+
+    // 3. `plocate` POSIX bracket globs and POSIX character-class regexes:
+    let before_ploc = h.accelerated_total();
+    for args in [
+        &["-b", "my-item-[0-9].rs"][..],
+        &["-i", "-b", "MY-ITEM-[12].RS"],
+        &["-r", "/my-item-[[:digit:]]\\.rs$"],
+        &["--regex", "/(alpha|beta)_[[:digit:]]\\.txt$"],
+    ] {
+        let out = h.plocate_scoped(args);
+        assert_eq!(out.status.code(), Some(0), "plocate {args:?} failed");
+        assert!(
+            !out.stdout.is_empty(),
+            "plocate {args:?} returned empty stdout"
+        );
+    }
+    assert_eq!(
+        h.accelerated_total(),
+        before_ploc + 4,
+        "a zero-handoff plocate case fell back unexpectedly"
     );
 }

@@ -8,18 +8,18 @@ use std::path::Path;
 
 use crate::common::{next_str, os_args_to_str, quoted, take_short_str};
 use zenfind_core::protocol::query_live_plocate_paths;
-use zenfind_core::query::{QueryModes, extract_regex_required_literals_min, glob_match_fnmatch};
+use zenfind_core::query::{QueryModes, extract_regex_required_literals_min};
 
 use super::listing::shim_search_opts;
 #[cfg(not(unix))]
 use super::portable::OsStrExt;
 use super::{
-    Sink, Stop, base_name, compile_bytes_regex, each_path, has_glob_meta, is_portable_glob,
-    longest_literal,
+    Sink, Stop, base_name, compile_bytes_regex, each_path, has_glob_meta, is_supported_glob,
+    longest_literal, match_posix_glob,
 };
 
 pub(super) enum PlocateMatcher {
-    Glob(Vec<u8>),
+    Glob(String),
     Literal(Box<memchr::memmem::Finder<'static>>),
     CaseFold(zenfind_core::simd::CaseFoldNeedle),
     Regex(regex::bytes::Regex),
@@ -40,7 +40,7 @@ pub(super) struct PlocatePlan {
 
 /// Convert a clean POSIX BRE (`is_bre = true`) or ERE (`is_bre = false`) into a Rust regex.
 pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
-    if ["[[:", "[.", "[="].iter().any(|p| pat.contains(p)) || (!is_bre && pat.contains("(?")) {
+    if ["[.", "[="].iter().any(|p| pat.contains(p)) || (!is_bre && pat.contains("(?")) {
         return None;
     }
     let bytes = pat.as_bytes();
@@ -52,6 +52,32 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
         if in_bracket {
             if bytes.get(i..i + 2) == Some(b"--") {
                 return None;
+            }
+            if bytes.get(i..i + 2) == Some(b"[:") {
+                let rel = pat[i + 2..].find(":]")?;
+                let cls = &pat[i + 2..i + 2 + rel];
+                if !matches!(
+                    cls,
+                    "alnum"
+                        | "alpha"
+                        | "ascii"
+                        | "blank"
+                        | "cntrl"
+                        | "digit"
+                        | "graph"
+                        | "lower"
+                        | "print"
+                        | "punct"
+                        | "space"
+                        | "upper"
+                        | "word"
+                        | "xdigit"
+                ) {
+                    return None;
+                }
+                out.push_str(&pat[i..i + 4 + rel]);
+                i += 4 + rel;
+                continue;
             }
             if matches!(ch, '\\' | '[' | '&' | '~') {
                 out.push('\\');
@@ -79,9 +105,17 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
             i += 1;
             let next = pat.get(i..)?.chars().next()?;
             match next {
-                '1'..='9' | '<' | '>' | 'b' | 'B' | 'w' | 'W' | 's' | 'S' | '`' | '\'' => {
-                    return None;
-                }
+                '1'..='9' => return None,
+                '`' => out.push_str("\\A"),
+                '\'' => out.push_str("\\z"),
+                '<' => out.push_str("\\b{start}"),
+                '>' => out.push_str("\\b{end}"),
+                'b' => out.push_str("\\b"),
+                'B' => out.push_str("\\B"),
+                'w' => out.push_str("[0-9A-Za-z_]"),
+                'W' => out.push_str("[^0-9A-Za-z_]"),
+                's' => out.push_str("[\\t\\n\\x0B\\x0C\\r ]"),
+                'S' => out.push_str("[^\\t\\n\\x0B\\x0C\\r ]"),
                 '(' | ')' | '{' | '}' | '+' | '?' | '|' if is_bre => {
                     if next == '?' && out.ends_with(['*', '+', '?', '}']) {
                         return None;
@@ -198,15 +232,15 @@ pub(super) fn parse_plocate_args(raw_args: &[OsString]) -> Result<PlocatePlan, &
     if plan.patterns.is_empty() || plan.patterns.iter().any(String::is_empty) {
         return Err("empty_pattern");
     }
-    if plan.ignore_case && plan.patterns.iter().any(|p| !p.is_ascii()) {
-        return Err("unicode_fold");
-    }
     if plan.regex_mode.is_none()
         && plan.patterns.iter().any(|p| {
-            p.contains('\\') || !is_portable_glob(p) || plan.basename_only && p.contains('/')
+            !is_supported_glob(p, plan.ignore_case) || (plan.basename_only && p.contains('/'))
         })
     {
         return Err("complex_glob");
+    }
+    if plan.ignore_case && plan.patterns.iter().any(|p| !p.is_ascii()) {
+        return Err("unicode_fold");
     }
     for pat in &plan.patterns {
         let m = if let Some(is_bre) = plan.regex_mode {
@@ -216,8 +250,8 @@ pub(super) fn parse_plocate_args(raw_args: &[OsString]) -> Result<PlocatePlan, &
                 plan.ignore_case,
                 Some(4 * 1024 * 1024),
             )?)
-        } else if has_glob_meta(pat) {
-            PlocateMatcher::Glob(pat.as_bytes().to_vec())
+        } else if has_glob_meta(pat) || (plan.ignore_case && !pat.is_ascii()) {
+            PlocateMatcher::Glob(pat.clone())
         } else if plan.ignore_case {
             PlocateMatcher::CaseFold(zenfind_core::simd::CaseFoldNeedle::new(pat))
         } else {
@@ -238,7 +272,7 @@ fn plocate_matches_entry(plan: &PlocatePlan, full_path: &[u8]) -> bool {
     };
     plan.matchers.iter().all(|m| match m {
         PlocateMatcher::Regex(rx) => rx.is_match(target),
-        PlocateMatcher::Glob(pb) => glob_match_fnmatch(pb, target, !plan.ignore_case),
+        PlocateMatcher::Glob(pat) => match_posix_glob(pat, target, !plan.ignore_case),
         PlocateMatcher::CaseFold(needle) => needle.matches(target),
         PlocateMatcher::Literal(finder) => finder.find(target).is_some(),
     }) && (!plan.existing_only
