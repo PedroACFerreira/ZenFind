@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::fd_engine::{FdMode, TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, parse_fd_flags};
-use crate::fd_rules::FdRules;
+use crate::fd_rules::{FdIgnoreOpts, FdRules};
 use zenfind_core::paths::canonicalize;
 
 use super::fd::{parse_fd_args, should_prune_hidden_dirs};
@@ -102,12 +102,24 @@ fn symbolic_and_slash_zero_perm_specs_match_posix_and_gnu_find() {
         assert!(matches!(expr, FindExpr::True), "{z}");
         assert!(warn, "{z}");
     }
-    let mask_of = |spec: &str| match parse_perm_spec(spec) {
-        Some((FindExpr::Stat(StatPred::Perm { op, mask }), warn)) => {
+    let masks_of = |spec: &str| match parse_perm_spec(spec) {
+        Some((
+            FindExpr::Stat(StatPred::Perm {
+                op,
+                mask_file,
+                mask_dir,
+            }),
+            warn,
+        )) => {
             assert!(!warn, "{spec}");
-            (op, mask)
+            (op, mask_file, mask_dir)
         }
         other => panic!("unexpected parse for {spec}: {other:?}"),
+    };
+    let mask_of = |spec: &str| {
+        let (op, mf, md) = masks_of(spec);
+        assert_eq!(mf, md, "{spec}");
+        (op, mf)
     };
     assert_eq!(mask_of("0755"), (PermOp::Exact, 0o755));
     assert_eq!(mask_of("-0644"), (PermOp::All, 0o644));
@@ -126,9 +138,15 @@ fn symbolic_and_slash_zero_perm_specs_match_posix_and_gnu_find() {
     assert_eq!(mask_of("u+s,g+s,o+t"), (PermOp::Exact, 0o7000));
     assert_eq!(mask_of("a+rwxst,u=r"), (PermOp::Exact, 0o3477));
     assert_eq!(mask_of("a+rwxst,o=r"), (PermOp::Exact, 0o6774));
-    // `X`, copy-bits (`u=g`), legacy `+0111`, and malformed clauses delegate cleanly:
+    assert_eq!(masks_of("u+X"), (PermOp::Exact, 0, 0o100));
+    assert_eq!(masks_of("-a+rX"), (PermOp::All, 0o444, 0o555));
+    assert_eq!(masks_of("/u+X"), (PermOp::Any, 0, 0o100));
+    assert_eq!(mask_of("-u=x,go+X"), (PermOp::All, 0o111));
+    assert_eq!(mask_of("u=rw,g=u"), (PermOp::Exact, 0o660));
+    assert_eq!(mask_of("-u=r,g=u,o=g"), (PermOp::All, 0o444));
+    // Legacy `+0111` and malformed clauses delegate cleanly:
     for bad in [
-        "", "-", "/", "+0111", "u+X", "a+rX", "u=g", "u", "u+x,", ",u+x", "-x", "0888", "077777",
+        "", "-", "/", "+0111", "u=gu", "u", "u+x,", ",u+x", "-x", "0888", "077777",
     ] {
         assert!(parse_perm_spec(bad).is_none(), "expected None for {bad:?}");
     }
@@ -155,7 +173,13 @@ fn walked_under_slices_sorted_entries_in_log_n_and_fd_no_ignore_prunes_hidden_di
     let dir = zenfind_core::TestScratchDir::new("zf-shim", "fd-no-ignore");
     fs::create_dir_all(dir.join("repo/.git/objects")).unwrap();
     let cwd = canonicalize(&dir.join("repo")).unwrap();
-    let rules_no_ign = [FdRules::new(cwd.to_str().unwrap(), &cwd, &[], false, false).unwrap()];
+    let rules_no_ign = [FdRules::new(
+        cwd.to_str().unwrap(),
+        &cwd,
+        &[],
+        FdIgnoreOpts::standard(false, false),
+    )
+    .unwrap()];
     let mut raw_i = os_words("-I .");
     raw_i.push(OsString::from(cwd.to_str().unwrap()));
     let plan_i = parse_fd_args(&raw_i, 0).unwrap();
@@ -166,7 +190,13 @@ fn walked_under_slices_sorted_entries_in_log_n_and_fd_no_ignore_prunes_hidden_di
     let mut raw_ih = os_words("-IH .");
     raw_ih.push(OsString::from(cwd.to_str().unwrap()));
     let plan_ih = parse_fd_args(&raw_ih, 0).unwrap();
-    let rules_ih = [FdRules::new(cwd.to_str().unwrap(), &cwd, &[], false, true).unwrap()];
+    let rules_ih = [FdRules::new(
+        cwd.to_str().unwrap(),
+        &cwd,
+        &[],
+        FdIgnoreOpts::standard(false, true),
+    )
+    .unwrap()];
     assert!(!should_prune_hidden_dirs(&plan_ih, &rules_ih));
 }
 
@@ -389,14 +419,30 @@ fn plocate_parser_covers_common_agent_flags() {
 
     let fd_ext = parse_fd_flags(
         &os_words(
-            "-t f -t e -t x --prune --and foo --strip-cwd-prefix=never --hyperlink=never -d 0",
+            "-t f -t e -t x --prune --and foo --strip-cwd-prefix=never --hyperlink=never -d 0 --no-ignore-parent --no-ignore-vcs --no-require-git",
         ),
         FdMode::StrictShim,
     )
     .unwrap();
     assert!(fd_ext.prune && fd_ext.want_empty && fd_ext.want_executable);
+    assert!(!fd_ext.ignore_parent && !fd_ext.ignore_vcs && !fd_ext.require_git);
     assert_eq!(fd_ext.strip_cwd_prefix, Some(false));
     assert_eq!(fd_ext.max_depth, Some(0));
+
+    let wave2_find = parse_find_args(
+        &os_words(". -nowarn -depth -ignore_readdir_race -daystart -mtime 0 -perm -a+rX -quit"),
+        1_700_000_000_000_000_000,
+    )
+    .unwrap();
+    assert!(wave2_find.depth_first && wave2_find.quit_first);
+    assert_eq!(
+        parse_find_args(&os_words("-version"), 0).err(),
+        Some("help_or_version")
+    );
+    assert_eq!(
+        parse_find_args(&os_words(". -help"), 0).err(),
+        Some("help_or_version")
+    );
 
     let ploc_glob = parse_plocate_args(&os_words("-b my-file-[0-9].rs")).unwrap();
     assert_eq!(ploc_glob.patterns, vec!["my-file-[0-9].rs"]);

@@ -2163,3 +2163,183 @@ fn round_eight_zero_handoff_parity() {
         "a zero-handoff plocate case fell back unexpectedly"
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn wave2_fd_ignore_scopes_and_find_depth_daystart_perm_parity() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut h = TestHarness::new("test-shim-wave2");
+    let ws = h.scratch.join("workspace");
+    let outer = ws.join("outer");
+    let inner = outer.join("inner");
+    let nogit = ws.join("nogit");
+    fs::create_dir_all(outer.join(".git/info")).unwrap();
+    fs::create_dir_all(inner.join("b/sub")).unwrap();
+    fs::create_dir_all(inner.join("b-sib")).unwrap();
+    fs::create_dir_all(inner.join("b.dot")).unwrap();
+    fs::create_dir_all(&nogit).unwrap();
+
+    write_files(
+        &outer,
+        &[
+            (".git/info/exclude", "*.excl\n"),
+            (".gitignore", "*.pgit\n"),
+            (".fdignore", "*.pfd\n"),
+            ("inner/.gitignore", "*.cgit\n"),
+            ("inner/.fdignore", "*.cfd\n"),
+            ("inner/1.pgit", "x"),
+            ("inner/2.pfd", "x"),
+            ("inner/3.cgit", "x"),
+            ("inner/4.cfd", "x"),
+            ("inner/5.excl", "x"),
+            ("inner/6.ok", "x"),
+            ("inner/b/leaf.rs", "x"),
+            ("inner/b/sub/deep.rs", "x"),
+            ("inner/b-sib/sib.rs", "x"),
+            ("inner/b.dot/dot.rs", "x"),
+            ("inner/b0.rs", "x"),
+        ],
+    );
+    write_files(
+        &nogit,
+        &[
+            (".gitignore", "*.ngit\n"),
+            (".fdignore", "*.nfd\n"),
+            ("keep.rs", "x"),
+            ("drop.ngit", "x"),
+            ("drop.nfd", "x"),
+        ],
+    );
+
+    fs::set_permissions(inner.join("6.ok"), fs::Permissions::from_mode(0o644)).unwrap();
+    fs::set_permissions(inner.join("b0.rs"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(inner.join("b-sib"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(inner.join("b.dot"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    h.start_daemon(&ws);
+
+    // 1. `fd` ignore-scope flags + benign `GIT_CONFIG_PARAMETERS` must 100% accelerate with exact parity:
+    if let Some(fd_bin) = real_fd_bin() {
+        let before_fd = h.accelerated_total();
+        let n_inner = h.check_fd_lines(
+            &inner,
+            "--no-ignore-parent\n\
+             --no-ignore-parent --ignore-parent\n\
+             --no-ignore-vcs\n\
+             --no-ignore-vcs --ignore-vcs\n\
+             --no-ignore-parent --no-ignore-vcs",
+        );
+        let n_nogit = h.check_fd_lines(
+            &nogit,
+            "--no-require-git\n\
+             --no-require-git --require-git\n\
+             --no-require-git --no-ignore-vcs",
+        );
+        assert_eq!(
+            h.accelerated_total(),
+            before_fd + n_inner + n_nogit,
+            "an fd ignore-scope flag fell back unexpectedly"
+        );
+
+        let before_git_param = h.accelerated_total();
+        let mut benign_param = h.shim_cmd("fd");
+        benign_param
+            .env("XDG_CONFIG_HOME", h.scratch.join("empty_xdg"))
+            .env(
+                "GIT_CONFIG_PARAMETERS",
+                "'color.ui=false' 'safe.directory=*'",
+            )
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .args([".", inner.to_str().unwrap()]);
+        let shim_p = benign_param.output().unwrap();
+        let real_p = Command::new(fd_bin)
+            .env("XDG_CONFIG_HOME", h.scratch.join("empty_xdg"))
+            .env(
+                "GIT_CONFIG_PARAMETERS",
+                "'color.ui=false' 'safe.directory=*'",
+            )
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_CONFIG_SYSTEM")
+            .args([".", inner.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(sorted_lines(&shim_p.stdout), sorted_lines(&real_p.stdout));
+        assert_eq!(
+            h.accelerated_total(),
+            before_git_param + 1,
+            "benign GIT_CONFIG_PARAMETERS triggered fd_config fallback"
+        );
+    }
+
+    // 2. GNU `find` `-depth`, `-d`, `-daystart`, `-perm` (`X` + copy-bits), `-ignore_readdir_race`, `-follow`, `-quit`:
+    let before_find = h.accelerated_total();
+    let n_find = h.check_find(
+        &inner,
+        ". -ignore_readdir_race -name *.rs\n\
+         . -noignore_readdir_race -name *.rs\n\
+         . -daystart -mtime 0\n\
+         . -daystart -mtime -1\n\
+         . -daystart -mmin -1440\n\
+         . -perm -a+rX\n\
+         . -perm /u+X\n\
+         . -perm -u=r,g=u,o=g\n\
+         . -follow -name *.rs\n\
+         . -nowarn -d -name *.rs",
+    );
+    assert_eq!(
+        h.accelerated_total(),
+        before_find + n_find,
+        "a wave2 find predicate fell back unexpectedly"
+    );
+
+    // Verify `-depth` post-order invariant strictly: every child path appears BEFORE its parent directory!
+    let before_depth = h.accelerated_total();
+    let depth_out = h
+        .shim_cmd("find")
+        .args([".", "-depth"])
+        .current_dir(&inner)
+        .output()
+        .unwrap();
+    let real_depth = Command::new("/usr/bin/find")
+        .args([".", "-depth"])
+        .current_dir(&inner)
+        .output()
+        .unwrap();
+    assert_eq!(depth_out.status.code(), Some(0));
+    assert_eq!(
+        sorted_lines(&depth_out.stdout),
+        sorted_lines(&real_depth.stdout)
+    );
+    let lines: Vec<String> = String::from_utf8_lossy(&depth_out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(lines.last().map(String::as_str), Some("."));
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((parent, _)) = line.rsplit_once('/') {
+            let parent_pos = lines
+                .iter()
+                .position(|x| x == parent)
+                .unwrap_or_else(|| panic!("missing parent {parent} for {line}"));
+            assert!(
+                idx < parent_pos,
+                "`find -depth` emitted parent {parent} (at {parent_pos}) before child {line} (at {idx}): {lines:?}"
+            );
+        }
+    }
+
+    // Verify standalone `-quit` exits 0 with empty stdout and 100% acceleration:
+    let quit_out = h
+        .shim_cmd("find")
+        .args([".", "-type", "f", "-quit"])
+        .current_dir(&inner)
+        .output()
+        .unwrap();
+    assert_eq!(quit_out.status.code(), Some(0));
+    assert!(quit_out.stdout.is_empty());
+    assert_eq!(h.accelerated_total(), before_depth + 2);
+}

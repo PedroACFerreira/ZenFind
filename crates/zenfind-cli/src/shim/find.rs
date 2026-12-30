@@ -12,13 +12,13 @@ use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::Path;
 
 use crate::common::{
-    is_digits, is_trivial_pattern, next_str, os_args_to_str, split_find_size, split_sign,
+    is_digits, is_trivial_pattern, next_str, os_args_to_str, quoted, split_find_size, split_sign,
 };
 use crate::fd_engine::{
     TYPE_BLK, TYPE_CHR, TYPE_DIR, TYPE_FIFO, TYPE_FILE, TYPE_SOCK, TYPE_SYMLINK, flag_reason,
 };
 use zenfind_core::paths::slash_depth;
-use zenfind_core::query::glob_match_fnmatch;
+use zenfind_core::query::{extract_regex_required_literals_min, glob_match_fnmatch};
 use zenfind_core::search::IGNORED_DIR_NAMES;
 
 #[cfg(unix)]
@@ -26,15 +26,15 @@ use super::listing::ensure_tz_init;
 use super::listing::{
     ALL_TYPES, DevTracker, Listing, Target, Verdict, below, charge_stat, gid_has_group_entry,
     has_overlap, has_umbrella, is_broken_or_loop_link_err, is_closed, is_walkable_local_dir,
-    logical_cwd, lookup_gid_by_name_or_num, lookup_uid_by_name_or_num, parse_frac_ns,
-    parse_iso_datetime_ns, resolve_find_target, resolve_maxdepth0_target, subtract_local_days_ns,
-    type_of, uid_has_passwd_entry,
+    logical_cwd, lookup_gid_by_name_or_num, lookup_uid_by_name_or_num, next_local_midnight_ns,
+    parse_frac_ns, parse_iso_datetime_ns, resolve_find_target, resolve_maxdepth0_target,
+    subtract_local_days_ns, type_of, uid_has_passwd_entry, with_slash,
 };
 #[cfg(not(unix))]
 use super::portable::{MetadataExt, OsStrExt, R_OK, W_OK, X_OK};
 use super::{
-    ProgKind, Sink, Stop, any_of, base_name, is_supported_glob, match_posix_glob, resolve_real_bin,
-    superset_glob,
+    ProgKind, Sink, Stop, any_of, base_name, is_supported_glob, longest_literal, match_posix_glob,
+    resolve_real_bin, superset_glob,
 };
 #[cfg(unix)]
 use libc::{R_OK, W_OK, X_OK};
@@ -107,10 +107,12 @@ pub(super) enum StatPred {
     TimeMin {
         field: TimeField,
         cmp: Cmp,
+        origin_ns: i128,
     },
     TimeDay {
         field: TimeField,
         cmp: Cmp,
+        origin_ns: i128,
     },
     Newer {
         field: TimeField,
@@ -125,7 +127,8 @@ pub(super) enum StatPred {
     Access(i32),
     Perm {
         op: PermOp,
-        mask: u32,
+        mask_file: u32,
+        mask_dir: u32,
     },
     Number {
         of: fn(&fs::Metadata) -> u64,
@@ -150,9 +153,18 @@ enum FindRegexKind {
 pub(super) enum FindExpr {
     True,
     False,
-    Name { pat: String, case_fold: bool },
-    Path { pat: String, case_fold: bool },
-    PathRegex(regex::bytes::Regex),
+    Name {
+        pat: String,
+        case_fold: bool,
+    },
+    Path {
+        pat: String,
+        case_fold: bool,
+    },
+    PathRegex {
+        re: regex::bytes::Regex,
+        narrow_lits: Vec<String>,
+    },
     Type(u8),
     Stat(StatPred),
     Not(Box<FindExpr>),
@@ -180,7 +192,7 @@ impl FindExpr {
     }
 
     fn mentions_path(&self) -> bool {
-        self.any(&|x| matches!(x, Self::Path { .. } | Self::PathRegex(_) | Self::False))
+        self.any(&|x| matches!(x, Self::Path { .. } | Self::PathRegex { .. } | Self::False))
     }
 
     fn has_empty(&self) -> bool {
@@ -221,7 +233,7 @@ impl FindExpr {
         match self {
             Self::Name { pat, case_fold } => Some(match_posix_glob(pat, name, !*case_fold)),
             Self::Path { pat, case_fold } => Some(match_posix_glob(pat, path, !*case_fold)),
-            Self::PathRegex(re) => Some(re.is_match(path)),
+            Self::PathRegex { re, .. } => Some(re.is_match(path)),
             Self::Type(m) => Some(m & kind != 0),
             _ => None,
         }
@@ -343,6 +355,7 @@ impl PrintfItem {
 pub(super) enum FindAction {
     Print { print0: bool },
     Printf(Vec<PrintfItem>),
+    Quit,
 }
 
 #[derive(Clone, Debug)]
@@ -361,10 +374,10 @@ pub(super) struct FindPlan {
     min_depth: Option<usize>,
     follow_cmdline_links: bool,
     pub(super) follow_all_links: bool,
+    pub(super) depth_first: bool,
     xdev: bool,
     pub(super) quit_first: bool,
     perm_zero_warnings: Vec<String>,
-    start_ns: i128,
 }
 
 impl FindPlan {
@@ -445,6 +458,10 @@ fn find_takes_one_arg(tok: &str) -> bool {
             | "-fstype"
             | "-context"
             | "-printf"
+            | "-files0-from"
+            | "-Bmin"
+            | "-Btime"
+            | "-Bnewer"
     ) || (tok.len() == 8
         && tok.starts_with("-newer")
         && matches!(tok.as_bytes()[6], b'a' | b'c' | b'm' | b'B')
@@ -459,14 +476,15 @@ fn unsupported_find_flag_reason(tok: &str) -> &'static str {
         "unsupported_predicate:", if any_newer { "-newer" } else { tok },
         "-ls", "-samefile", "-xtype", "-regex", "-iregex", "-regextype", "-user", "-group", "-nouser",
         "-nogroup", "-daystart", "-follow", "-printf", "-prune", "-perm", "-newermt", "-size", "-links",
-        "-inum", "-uid", "-gid", "-used", "-fstype", "-context", "-noleaf",
+        "-inum", "-uid", "-gid", "-used", "-fstype", "-context", "-noleaf", "-files0-from",
         "-lname" | "-ilname",
         "-xdev" | "-mount",
         "-depth" | "-d",
-        "-newer" | "-anewer" | "-cnewer",
-        "-mmin" | "-amin" | "-cmin",
-        "-mtime" | "-atime" | "-ctime",
+        "-newer" | "-anewer" | "-cnewer" | "-Bnewer",
+        "-mmin" | "-amin" | "-cmin" | "-Bmin",
+        "-mtime" | "-atime" | "-ctime" | "-Btime",
         "-warn" | "-nowarn",
+        "-ignore_readdir_race" | "-noignore_readdir_race",
     )
 }
 
@@ -489,12 +507,10 @@ pub(super) fn read_proc_self_umask() -> Option<u32> {
     None
 }
 
-/// Evaluates comma-separated POSIX symbolic permission clauses `[ugoa]*([+-=][rwxst]*)+` starting from
-/// mode `0`. Per POSIX.1-2017 `find -perm` and GNU findutils (`mode_adjust(0, false, 0, ...)`),
-/// `find -perm` ignores the process creation mask (`umask_value = 0`), so omitted `who` targets `0o7777`
-/// (`a`) without mutating or depending on `umask(2)`. Clauses containing `X`, copy-bits (`u=g`), or
-/// legacy `+0111` return `None` to delegate cleanly.
-fn parse_symbolic_perm_mask(rest: &str) -> Option<u32> {
+/// Evaluates comma-separated POSIX symbolic permission clauses `[ugoa]*([+-=]([ugo]|[rwxXst]*))+`
+/// starting from mode `0` (`mode_adjust(0, is_dir, 0, spec)` in GNU findutils). Omitted `who` targets
+/// `0o7777` (`a`) with `umask_value = 0`. Legacy `+0111` returns `None` to delegate cleanly.
+fn parse_symbolic_perm_mask(rest: &str, is_dir: bool) -> Option<u32> {
     let mut mode = 0u32;
     for clause in rest.split(',') {
         if clause.is_empty() {
@@ -525,18 +541,40 @@ fn parse_symbolic_perm_mask(rest: &str) -> Option<u32> {
                 return None;
             }
             i += 1;
-            let mut bits = 0u32;
-            while i < bytes.len() && !matches!(bytes[i], b'+' | b'-' | b'=') {
-                bits |= match bytes[i] {
-                    b'r' => 0o0444,
-                    b'w' => 0o0222,
-                    b'x' => 0o0111,
-                    b's' => 0o6000,
-                    b't' => 0o1000,
-                    _ => return None,
+            let bits = if i < bytes.len() && matches!(bytes[i], b'u' | b'g' | b'o') {
+                let tri = match bytes[i] {
+                    b'u' => (mode >> 6) & 0o7,
+                    b'g' => (mode >> 3) & 0o7,
+                    _ => mode & 0o7,
                 };
                 i += 1;
-            }
+                if i < bytes.len() && !matches!(bytes[i], b'+' | b'-' | b'=') {
+                    return None;
+                }
+                (tri << 6) | (tri << 3) | tri
+            } else {
+                let mut b = 0u32;
+                let has_exec = is_dir || (mode & 0o0111) != 0;
+                while i < bytes.len() && !matches!(bytes[i], b'+' | b'-' | b'=') {
+                    b |= match bytes[i] {
+                        b'r' => 0o0444,
+                        b'w' => 0o0222,
+                        b'x' => 0o0111,
+                        b'X' => {
+                            if has_exec {
+                                0o0111
+                            } else {
+                                0
+                            }
+                        }
+                        b's' => 0o6000,
+                        b't' => 0o1000,
+                        _ => return None,
+                    };
+                    i += 1;
+                }
+                b
+            };
             let affected = bits & who;
             match action {
                 b'+' => mode |= affected,
@@ -562,15 +600,27 @@ pub(super) fn parse_perm_spec(spec: &str) -> Option<(FindExpr, bool)> {
     if rest.is_empty() {
         return None;
     }
-    let mask = if rest.len() <= 4 && rest.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-        u32::from_str_radix(rest, 8).ok().filter(|&m| m <= 0o7777)?
+    let (mask_file, mask_dir) = if rest.len() <= 4 && rest.bytes().all(|b| matches!(b, b'0'..=b'7'))
+    {
+        let m = u32::from_str_radix(rest, 8).ok().filter(|&m| m <= 0o7777)?;
+        (m, m)
     } else {
-        parse_symbolic_perm_mask(rest)?
+        (
+            parse_symbolic_perm_mask(rest, false)?,
+            parse_symbolic_perm_mask(rest, true)?,
+        )
     };
-    if matches!(op, PermOp::Any) && mask == 0 {
+    if matches!(op, PermOp::Any) && mask_file == 0 && mask_dir == 0 {
         return Some((FindExpr::True, true));
     }
-    Some((FindExpr::Stat(StatPred::Perm { op, mask }), false))
+    Some((
+        FindExpr::Stat(StatPred::Perm {
+            op,
+            mask_file,
+            mask_dir,
+        }),
+        false,
+    ))
 }
 
 pub(super) fn parse_newermt_ns(spec: &str, start_ns: i128) -> Option<i128> {
@@ -757,6 +807,7 @@ enum Act<'a> {
     Test,
     Print { print0: bool, quit: bool },
     Printf { fmt: &'a str, quit: bool },
+    Quit,
     Prune,
 }
 
@@ -804,6 +855,7 @@ fn classify_find_branch<'a>(b: &'a [&'a str]) -> Result<Branch<'a>, &'static str
         [] => (Act::Test, b.len()),
         &[(pos, "-prune", end)] if pos + 1 == b.len() && pos > 0 => (Act::Prune, end),
         &[(_, "-prune", _), ..] => return Err("unsupported_predicate:-prune"),
+        &[(pos, "-quit", end)] if pos + 1 == b.len() => (Act::Quit, end),
         &[(pos, act @ ("-print" | "-print0"), end)] if pos + 1 == b.len() => {
             (print(act, false), end)
         }
@@ -869,7 +921,7 @@ pub(super) fn parse_find_args(
                 follow_cmdline_links = true;
                 follow_all_links = true;
             }
-            "--help" | "--version" => return Err("help_or_version"),
+            "--help" | "--version" | "-help" | "-version" => return Err("help_or_version"),
             "-O" | "-O0" | "-O1" | "-O2" | "-O3" => {}
             s if s.starts_with("-D") => return Err("debug_flag"),
             s if s.starts_with("-O") => return Err("bad_opt_level"),
@@ -895,6 +947,9 @@ pub(super) fn parse_find_args(
     let (mut depth_parens, mut pi) = (0i32, 0usize);
     while pi < expr_tokens.len() {
         let tok = expr_tokens[pi];
+        if matches!(tok, "--help" | "--version" | "-help" | "-version") {
+            return Err("help_or_version");
+        }
         if is_find_exec_or_side_effect(tok) {
             return Err("exec_flag");
         }
@@ -917,7 +972,7 @@ pub(super) fn parse_find_args(
     let mut raw_branches: Vec<Vec<&str>> = Vec::new();
     let mut cur_branch: Vec<&str> = Vec::with_capacity(expr_tokens.len());
     let (mut max_depth, mut min_depth) = (None::<usize>, None::<usize>);
-    let (mut ti, mut pdepth, mut xdev) = (0usize, 0i32, false);
+    let (mut ti, mut pdepth, mut xdev, mut depth_first) = (0usize, 0i32, false, false);
     let (mut saw_non_option, mut warn_enabled) = (false, std::io::stdin().is_terminal());
     while ti < expr_tokens.len() {
         let tok = expr_tokens[ti];
@@ -936,8 +991,19 @@ pub(super) fn parse_find_args(
                 raw_branches.push(std::mem::take(&mut cur_branch));
             }
             // These apply to the whole walk wherever they stand, and as a test they are simply true.
-            "-xdev" | "-mount" | "-maxdepth" | "-mindepth" | "-noleaf" | "-nowarn" => {
-                let depth_opt = tok.ends_with("depth");
+            "-xdev"
+            | "-mount"
+            | "-maxdepth"
+            | "-mindepth"
+            | "-noleaf"
+            | "-nowarn"
+            | "-warn"
+            | "-ignore_readdir_race"
+            | "-noignore_readdir_race"
+            | "-follow"
+            | "-depth"
+            | "-d" => {
+                let depth_opt = matches!(tok, "-maxdepth" | "-mindepth");
                 if pdepth != 0 || negated {
                     return Err(if depth_opt {
                         "nested_depth_opt"
@@ -947,7 +1013,9 @@ pub(super) fn parse_find_args(
                 }
                 if tok == "-nowarn" {
                     warn_enabled = false;
-                } else if saw_non_option && warn_enabled {
+                } else if tok == "-warn" {
+                    warn_enabled = true;
+                } else if (tok == "-d" || saw_non_option) && warn_enabled {
                     return Err("late_global_opt_tty_warn");
                 }
                 if depth_opt {
@@ -960,6 +1028,11 @@ pub(super) fn parse_find_args(
                     }) = Some(d);
                 }
                 xdev |= matches!(tok, "-xdev" | "-mount");
+                depth_first |= matches!(tok, "-depth" | "-d");
+                if tok == "-follow" {
+                    follow_cmdline_links = true;
+                    follow_all_links = true;
+                }
                 // After an action, `-true` would only hide that the action ends the branch.
                 if !matches!(
                     cur_branch[..],
@@ -988,8 +1061,12 @@ pub(super) fn parse_find_args(
         .iter()
         .map(|b| classify_find_branch(b))
         .collect::<Result<_, _>>()?;
+    if depth_first && branches.iter().any(|b| b.act == Act::Prune) {
+        return Err("unsupported_predicate:-prune");
+    }
     let mut perm_zero_warnings: Vec<String> = Vec::new();
     let mut regex_kind = FindRegexKind::Emacs;
+    let mut daystart = false;
     let parsed_preds: Vec<FindExpr> = branches
         .iter()
         .map(|b| {
@@ -999,13 +1076,14 @@ pub(super) fn parse_find_args(
                 start_ns,
                 &mut perm_zero_warnings,
                 &mut regex_kind,
+                &mut daystart,
             )
         })
         .collect::<Result<_, _>>()?;
     let quits = |b: &Branch<'_>| {
         matches!(
             b.act,
-            Act::Print { quit: true, .. } | Act::Printf { quit: true, .. }
+            Act::Quit | Act::Print { quit: true, .. } | Act::Printf { quit: true, .. }
         )
     };
     let action_of = |b: &Branch<'_>| match b.act {
@@ -1019,6 +1097,7 @@ pub(super) fn parse_find_args(
             Ok(FindAction::Printf(items))
         }
         Act::Print { print0, .. } => Ok(FindAction::Print { print0 }),
+        Act::Quit => Ok(FindAction::Quit),
         Act::Test | Act::Prune => Ok(FindAction::Print { print0: false }),
     };
 
@@ -1109,10 +1188,10 @@ pub(super) fn parse_find_args(
         min_depth,
         follow_cmdline_links,
         follow_all_links,
+        depth_first,
         xdev,
         quit_first: quits(last),
         perm_zero_warnings,
-        start_ns,
     })
 }
 
@@ -1164,6 +1243,7 @@ struct FindParser<'a, 'w> {
     start_ns: i128,
     perm_zero_warnings: &'w mut Vec<String>,
     regex_kind: &'w mut FindRegexKind,
+    daystart: &'w mut bool,
 }
 
 type Parsed = Result<FindExpr, &'static str>;
@@ -1175,6 +1255,7 @@ impl<'a, 'w> FindParser<'a, 'w> {
         start_ns: i128,
         perm_zero_warnings: &'w mut Vec<String>,
         regex_kind: &'w mut FindRegexKind,
+        daystart: &'w mut bool,
     ) -> Parsed {
         if toks.is_empty() {
             return Ok(FindExpr::True);
@@ -1186,6 +1267,7 @@ impl<'a, 'w> FindParser<'a, 'w> {
             start_ns,
             perm_zero_warnings,
             regex_kind,
+            daystart,
         };
         let parsed = p.any_of()?;
         if p.pos != toks.len() {
@@ -1281,6 +1363,10 @@ impl<'a, 'w> FindParser<'a, 'w> {
                     _ => return Ok(FindExpr::Path { pat, case_fold }),
                 }
             }
+            "-daystart" => {
+                *self.daystart = true;
+                return Ok(FindExpr::True);
+            }
             "-regextype" => {
                 let raw = self.pull(bad)?;
                 *self.regex_kind = parse_find_regex_kind(raw).ok_or(bad)?;
@@ -1288,8 +1374,9 @@ impl<'a, 'w> FindParser<'a, 'w> {
             }
             "-regex" | "-iregex" => {
                 let pat = self.pull(bad)?;
-                let re = compile_find_regex(pat, *self.regex_kind, tok == "-iregex").ok_or(bad)?;
-                return Ok(FindExpr::PathRegex(re));
+                let (re, narrow_lits) =
+                    compile_find_regex(pat, *self.regex_kind, tok == "-iregex").ok_or(bad)?;
+                return Ok(FindExpr::PathRegex { re, narrow_lits });
             }
             "-type" => {
                 return Ok(FindExpr::Type(parse_type_mask(
@@ -1312,10 +1399,23 @@ impl<'a, 'w> FindParser<'a, 'w> {
                     b'a' => TimeField::Atime,
                     _ => TimeField::Ctime,
                 };
-                if tok.ends_with("min") {
-                    StatPred::TimeMin { field, cmp }
+                let origin_ns = if *self.daystart {
+                    next_local_midnight_ns(self.start_ns).ok_or(bad)?
                 } else {
-                    StatPred::TimeDay { field, cmp }
+                    self.start_ns
+                };
+                if tok.ends_with("min") {
+                    StatPred::TimeMin {
+                        field,
+                        cmp,
+                        origin_ns,
+                    }
+                } else {
+                    StatPred::TimeDay {
+                        field,
+                        cmp,
+                        origin_ns,
+                    }
                 }
             }
             "-samefile" => {
@@ -1504,7 +1604,7 @@ fn compile_find_regex(
     pat: &str,
     kind: FindRegexKind,
     case_fold: bool,
-) -> Option<regex::bytes::Regex> {
+) -> Option<(regex::bytes::Regex, Vec<String>)> {
     if case_fold && !pat.is_ascii() && !super::is_utf8_locale() {
         return None;
     }
@@ -1630,12 +1730,15 @@ fn compile_find_regex(
     }
     out.push(')');
     out.push_str("\\z");
-    regex::bytes::RegexBuilder::new(&out)
+    let body = &out[5..out.len() - 3];
+    let narrow_lits = extract_regex_required_literals_min(body, !case_fold, 2);
+    let re = regex::bytes::RegexBuilder::new(&out)
         .unicode(!pat.is_ascii() && case_fold)
         .case_insensitive(case_fold)
         .dot_matches_new_line(true)
         .build()
-        .ok()
+        .ok()?;
+    Some((re, narrow_lits))
 }
 
 fn possible_types(e: &FindExpr) -> u8 {
@@ -1647,7 +1750,7 @@ fn possible_types(e: &FindExpr) -> u8 {
         FindExpr::True
         | FindExpr::Name { .. }
         | FindExpr::Path { .. }
-        | FindExpr::PathRegex(_)
+        | FindExpr::PathRegex { .. }
         | FindExpr::Stat(_) => ALL_TYPES,
         // `-empty` opens each folder it is asked about, so a later test must not hide folders from it.
         FindExpr::And(a, b) if a.has_empty() => possible_types(a) & (possible_types(b) | TYPE_DIR),
@@ -1703,7 +1806,6 @@ struct CandCtx<'a> {
     entry_kind: u8,
     known_exact_kind: bool,
     follow_link: bool,
-    start_ns: i128,
     stat_calls: &'a std::cell::Cell<usize>,
     known_uids: &'a RefCell<HashMap<u32, bool>>,
     known_gids: &'a RefCell<HashMap<u32, bool>>,
@@ -1787,9 +1889,13 @@ fn eval_stat_pred(sp: &StatPred, ctx: &mut CandCtx<'_>) -> Result<bool, EvalErr>
             let blocks = ctx.lmeta()?.len().div_ceil(*unit);
             Ok(cmp.matches(blocks))
         }
-        StatPred::TimeMin { field, cmp } => {
+        StatPred::TimeMin {
+            field,
+            cmp,
+            origin_ns,
+        } => {
             let t = field.ns(ctx.lmeta()?);
-            let s = ctx.start_ns;
+            let s = *origin_ns;
             Ok(match *cmp {
                 Cmp::Lt(n) => t > s - (n as i128) * MIN_NS,
                 Cmp::Gt(n) => t <= s - (n as i128) * MIN_NS,
@@ -1799,9 +1905,13 @@ fn eval_stat_pred(sp: &StatPred, ctx: &mut CandCtx<'_>) -> Result<bool, EvalErr>
                 }
             })
         }
-        StatPred::TimeDay { field, cmp } => {
+        StatPred::TimeDay {
+            field,
+            cmp,
+            origin_ns,
+        } => {
             let t = field.ns(ctx.lmeta()?);
-            let s = ctx.start_ns;
+            let s = *origin_ns;
             Ok(match *cmp {
                 Cmp::Lt(n) => t > s - (n as i128) * DAY_NS - SEC_NS,
                 Cmp::Gt(n) => t <= s - (n as i128 + 1) * DAY_NS,
@@ -1865,12 +1975,18 @@ fn eval_stat_pred(sp: &StatPred, ctx: &mut CandCtx<'_>) -> Result<bool, EvalErr>
             ctx.bump_stat()?;
             Ok(may_access(ctx.path, *mode))
         }
-        StatPred::Perm { op, mask } => {
-            let m = ctx.lmeta()?.mode() & 0o7777;
+        StatPred::Perm {
+            op,
+            mask_file,
+            mask_dir,
+        } => {
+            let meta = ctx.lmeta()?;
+            let m = meta.mode() & 0o7777;
+            let mask = if meta.is_dir() { *mask_dir } else { *mask_file };
             Ok(match op {
-                PermOp::Exact => m == *mask,
-                PermOp::All => (m & *mask) == *mask,
-                PermOp::Any => (m & *mask) != 0,
+                PermOp::Exact => m == mask,
+                PermOp::All => (m & mask) == mask,
+                PermOp::Any => mask == 0 || (m & mask) != 0,
             })
         }
         StatPred::Number { of, cmp } => Ok(cmp.matches(of(ctx.lmeta()?))),
@@ -2269,9 +2385,58 @@ fn expr_has_narrowing(e: &FindExpr) -> bool {
         FindExpr::Name { pat, .. } | FindExpr::Path { pat, .. } => {
             !is_trivial_pattern(&superset_glob(pat))
         }
+        FindExpr::PathRegex { narrow_lits, .. } => narrow_lits
+            .iter()
+            .any(|l| l.strip_prefix('.').unwrap_or(l).len() >= 2),
         FindExpr::And(a, b) => expr_has_narrowing(a) || expr_has_narrowing(b),
         FindExpr::Or(a, b) => expr_has_narrowing(a) && expr_has_narrowing(b),
         _ => false,
+    }
+}
+
+fn target_allows_canon_path_literals(t: &Target) -> bool {
+    if t.root_kind != TYPE_DIR {
+        return true;
+    }
+    if matches!(t.raw.as_str(), "." | "./") {
+        return true;
+    }
+    if t.raw.contains("//") || t.raw.split('/').any(|c| c == "." || c == "..") {
+        return false;
+    }
+    let clean_raw = t.raw.trim_start_matches("./");
+    with_slash(&t.canon).ends_with(&with_slash(clean_raw))
+}
+
+fn required_path_literals(e: &FindExpr) -> Vec<String> {
+    match e {
+        FindExpr::Path { pat, .. } => {
+            let sup = superset_glob(pat);
+            let lit = longest_literal(&sup);
+            let safe = lit.strip_prefix('.').unwrap_or(&lit);
+            if safe.len() >= 2 {
+                vec![safe.to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+        FindExpr::PathRegex { narrow_lits, .. } => narrow_lits
+            .iter()
+            .filter_map(|l| {
+                let s = l.strip_prefix('.').unwrap_or(l);
+                (s.len() >= 2).then(|| s.to_string())
+            })
+            .collect(),
+        FindExpr::And(a, b) => {
+            let mut lits = required_path_literals(a);
+            for l in required_path_literals(b) {
+                if !lits.contains(&l) {
+                    lits.push(l);
+                }
+            }
+            lits
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -2445,6 +2610,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
                 )?;
                 out.borrow_mut().raw_formatted(&pbuf)?;
             }
+            FindAction::Quit => {}
         }
         Ok(!plan.quit_first)
     };
@@ -2464,7 +2630,6 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
             entry_kind,
             known_exact_kind,
             follow_link,
-            start_ns: plan.start_ns,
             stat_calls: &stat_calls,
             known_uids: &known_uids,
             known_gids: &known_gids,
@@ -2544,7 +2709,15 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
         return res.map(|()| 0);
     }
     let req_globs = required_name_globs(&plan.expr);
-    let narrow = req_globs.as_deref().map_or_else(String::new, any_of);
+    let mut narrow = req_globs.as_deref().map_or_else(String::new, any_of);
+    if plan.targets.iter().all(target_allows_canon_path_literals) {
+        for lit in required_path_literals(&plan.expr) {
+            if !narrow.is_empty() {
+                narrow.push(' ');
+            }
+            narrow.push_str(&quoted("path:lit", &lit));
+        }
+    }
     let req_lower: Option<Vec<_>> = req_globs.as_ref().map(|gs| {
         gs.iter()
             .map(|g| g.to_ascii_lowercase().into_bytes())
@@ -2681,7 +2854,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     };
 
     let cur_root_pruned = std::cell::Cell::new(false);
-    let mut path_buf: Vec<u8> = Vec::with_capacity(512);
+    let path_buf: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(512));
     let walk_keep = |name: &[u8], entry_kind: u8| -> bool {
         entry_kind & wanted != 0
             && if !has_path && !has_stat && plan.prune.is_none() && exact_nondir {
@@ -2715,7 +2888,33 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
             }
         }) && any_target
     };
+    let single_canon_strip = (has_path
+        && !has_stat
+        && plan.prune.is_none()
+        && exact_nondir
+        && plan.targets.len() == 1
+        && plan.targets[0].root_kind == TYPE_DIR)
+        .then(|| with_slash(&plan.targets[0].canon));
+    let walk_keep_canon_fn = |full_canon: &[u8], name: &[u8], entry_kind: u8| -> bool {
+        let Some(strip) = single_canon_strip.as_deref() else {
+            return true;
+        };
+        let t0 = &plan.targets[0];
+        if full_canon == t0.canon.as_bytes() {
+            return eval_pure_expr(&plan.expr, t0.raw.as_bytes(), t0.name(), entry_kind);
+        }
+        let Some(rel) = full_canon.strip_prefix(strip).filter(|r| !r.is_empty()) else {
+            return true;
+        };
+        let mut printed = Vec::with_capacity(t0.prefix.len() + rel.len());
+        printed.extend_from_slice(&t0.prefix);
+        printed.extend_from_slice(rel);
+        eval_pure_expr(&plan.expr, &printed, name, entry_kind)
+    };
     let mut listing = Listing::for_targets(&plan.targets, &walk_keep);
+    if single_canon_strip.is_some() {
+        listing.walk_keep_canon = Some(&walk_keep_canon_fn);
+    }
     if plan.prune.is_some() {
         listing.walk_pruned = Some(&walk_pruned_fn);
     }
@@ -2751,27 +2950,9 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     {
         listing.stat_probe = Some((&stat_calls, &may_match));
     }
-    let run_res = listing.run(
-        judge,
-        |t| {
-            if t.root_kind != TYPE_DIR {
-                cur_root_pruned.set(false);
-                return if min_d == 0 {
-                    emit_if_match(t.raw.as_bytes(), t.name(), b"", 0, t.root_kind, true)
-                } else {
-                    Ok(true)
-                };
-            }
-            cur_root_pruned.set(root_pruned(t));
-            if !list_root {
-                return Ok(true);
-            }
-            emit_if_match(t.raw.as_bytes(), t.name(), b"", 0, TYPE_DIR, true)
-        },
-        |t, rel, is_dir, known_kind| {
-            if cur_root_pruned.get() {
-                return Ok(true);
-            }
+    let dir_stack: RefCell<Vec<(Vec<u8>, Option<u8>)>> = RefCell::new(Vec::new());
+    let emit_rel_entry =
+        |t: &Target, rel: &[u8], is_dir: bool, known_kind: Option<u8>| -> Result<bool, Stop> {
             if let Some(ref pr) = plan.prune
                 && has_pruned_ancestor(pr, t, rel, min_d)
             {
@@ -2783,17 +2964,75 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
             {
                 return Ok(true);
             }
-            t.write_printed(rel, &mut path_buf);
+            let mut pb = path_buf.borrow_mut();
+            t.write_printed(rel, &mut pb);
             let entry_kind = known_kind.unwrap_or(if is_dir { TYPE_DIR } else { rep_non_dir });
             let depth = 1 + memchr::memchr_iter(b'/', rel).count();
             emit_if_match(
-                &path_buf,
+                &pb,
                 base_name(rel),
                 rel,
                 depth,
                 entry_kind,
                 known_kind.is_some() || is_dir || exact_nondir,
             )
+        };
+    let run_res = listing.run_with_post(
+        judge,
+        |t| {
+            dir_stack.borrow_mut().clear();
+            if t.root_kind != TYPE_DIR {
+                cur_root_pruned.set(false);
+                return if min_d == 0 {
+                    emit_if_match(t.raw.as_bytes(), t.name(), b"", 0, t.root_kind, true)
+                } else {
+                    Ok(true)
+                };
+            }
+            cur_root_pruned.set(root_pruned(t));
+            if !list_root || plan.depth_first {
+                return Ok(true);
+            }
+            emit_if_match(t.raw.as_bytes(), t.name(), b"", 0, TYPE_DIR, true)
+        },
+        |t, rel, is_dir, known_kind| {
+            if cur_root_pruned.get() {
+                return Ok(true);
+            }
+            if plan.depth_first {
+                loop {
+                    let should_pop = dir_stack.borrow().last().is_some_and(|(d_rel, _)| {
+                        !rel.starts_with(d_rel.as_slice())
+                            || rel.get(d_rel.len()).is_some_and(|&b| b > b'/')
+                    });
+                    if !should_pop {
+                        break;
+                    }
+                    let (d_rel, d_known) = dir_stack.borrow_mut().pop().unwrap();
+                    if !emit_rel_entry(t, &d_rel, true, d_known)? {
+                        return Ok(false);
+                    }
+                }
+                if is_dir {
+                    dir_stack.borrow_mut().push((rel.to_vec(), known_kind));
+                    return Ok(true);
+                }
+            }
+            emit_rel_entry(t, rel, is_dir, known_kind)
+        },
+        |t| {
+            if !plan.depth_first {
+                return Ok(true);
+            }
+            while let Some((d_rel, d_known)) = dir_stack.borrow_mut().pop() {
+                if !emit_rel_entry(t, &d_rel, true, d_known)? {
+                    return Ok(false);
+                }
+            }
+            if list_root && !cur_root_pruned.get() {
+                return emit_if_match(t.raw.as_bytes(), t.name(), b"", 0, TYPE_DIR, true);
+            }
+            Ok(true)
         },
     );
     if matches!(run_res, Ok(()) | Err(Stop::Pipe)) {
@@ -2915,7 +3154,8 @@ where
                         .prune
                         .as_ref()
                         .is_some_and(|pr| eval_pure_expr(&pr.expr, printed_buf, name_b, TYPE_DIR));
-                if depth >= min_d
+                if !plan.depth_first
+                    && depth >= min_d
                     && !emit_if_match_ext(
                         printed_buf,
                         name_b,
@@ -2924,7 +3164,7 @@ where
                         TYPE_DIR,
                         true,
                         true,
-                        pre_meta,
+                        pre_meta.clone(),
                     )?
                 {
                     return Ok(false);
@@ -2946,6 +3186,26 @@ where
                     )?;
                     ancestors.pop();
                     if !keep_going {
+                        return Ok(false);
+                    }
+                }
+                if plan.depth_first && depth >= min_d {
+                    rel_buf.truncate(rel_base);
+                    if rel_base > 0 {
+                        rel_buf.push(b'/');
+                    }
+                    rel_buf.extend_from_slice(name_b);
+                    target.write_printed(rel_buf, printed_buf);
+                    if !emit_if_match_ext(
+                        printed_buf,
+                        name_b,
+                        rel_buf,
+                        depth,
+                        TYPE_DIR,
+                        true,
+                        true,
+                        pre_meta,
+                    )? {
                         return Ok(false);
                     }
                 }
@@ -2999,7 +3259,8 @@ where
                 .prune
                 .as_ref()
                 .is_some_and(|pr| eval_pure_expr(&pr.expr, t.raw.as_bytes(), t.name(), TYPE_DIR));
-        if min_d == 0
+        if !plan.depth_first
+            && min_d == 0
             && !emit_if_match_ext(
                 t.raw.as_bytes(),
                 t.name(),
@@ -3031,6 +3292,21 @@ where
             )? {
                 return Ok(());
             }
+        }
+        if plan.depth_first
+            && min_d == 0
+            && !emit_if_match_ext(
+                t.raw.as_bytes(),
+                t.name(),
+                b"",
+                0,
+                TYPE_DIR,
+                true,
+                true,
+                Some(root_meta),
+            )?
+        {
+            return Ok(());
         }
     }
     Ok(())

@@ -177,8 +177,15 @@ fn gitconfig_has_custom_excludes(path: &Path) -> bool {
 }
 
 fn git_config_env_has_custom_excludes() -> bool {
-    if env::var_os("GIT_CONFIG_PARAMETERS").is_some_and(|v| !v.is_empty()) {
-        return true;
+    if let Some(params) = env::var_os("GIT_CONFIG_PARAMETERS")
+        && !params.is_empty()
+    {
+        let bytes = params.as_encoded_bytes();
+        if zenfind_core::simd::CaseFoldNeedle::new("excludesfile").matches(bytes)
+            || zenfind_core::simd::CaseFoldNeedle::new("include").matches(bytes)
+        {
+            return true;
+        }
     }
     let Some(raw) = env::var_os("GIT_CONFIG_COUNT") else {
         return false;
@@ -209,7 +216,7 @@ fn git_config_env_has_custom_excludes() -> bool {
     false
 }
 
-fn has_unusual_fd_config() -> bool {
+fn has_unusual_fd_config(ignore_vcs: bool) -> bool {
     #[cfg(target_os = "macos")]
     const SYS_GITCONFIGS: &[&str] = &[
         "/etc/gitconfig",
@@ -220,13 +227,17 @@ fn has_unusual_fd_config() -> bool {
     const SYS_GITCONFIGS: &[&str] = &["/etc/gitconfig", "/usr/local/etc/gitconfig"];
 
     let set = |k: &str| env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let home = set("HOME");
+    let home = set("HOME").or_else(super::listing::passwd_home_dir);
     let config = set("XDG_CONFIG_HOME").or_else(|| Some(home.as_ref()?.join(".config")));
     let apple_fd = cfg!(target_os = "macos")
         && set("XDG_CONFIG_HOME").is_none()
         && home
             .as_ref()
             .is_some_and(|h| h.join("Library/Application Support/fd/ignore").exists());
+    let fd_unusual = config.as_ref().is_none_or(|c| c.join("fd/ignore").exists()) || apple_fd;
+    if fd_unusual || !ignore_vcs {
+        return fd_unusual;
+    }
     let global_git_unusual = match set("GIT_CONFIG_GLOBAL") {
         Some(p) => gitconfig_has_custom_excludes(&p),
         None => {
@@ -245,11 +256,7 @@ fn has_unusual_fd_config() -> bool {
             || SYS_GITCONFIGS
                 .iter()
                 .any(|p| gitconfig_has_custom_excludes(Path::new(p))));
-    config.is_none_or(|c| c.join("fd/ignore").exists())
-        || apple_fd
-        || git_config_env_has_custom_excludes()
-        || global_git_unusual
-        || sys_git_unusual
+    git_config_env_has_custom_excludes() || global_git_unusual || sys_git_unusual
 }
 
 fn ancestors_have_fd_or_ignore(start: Option<&Path>) -> bool {
@@ -387,9 +394,10 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
             }
             if flags.skip_ignored {
                 let canon_path = Path::new(&t.canon);
-                if !canon_path.join(".git").exists()
-                    || ancestors_have_fd_or_ignore(lex_abs.parent())
-                    || ancestors_have_fd_or_ignore(canon_path.parent())
+                if (flags.ignore_vcs && flags.require_git && !canon_path.join(".git").exists())
+                    || (flags.ignore_parent
+                        && (ancestors_have_fd_or_ignore(lex_abs.parent())
+                            || ancestors_have_fd_or_ignore(canon_path.parent())))
                 {
                     return Err("symlink_in_root");
                 }
@@ -495,7 +503,7 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
     {
         return Err("complex_exclude");
     }
-    if flags.skip_ignored && has_unusual_fd_config() {
+    if flags.skip_ignored && has_unusual_fd_config(flags.ignore_vcs) {
         return Err("fd_config");
     }
     let rules = targets
@@ -505,8 +513,13 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
                 &t.canon,
                 &cwd,
                 &flags.excludes,
-                flags.skip_ignored,
-                flags.include_hidden,
+                crate::fd_rules::FdIgnoreOpts {
+                    read_ignore_files: flags.skip_ignored,
+                    ignore_parent: flags.ignore_parent,
+                    ignore_vcs: flags.ignore_vcs,
+                    require_git: flags.require_git,
+                    show_hidden: flags.include_hidden,
+                },
             )
         })
         .collect::<Result<Vec<_>, _>>()?;

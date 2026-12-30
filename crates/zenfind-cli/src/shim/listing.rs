@@ -388,6 +388,7 @@ pub(super) type StatProbe<'a> = (
     &'a dyn Fn(&Target, &[u8], bool) -> bool,
 );
 pub(super) type WalkPruned<'a> = &'a (dyn Fn(&[u8], &[u8], usize) -> bool + Sync);
+pub(super) type WalkKeepCanon<'a> = &'a (dyn Fn(&[u8], &[u8], u8) -> bool + Sync);
 
 pub(super) struct Listing<'a> {
     pub(super) targets: &'a [Target],
@@ -403,6 +404,7 @@ pub(super) struct Listing<'a> {
     /// Set when `-xdev` / `-mount` restricts each target walk to that target root's `st_dev`.
     pub(super) xdev: bool,
     walk_keep: &'a (dyn Fn(&[u8], u8) -> bool + Sync),
+    pub(super) walk_keep_canon: Option<WalkKeepCanon<'a>>,
     pub(super) walk_pruned: Option<WalkPruned<'a>>,
     pub(super) filtered: Vec<String>,
     pub(super) pruned: Vec<String>,
@@ -549,6 +551,7 @@ struct WalkCtx<'a> {
     skipped: &'a [String],
     xdev: bool,
     keep: &'a (dyn Fn(&[u8], u8) -> bool + Sync),
+    keep_canon: Option<WalkKeepCanon<'a>>,
     walk_pruned: Option<WalkPruned<'a>>,
     deadline: Instant,
     hit_cap: usize,
@@ -730,7 +733,7 @@ fn run_walk_worker<'scope, 'env: 'scope>(
                         is_root: false,
                     });
                 }
-                if want_push {
+                if want_push && ctx.keep_canon.is_none_or(|kc| kc(&path_buf, name, kind)) {
                     local_hits.push((path_buf.clone(), kind));
                 }
                 true
@@ -827,6 +830,7 @@ impl<'a> Listing<'a> {
             stat_probe: None,
             xdev: false,
             walk_keep,
+            walk_keep_canon: None,
             walk_pruned: None,
             filtered: Vec::new(),
             pruned: Vec::new(),
@@ -855,9 +859,19 @@ impl<'a> Listing<'a> {
 
     pub(super) fn run(
         &mut self,
+        judge: impl FnMut(&str, bool) -> Result<Verdict, &'static str>,
+        on_target: impl FnMut(&Target) -> Result<bool, Stop>,
+        f: impl FnMut(&Target, &[u8], bool, Option<u8>) -> Result<bool, Stop>,
+    ) -> Result<(), Stop> {
+        self.run_with_post(judge, on_target, f, |_| Ok(true))
+    }
+
+    pub(super) fn run_with_post(
+        &mut self,
         mut judge: impl FnMut(&str, bool) -> Result<Verdict, &'static str>,
         mut on_target: impl FnMut(&Target) -> Result<bool, Stop>,
         mut f: impl FnMut(&Target, &[u8], bool, Option<u8>) -> Result<bool, Stop>,
+        mut on_target_done: impl FnMut(&Target) -> Result<bool, Stop>,
     ) -> Result<(), Stop> {
         let mut left_out: Option<Vec<Vec<u8>>> = None;
         let pass_q = type_mask_query(self.type_mask);
@@ -900,17 +914,38 @@ impl<'a> Listing<'a> {
                 dirs.dedup_by(|b, a| b.starts_with(a));
                 dirs
             });
-            if !on_target(target)? {
-                return Ok(());
-            }
             let strip = with_slash(&target.canon);
-            let probe = self.stat_probe.and_then(|(calls, may_match)| {
+            let depths = self.min_depth.unwrap_or(0)..=self.max_depth.unwrap_or(usize::MAX);
+            let resp_total = resp.total_matches;
+            let mut chunks = Some(resp.chunks);
+            let mut walked_cands = 0usize;
+            if let Some((calls, may_match)) = self.stat_probe {
                 let budget = effective_stat_cap().saturating_sub(calls.get());
-                (resp.total_matches > budget as u64).then_some((budget, may_match))
-            });
-            let more = if let Some((budget, may_match)) = probe {
+                if self.walked.len() > budget
+                    || resp_total.saturating_add(self.walked.len() as u64) > budget as u64
+                {
+                    for (rel, kind) in walked_under(&self.walked, &strip) {
+                        if kind & wanted != 0
+                            && depths.contains(&(1 + memchr::memchr_iter(b'/', rel).count()))
+                            && may_match(target, rel, kind == TYPE_DIR)
+                        {
+                            walked_cands += 1;
+                            if walked_cands > budget {
+                                return Err(Stop::Source("stat_cap"));
+                            }
+                        }
+                    }
+                }
+            }
+            let held_resp = if let Some((calls, may_match)) = self.stat_probe
+                && resp_total.saturating_add(walked_cands as u64)
+                    > effective_stat_cap().saturating_sub(calls.get()) as u64
+            {
+                let budget = effective_stat_cap()
+                    .saturating_sub(calls.get())
+                    .saturating_sub(walked_cands);
                 let mut held: Vec<(Vec<u8>, bool)> = Vec::new();
-                each_path(resp.chunks, |path| {
+                each_path(chunks.take().unwrap(), |path| {
                     if let Some((rel, is_dir)) = listed_entry(path, &strip, left_out)
                         && may_match(target, rel, is_dir)
                     {
@@ -921,8 +956,34 @@ impl<'a> Listing<'a> {
                     }
                     Ok(true)
                 })?;
+                Some(held)
+            } else {
+                None
+            };
+            if !on_target(target)? {
+                return Ok(());
+            }
+            let mut walk_it = walked_under(&self.walked, &strip)
+                .filter(|(rel, kind)| {
+                    kind & wanted != 0
+                        && depths.contains(&(1 + memchr::memchr_iter(b'/', rel).count()))
+                })
+                .peekable();
+            let more = if let Some(held) = held_resp {
                 let mut more = true;
                 for (rel, is_dir) in &held {
+                    while let Some(&(w_rel, w_kind)) = walk_it.peek() {
+                        if w_rel > rel.as_slice() {
+                            break;
+                        }
+                        walk_it.next();
+                        if w_rel == rel.as_slice() {
+                            continue;
+                        }
+                        if !f(target, w_rel, w_kind == TYPE_DIR, Some(w_kind))? {
+                            return Ok(());
+                        }
+                    }
                     more = f(target, rel, *is_dir, None)?;
                     if !more {
                         break;
@@ -930,39 +991,35 @@ impl<'a> Listing<'a> {
                 }
                 more
             } else {
-                each_path(resp.chunks, |path| {
-                    listed_entry(path, &strip, left_out)
-                        .map_or(Ok(true), |(rel, is_dir)| f(target, rel, is_dir, None))
+                each_path(chunks.take().unwrap(), |path| {
+                    let Some((rel, is_dir)) = listed_entry(path, &strip, left_out) else {
+                        return Ok(true);
+                    };
+                    while let Some(&(w_rel, w_kind)) = walk_it.peek() {
+                        if w_rel > rel {
+                            break;
+                        }
+                        walk_it.next();
+                        if w_rel == rel {
+                            continue;
+                        }
+                        if !f(target, w_rel, w_kind == TYPE_DIR, Some(w_kind))? {
+                            return Ok(false);
+                        }
+                    }
+                    f(target, rel, is_dir, None)
                 })?
             };
             if !more {
                 return Ok(());
             }
-            let depths = self.min_depth.unwrap_or(0)..=self.max_depth.unwrap_or(usize::MAX);
-            if let Some((calls, may_match)) = self.stat_probe {
-                let budget = effective_stat_cap().saturating_sub(calls.get());
-                if self.walked.len() > budget {
-                    let mut cands = 0usize;
-                    for (rel, kind) in walked_under(&self.walked, &strip) {
-                        if kind & wanted != 0
-                            && depths.contains(&(1 + rel.iter().filter(|&&b| b == b'/').count()))
-                            && may_match(target, rel, kind == TYPE_DIR)
-                        {
-                            cands += 1;
-                            if cands > budget {
-                                return Err(Stop::Source("stat_cap"));
-                            }
-                        }
-                    }
-                }
-            }
-            for (rel, kind) in walked_under(&self.walked, &strip) {
-                if kind & wanted != 0
-                    && depths.contains(&(1 + rel.iter().filter(|&&b| b == b'/').count()))
-                    && !f(target, rel, kind == TYPE_DIR, Some(kind))?
-                {
+            for (w_rel, w_kind) in walk_it {
+                if !f(target, w_rel, w_kind == TYPE_DIR, Some(w_kind))? {
                     return Ok(());
                 }
+            }
+            if !on_target_done(target)? {
+                return Ok(());
             }
         }
         Ok(())
@@ -980,6 +1037,9 @@ impl<'a> Listing<'a> {
             std::collections::VecDeque::with_capacity(dirs.len().max(16));
         for dir in dirs {
             if (self.walk_keep)(base_name(dir.as_bytes()), TYPE_DIR)
+                && self
+                    .walk_keep_canon
+                    .is_none_or(|kc| kc(dir.as_bytes(), base_name(dir.as_bytes()), TYPE_DIR))
                 && !dirs
                     .iter()
                     .any(|anc| anc != dir && str_is_under_dir(dir, anc))
@@ -1060,6 +1120,7 @@ impl<'a> Listing<'a> {
             skipped: &all_skipped,
             xdev: self.xdev,
             keep: self.walk_keep,
+            keep_canon: self.walk_keep_canon,
             walk_pruned: self.walk_pruned,
             deadline,
             hit_cap,
@@ -1295,6 +1356,9 @@ impl<'a> Listing<'a> {
             if !to_walk.iter().any(|w| str_is_under_dir(s, w))
                 && fs::symlink_metadata(s).is_ok_and(|m| m.is_dir())
                 && (self.walk_keep)(base_name(s.as_bytes()), TYPE_DIR)
+                && self
+                    .walk_keep_canon
+                    .is_none_or(|kc| kc(s.as_bytes(), base_name(s.as_bytes()), TYPE_DIR))
             {
                 self.walked.push((s.as_bytes().to_vec(), TYPE_DIR));
             }
@@ -1596,6 +1660,36 @@ pub(super) fn lookup_gid_by_name_or_num(_spec: &str) -> Option<u32> {
 }
 
 #[cfg(unix)]
+pub(super) fn passwd_home_dir() -> Option<PathBuf> {
+    let uid = unsafe { libc::geteuid() };
+    let mut buf = vec![0u8; 1024];
+    while buf.len() <= 65_536 {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut res: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(uid, &mut pwd, buf.as_mut_ptr().cast(), buf.len(), &mut res)
+        };
+        if rc == 0 {
+            if res.is_null() || pwd.pw_dir.is_null() {
+                return None;
+            }
+            let bytes = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) }.to_bytes();
+            return (!bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(bytes)));
+        }
+        if rc != libc::ERANGE {
+            break;
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+    None
+}
+
+#[cfg(not(unix))]
+pub(super) fn passwd_home_dir() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(unix)]
 pub(super) fn uid_has_passwd_entry(uid: u32) -> bool {
     let mut buf = vec![0u8; 1024];
     while buf.len() <= 65_536 {
@@ -1774,6 +1868,33 @@ pub(super) fn subtract_local_days_ns(
     _days: u64,
     _preserve_isdst: bool,
 ) -> Option<i128> {
+    None
+}
+
+/// Local `00:00:00.000000000` at the start of tomorrow (`find -daystart`), or `None` if a DST gap skips midnight.
+#[cfg(unix)]
+pub(super) fn next_local_midnight_ns(start_ns: i128) -> Option<i128> {
+    ensure_tz_init();
+    let start_sec = start_ns.div_euclid(1_000_000_000) as i64;
+    #[allow(deprecated)]
+    let raw = start_sec as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&raw, &mut tm) }.is_null() {
+        return None;
+    }
+    let cur_days = days_from_civil(
+        i64::from(tm.tm_year) + 1900,
+        i64::from(tm.tm_mon) + 1,
+        i64::from(tm.tm_mday),
+    );
+    let (y2, m2, d2) = civil_from_days(cur_days.checked_add(1)?);
+    let y2_tm = i32::try_from(y2 - 1900).ok()?;
+    let ep = local_epoch((y2_tm, (m2 - 1) as i32, d2 as i32, 0, 0, 0))?;
+    Some(i128::from(ep) * 1_000_000_000)
+}
+
+#[cfg(not(unix))]
+pub(super) fn next_local_midnight_ns(_start_ns: i128) -> Option<i128> {
     None
 }
 

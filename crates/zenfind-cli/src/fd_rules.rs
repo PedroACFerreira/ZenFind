@@ -30,11 +30,32 @@ struct Frame {
     level: Option<Level>,
 }
 
+#[derive(Clone, Copy)]
+pub struct FdIgnoreOpts {
+    pub read_ignore_files: bool,
+    pub ignore_parent: bool,
+    pub ignore_vcs: bool,
+    pub require_git: bool,
+    pub show_hidden: bool,
+}
+
+impl FdIgnoreOpts {
+    #[cfg(test)]
+    pub const fn standard(read_ignore_files: bool, show_hidden: bool) -> Self {
+        Self {
+            read_ignore_files,
+            ignore_parent: true,
+            ignore_vcs: true,
+            require_git: true,
+            show_hidden,
+        }
+    }
+}
+
 pub struct FdRules {
     excludes: Override,
     global: Gitignore,
-    read_ignore_files: bool,
-    show_hidden: bool,
+    opts: FdIgnoreOpts,
     frames: Vec<Frame>,
     /// Frames up to the searched folder itself, which is never skipped.
     fixed: usize,
@@ -53,14 +74,13 @@ impl FdRules {
         target: &str,
         cwd: &Path,
         excludes: &[String],
-        read_ignore_files: bool,
-        show_hidden: bool,
+        opts: FdIgnoreOpts,
     ) -> Result<Self, &'static str> {
         let mut builder = OverrideBuilder::new(target);
         for ex in excludes {
             builder.add(&format!("!{ex}")).map_err(|_| "bad_exclude")?;
         }
-        let global = if read_ignore_files {
+        let global = if opts.read_ignore_files && opts.ignore_vcs {
             let g = GitignoreBuilder::new(cwd).build_global().0;
             // Anchored patterns in the global file only mean something below the working directory.
             if !g.is_empty() && !Path::new(target).starts_with(cwd) {
@@ -73,8 +93,7 @@ impl FdRules {
         let mut rules = Self {
             excludes: builder.build().map_err(|_| "bad_exclude")?,
             global,
-            read_ignore_files,
-            show_hidden,
+            opts,
             frames: Vec::new(),
             fixed: 0,
             with_rules: None,
@@ -83,9 +102,11 @@ impl FdRules {
             lazy_asked: false,
             unsure: false,
         };
-        let dirs: Vec<&Path> = Path::new(target).ancestors().collect();
+        let target_path = Path::new(target);
+        let dirs: Vec<&Path> = target_path.ancestors().collect();
         for dir in dirs.into_iter().rev() {
-            let level = rules.load(dir);
+            let skip_parent_files = !opts.ignore_parent && dir != target_path;
+            let level = rules.load_with_mode(dir, skip_parent_files);
             rules.frames.push(Frame {
                 dir: dir.as_os_str().as_bytes().to_vec(),
                 skipped: false,
@@ -110,7 +131,7 @@ impl FdRules {
 
     pub fn should_lazy_fetch_rules(&mut self, threshold: usize) -> bool {
         if !self.lazy_asked
-            && self.read_ignore_files
+            && self.opts.read_ignore_files
             && self.with_rules.is_none()
             && self.probed_dirs >= threshold
         {
@@ -192,70 +213,102 @@ impl FdRules {
             Match::Whitelist(_) => return false,
             Match::None => {}
         }
-        if self.read_ignore_files
+        if self.opts.read_ignore_files
             && let Some(ignored) = self.by_ignore_files(p, is_dir)
         {
             return ignored;
         }
         let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
-        !self.show_hidden && name.starts_with(b".") && name != b"." && name != b".."
+        !self.opts.show_hidden && name.starts_with(b".") && name != b"." && name != b".."
     }
 
     fn by_ignore_files(&self, p: &Path, is_dir: bool) -> Option<bool> {
         let levels = || self.frames.iter().rev().filter_map(|f| f.level.as_ref());
         let any_git = levels().any(|l| l.has_git);
         let mut found: [Option<bool>; 4] = [None; 4];
-        let mut in_repo = any_git;
+        let mut in_repo = any_git || !self.opts.require_git;
         for l in levels() {
             for (i, file) in l.files.iter().enumerate() {
-                if found[i].is_none() && (i < 2 || in_repo) {
+                let enabled = match i {
+                    0 | 1 => true,
+                    2 => self.opts.ignore_vcs && in_repo,
+                    _ => self.opts.ignore_vcs && any_git && in_repo,
+                };
+                if found[i].is_none() && enabled {
                     found[i] = verdict(file, p, is_dir);
                 }
             }
-            // Git rules of an outer repository do not reach into an inner one.
-            in_repo &= !l.has_git;
+            // Git rules of an outer repository do not reach into an inner one unless `--no-require-git` is set.
+            if self.opts.require_git {
+                in_repo &= !l.has_git;
+            }
         }
-        found
-            .into_iter()
-            .flatten()
-            .next()
-            .or_else(|| any_git.then(|| verdict(&self.global, p, is_dir)).flatten())
+        found.into_iter().flatten().next().or_else(|| {
+            (self.opts.ignore_vcs && (any_git || !self.opts.require_git))
+                .then(|| verdict(&self.global, p, is_dir))
+                .flatten()
+        })
     }
 
     fn load(&mut self, dir: &Path) -> Option<Level> {
-        if !self.read_ignore_files {
+        self.load_with_mode(dir, false)
+    }
+
+    fn load_with_mode(&mut self, dir: &Path, skip_files: bool) -> Option<Level> {
+        if !self.opts.read_ignore_files {
             return None;
         }
         let key = dir.as_os_str().as_bytes();
-        if let Some(cached) = self.loaded.get(key) {
+        if !skip_files && let Some(cached) = self.loaded.get(key) {
             return cached.clone();
         }
-        if self.with_rules.as_ref().is_some_and(|w| !w.contains(key)) {
+        if !skip_files && self.with_rules.as_ref().is_some_and(|w| !w.contains(key)) {
             return None;
         }
         self.probed_dirs += 1;
         let dot_git = match fs::symlink_metadata(dir.join(".git")) {
             Ok(m) if m.file_type().is_symlink() => {
-                self.unsure = true;
+                if self.opts.ignore_vcs {
+                    self.unsure = true;
+                }
                 None
             }
             Ok(m) => Some(m),
             Err(_) => None,
         };
-        let exclude = dot_git
-            .as_ref()
-            .and_then(|m| git_common_dir(dir, m.is_file(), &mut self.unsure))
-            .map(|d| d.join("info/exclude"));
-        let files = [
-            self.parse(dir, Some(dir.join(".fdignore"))),
-            self.parse(dir, Some(dir.join(".ignore"))),
-            self.parse(dir, Some(dir.join(".gitignore"))),
-            self.parse(dir, exclude),
-        ];
+        let files = if skip_files {
+            [
+                Gitignore::empty(),
+                Gitignore::empty(),
+                Gitignore::empty(),
+                Gitignore::empty(),
+            ]
+        } else {
+            let (gitignore, exclude) = if self.opts.ignore_vcs {
+                let ex = dot_git
+                    .as_ref()
+                    .and_then(|m| git_common_dir(dir, m.is_file(), &mut self.unsure))
+                    .map(|d| d.join("info/exclude"));
+                (
+                    self.parse(dir, Some(dir.join(".gitignore"))),
+                    self.parse(dir, ex),
+                )
+            } else {
+                (Gitignore::empty(), Gitignore::empty())
+            };
+            [
+                self.parse(dir, Some(dir.join(".fdignore"))),
+                self.parse(dir, Some(dir.join(".ignore"))),
+                gitignore,
+                exclude,
+            ]
+        };
         let has_git = dot_git.is_some() || dir.join(".jj").exists();
         let out =
             (has_git || files.iter().any(|f| !f.is_empty())).then_some(Level { files, has_git });
-        self.loaded.insert(key.to_vec(), out.clone());
+        if !skip_files {
+            self.loaded.insert(key.to_vec(), out.clone());
+        }
         out
     }
 
