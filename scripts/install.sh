@@ -664,8 +664,8 @@ if can_run_user_systemctl; then
     systemctl --user daemon-reload 2>/dev/null || true
     if systemctl --user is-active --quiet zenfindd-user.service 2>/dev/null; then
         systemctl --user restart zenfindd-user.service 2>/dev/null || true
-        for _ in $(seq 1 30); do
-            "${BIN_DIR}/zf" --status >/dev/null 2>&1 && break
+        for _ in $(seq 1 40); do
+            "${BIN_DIR}/zf" --status 2>/dev/null | grep -q 'daemon PID' && break
             sleep 0.1
         done
         echo "Restarted running zenfindd-user.service to pick up the upgraded binary."

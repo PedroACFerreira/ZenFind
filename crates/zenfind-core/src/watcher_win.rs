@@ -163,7 +163,7 @@ fn changes(root: &Path, raw: &[u8]) -> Vec<(PathBuf, u8)> {
     while let Some(rec) = raw.get(at..).filter(|r| r.len() >= 12) {
         let word = |i: usize| u32::from_le_bytes(rec[i..i + 4].try_into().unwrap());
         let (next, action, len) = (word(0) as usize, word(4), word(8) as usize);
-        let name: Vec<u16> = rec[12..(12 + len).min(rec.len())]
+        let name: Vec<u16> = rec[12..12usize.saturating_add(len).min(rec.len())]
             .as_chunks::<2>()
             .0
             .iter()
@@ -191,7 +191,10 @@ fn changes(root: &Path, raw: &[u8]) -> Vec<(PathBuf, u8)> {
         if next == 0 {
             break;
         }
-        at += next;
+        let Some(next_at) = at.checked_add(next) else {
+            break;
+        };
+        at = next_at;
     }
     out
 }

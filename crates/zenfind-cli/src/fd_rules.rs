@@ -368,7 +368,7 @@ pub(crate) fn read_safe_ignore_bytes(path: &Path, unsure: &mut bool) -> Option<V
         *unsure = true;
         return None;
     }
-    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
+    let mut buf = Vec::with_capacity(fmeta.len().min(64 * 1024) as usize);
     use std::io::Read;
     if f.take(MAX_IGNORE_BYTES + 1).read_to_end(&mut buf).is_err()
         || (buf.len() as u64) > MAX_IGNORE_BYTES

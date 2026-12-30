@@ -498,7 +498,7 @@ pub fn encode_image_file_as_png(path: &str) -> Result<Vec<u8>, String> {
         ));
     }
     if fmt == Some(ImageFormat::Png) {
-        let mut png = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+        let mut png = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
         file.take(MAX_IMAGE_FILE_BYTES + 1)
             .read_to_end(&mut png)
             .map_err(|e| format!("Failed reading PNG file: {e}"))?;
@@ -510,7 +510,7 @@ pub fn encode_image_file_as_png(path: &str) -> Result<Vec<u8>, String> {
 
     let rgba = decode_oriented_image_file(file, fmt)?.into_rgba8();
     let (ow, oh) = rgba.dimensions();
-    let mut out = Vec::with_capacity((ow as usize * oh as usize).min(4 * 1024 * 1024));
+    let mut out = Vec::with_capacity((ow as usize).saturating_mul(oh as usize).min(4 * 1024 * 1024));
     write_rgba_png(&mut out, rgba.as_raw(), ow, oh)
         .map_err(|e| format!("PNG encode failed: {e}"))?;
     Ok(out)
@@ -1338,7 +1338,7 @@ fn inspect_tar_stream<R: Read>(
             if cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            let want = (rem as usize).min(skip_buf.len());
+            let want = rem.min(skip_buf.len() as u64) as usize;
             let Ok(n) = read_up_to(r, &mut skip_buf[..want]) else {
                 return false;
             };
@@ -1576,9 +1576,9 @@ fn inspect_zip_central_dir(
         return None;
     }
     let cd_in_file = cd_size.min(total_bytes - cd_offset);
-    // Every entry takes at least 46 bytes, which bounds a made-up count.
-    total_entries = total_entries.min((cd_in_file / 46) as usize);
     let read_cd = cd_in_file.min(4 * 1024 * 1024) as usize;
+    // Every entry takes at least 46 bytes within the capped central-directory buffer.
+    total_entries = total_entries.min(read_cd / 46);
     file.seek(SeekFrom::Start(cd_offset)).ok()?;
     let mut cd = vec![0u8; read_cd];
     let n = read_up_to(file, &mut cd).ok()?;

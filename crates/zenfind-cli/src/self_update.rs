@@ -785,6 +785,16 @@ fn resolve_target_install_dir(force: bool) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("could not determine ZenFind install directory"))
 }
 
+fn wait_for_live_daemon() {
+    let sock = preferred_socket_path();
+    for _ in 0..30 {
+        if query_daemon_status(&sock, Duration::from_millis(200)).is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn restart_daemon_if_needed(zf_bin: &Path, was_live_before: bool) {
     #[cfg(target_os = "linux")]
     if Command::new("systemctl")
@@ -795,6 +805,7 @@ fn restart_daemon_if_needed(zf_bin: &Path, was_live_before: bool) {
         let _ = Command::new("systemctl")
             .args(["--user", "restart", "zenfindd-user.service"])
             .status();
+        wait_for_live_daemon();
         return;
     }
 
@@ -815,6 +826,7 @@ fn restart_daemon_if_needed(zf_bin: &Path, was_live_before: bool) {
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
                     .status();
+                wait_for_live_daemon();
                 return;
             }
         }
@@ -831,6 +843,7 @@ fn restart_daemon_if_needed(zf_bin: &Path, was_live_before: bool) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        wait_for_live_daemon();
     }
 }
 
