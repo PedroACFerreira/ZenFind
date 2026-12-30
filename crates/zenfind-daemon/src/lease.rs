@@ -124,7 +124,7 @@ pub(crate) struct ZeroQueryUpkeep {
 
 #[inline]
 pub(crate) fn effective_reconcile_due(upkeep: ZeroQueryUpkeep, reconcile_ready: bool) -> bool {
-    upkeep.reconcile_due || (upkeep.periodic_candidate && reconcile_ready)
+    reconcile_ready && (upkeep.reconcile_due || upkeep.periodic_candidate)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -378,10 +378,14 @@ pub(crate) fn evaluate_periodic_upkeep(
     const BTRFS_CLEAN_TTL: Duration = Duration::from_secs(60);
 
     let base = live.snapshot_base();
-    let live_dirty = live.dirty_roots(&[]);
+    let mut live_dirty: Option<Vec<PathBuf>> = None;
     let mut memo_dev: Vec<(u64, u64, bool)> = Vec::new();
     let mut check_btrfs_clean = |r: &RootMeta, p: &Path| -> bool {
-        if r.btrfs_transid == 0 || live_dirty.iter().any(|d| d == p) {
+        if r.btrfs_transid == 0 {
+            return false;
+        }
+        let dirty_list = live_dirty.get_or_insert_with(|| live.dirty_roots(&[]));
+        if dirty_list.iter().any(|d| d == p) {
             return false;
         }
         if r.dev_id != 0
@@ -1105,6 +1109,8 @@ mod tests {
         );
         assert!(u_wake.compact_due && u_wake.reconcile_due && u_wake.periodic_candidate);
         assert!(!effective_reconcile_due(u0, true));
+        assert!(!effective_reconcile_due(u_6h, false));
+        assert!(effective_reconcile_due(u_6h, true));
         assert!(effective_reconcile_due(u_wake, true));
     }
 

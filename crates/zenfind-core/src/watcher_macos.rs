@@ -286,7 +286,7 @@ impl Watch {
                     if target.stop.load(Ordering::Acquire) {
                         break;
                     }
-                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 3600.0, 1);
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2.0, 1);
                 }
 
                 FSEventStreamStop(stream);
@@ -337,17 +337,24 @@ impl ChangeSource for Watch {
                 return false;
             }
             let ticket = target.flush_req.fetch_add(1, Ordering::AcqRel) + 1;
-            CFRunLoopSourceSignal(self.wake_src);
-            CFRunLoopWakeUp(self.run_loop);
-            let done = target.flush_done.lock().unwrap();
-            let (done, _) = target
-                .flush_cv
-                .wait_timeout_while(done, Duration::from_secs(2), |d| {
-                    *d < ticket
-                        && !target.stop.load(Ordering::Acquire)
-                        && target.healthy.load(Ordering::Acquire)
-                })
-                .unwrap();
+            let dl = Instant::now() + Duration::from_secs(2);
+            let mut done = target.flush_done.lock().unwrap();
+            while *done < ticket
+                && !target.stop.load(Ordering::Acquire)
+                && target.healthy.load(Ordering::Acquire)
+            {
+                CFRunLoopSourceSignal(self.wake_src);
+                CFRunLoopWakeUp(self.run_loop);
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_done, _) = target
+                    .flush_cv
+                    .wait_timeout(done, rem.min(Duration::from_millis(50)))
+                    .unwrap();
+                done = next_done;
+            }
             *done >= ticket
                 && target.healthy.load(Ordering::Acquire)
                 && target.feed.queue.lock().unwrap().is_some()
