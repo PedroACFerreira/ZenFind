@@ -9,7 +9,7 @@ use crate::fd_engine::{FdMode, TYPE_DIR, TYPE_FILE, TYPE_SYMLINK, parse_fd_flags
 use crate::fd_rules::{FdIgnoreOpts, FdRules};
 use zenfind_core::paths::canonicalize;
 
-use super::fd::{parse_fd_args, should_prune_hidden_dirs};
+use super::fd::{ignore_file_has_active_rules, parse_fd_args, should_prune_hidden_dirs};
 use super::find::{
     FindExpr, PermOp, StatPred, is_alike_in_bsd_find, parse_find_args, parse_newermt_ns,
     parse_perm_spec, parse_printf_fmt, value_inside,
@@ -520,4 +520,20 @@ fn plocate_parser_covers_common_agent_flags() {
     assert_eq!(parse_newermt_ns("-1h", ref_ns), None);
     assert_eq!(parse_newermt_ns("2h ago", ref_ns), None);
     assert_eq!(parse_newermt_ns("-1d", ref_ns), None);
+
+    // Empty or comment-only global/ancestor ignore files do not disable fd acceleration:
+    let tmp = env::temp_dir().join(format!("zf_test_ig_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let comment_only = tmp.join("ignore_comments");
+    fs::write(
+        &comment_only,
+        "# Global ignore template\n   \n\r\n# another comment\n",
+    )
+    .unwrap();
+    assert!(!ignore_file_has_active_rules(&comment_only));
+    let active_rule = tmp.join("ignore_active");
+    fs::write(&active_rule, "# Header\n*.bak\n").unwrap();
+    assert!(ignore_file_has_active_rules(&active_rule));
+    let _ = fs::remove_dir_all(&tmp);
 }

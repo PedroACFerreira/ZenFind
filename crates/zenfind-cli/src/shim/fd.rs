@@ -216,6 +216,22 @@ fn git_config_env_has_custom_excludes() -> bool {
     false
 }
 
+pub(super) fn ignore_file_has_active_rules(path: &Path) -> bool {
+    let Ok(md) = fs::metadata(path) else {
+        return false;
+    };
+    if !md.is_file() || md.len() > 65_536 {
+        return true;
+    }
+    let Ok(buf) = fs::read(path) else {
+        return true;
+    };
+    buf.split(|&b| b == b'\n').any(|raw| {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        !line.trim_ascii().is_empty() && !line.starts_with(b"#")
+    })
+}
+
 fn has_unusual_fd_config(ignore_vcs: bool) -> bool {
     #[cfg(target_os = "macos")]
     const SYS_GITCONFIGS: &[&str] = &[
@@ -231,10 +247,13 @@ fn has_unusual_fd_config(ignore_vcs: bool) -> bool {
     let config = set("XDG_CONFIG_HOME").or_else(|| Some(home.as_ref()?.join(".config")));
     let apple_fd = cfg!(target_os = "macos")
         && set("XDG_CONFIG_HOME").is_none()
-        && home
-            .as_ref()
-            .is_some_and(|h| h.join("Library/Application Support/fd/ignore").exists());
-    let fd_unusual = config.as_ref().is_none_or(|c| c.join("fd/ignore").exists()) || apple_fd;
+        && home.as_ref().is_some_and(|h| {
+            ignore_file_has_active_rules(&h.join("Library/Application Support/fd/ignore"))
+        });
+    let fd_unusual = config
+        .as_ref()
+        .is_none_or(|c| ignore_file_has_active_rules(&c.join("fd/ignore")))
+        || apple_fd;
     if fd_unusual || !ignore_vcs {
         return fd_unusual;
     }
@@ -244,7 +263,7 @@ fn has_unusual_fd_config(ignore_vcs: bool) -> bool {
             home.as_ref()
                 .is_some_and(|h| gitconfig_has_custom_excludes(&h.join(".gitconfig")))
                 || config.as_ref().is_some_and(|c| {
-                    c.join("git/ignore").exists()
+                    ignore_file_has_active_rules(&c.join("git/ignore"))
                         || gitconfig_has_custom_excludes(&c.join("git/config"))
                 })
         }
@@ -262,7 +281,9 @@ fn has_unusual_fd_config(ignore_vcs: bool) -> bool {
 fn ancestors_have_fd_or_ignore(start: Option<&Path>) -> bool {
     let mut cur = start;
     while let Some(dir) = cur {
-        if dir.join(".fdignore").exists() || dir.join(".ignore").exists() {
+        if ignore_file_has_active_rules(&dir.join(".fdignore"))
+            || ignore_file_has_active_rules(&dir.join(".ignore"))
+        {
             return true;
         }
         cur = dir.parent();
