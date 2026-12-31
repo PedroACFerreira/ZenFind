@@ -77,12 +77,14 @@ fn parse_bool_flag(raw: &str) -> Option<bool> {
     }
 }
 
-/// Fast cached check whether local telemetry is enabled (`ZENFIND_TELEMETRY` overrides `~/.config/zenfind/telemetry`).
+/// Fast cached check whether local telemetry is enabled (`ZENFIND_TELEMETRY` / `ZF_TELEMETRY` override `~/.config/zenfind/telemetry`).
 pub fn is_telemetry_enabled() -> bool {
-    if let Ok(v) = env::var("ZENFIND_TELEMETRY")
-        && let Some(b) = parse_bool_flag(&v)
-    {
-        return b;
+    for key in ["ZENFIND_TELEMETRY", "ZF_TELEMETRY"] {
+        if let Ok(v) = env::var(key)
+            && let Some(b) = parse_bool_flag(&v)
+        {
+            return b;
+        }
     }
     static FILE_ENABLED: OnceLock<bool> = OnceLock::new();
     *FILE_ENABLED.get_or_init(|| {

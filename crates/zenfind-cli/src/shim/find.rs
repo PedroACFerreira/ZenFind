@@ -297,6 +297,7 @@ pub(super) enum PrintfKind {
     Path,
     File,
     Head,
+    StartPoint,
     RelPath,
     Depth,
     Size,
@@ -312,6 +313,7 @@ pub(super) enum PrintfKind {
     GroupName,
     GidNum,
     TypeChar,
+    TargetTypeChar,
     LinkTarget,
     Time(TimeField, PrintfTimeFmt),
 }
@@ -337,6 +339,7 @@ impl PrintfItem {
                     kind: PrintfKind::Path
                         | PrintfKind::File
                         | PrintfKind::Head
+                        | PrintfKind::StartPoint
                         | PrintfKind::RelPath
                         | PrintfKind::Depth,
                     ..
@@ -359,6 +362,7 @@ impl PrintfItem {
 pub(super) enum FindAction {
     Print { print0: bool },
     Printf(Vec<PrintfItem>),
+    PrintfBranches(Vec<(FindExpr, Option<Vec<PrintfItem>>)>),
     Quit,
 }
 
@@ -395,7 +399,14 @@ impl FindPlan {
     }
 
     fn printf_needs_stat(&self) -> bool {
-        matches!(&self.action, FindAction::Printf(items) if items.iter().any(PrintfItem::needs_stat))
+        match &self.action {
+            FindAction::Printf(items) => items.iter().any(PrintfItem::needs_stat),
+            FindAction::PrintfBranches(arms) => arms
+                .iter()
+                .filter_map(|(_, opt)| opt.as_ref())
+                .any(|items| items.iter().any(PrintfItem::needs_stat)),
+            _ => false,
+        }
     }
 
     pub(super) fn needs_hold_flush(&self) -> bool {
@@ -767,6 +778,7 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                     b'p' => PrintfKind::Path,
                     b'f' => PrintfKind::File,
                     b'h' => PrintfKind::Head,
+                    b'H' => PrintfKind::StartPoint,
                     b'P' => PrintfKind::RelPath,
                     b'd' => PrintfKind::Depth,
                     b's' => PrintfKind::Size,
@@ -782,6 +794,7 @@ pub(super) fn parse_printf_fmt(fmt: &str) -> Result<Vec<PrintfItem>, &'static st
                     b'g' => PrintfKind::GroupName,
                     b'G' => PrintfKind::GidNum,
                     b'y' => PrintfKind::TypeChar,
+                    b'Y' => PrintfKind::TargetTypeChar,
                     b'l' => PrintfKind::LinkTarget,
                     _ => return Err(BAD),
                 };
@@ -1210,20 +1223,38 @@ pub(super) fn parse_find_args(
         (None, action)
     } else {
         if branches.iter().any(|b| matches!(b.act, Act::Printf { .. })) {
-            let mut fmts = branches.iter().filter_map(|b| match b.act {
-                Act::Printf { fmt, .. } => Some(fmt),
-                _ => None,
-            });
-            let fmt = fmts.next().ok_or("unsupported_predicate:-printf")?;
             if branches.iter().any(quits)
                 || branches
                     .iter()
                     .any(|b| matches!(b.act, Act::Print { .. } | Act::Prune))
-                || fmts.any(|f| f != fmt)
             {
                 return Err("unsupported_predicate:-printf");
             }
-            let items = parse_printf_fmt(fmt)?;
+            let has_double_slash_root = raw_roots.iter().any(|r| r.contains("//"));
+            let mut arms = Vec::with_capacity(branches.len());
+            let mut first_fmt: Option<&str> = None;
+            let mut all_same_fmt = true;
+            for (b, pred) in branches.iter().zip(parsed_preds.iter().cloned()) {
+                match b.act {
+                    Act::Printf { fmt, .. } => {
+                        if let Some(prev) = first_fmt {
+                            if prev != fmt {
+                                all_same_fmt = false;
+                            }
+                        } else {
+                            first_fmt = Some(fmt);
+                        }
+                        let items = parse_printf_fmt(fmt)?;
+                        if has_double_slash_root && items.iter().any(PrintfItem::uses_raw_slashes) {
+                            return Err("unsupported_predicate:-printf");
+                        }
+                        arms.push((pred, Some(items)));
+                    }
+                    Act::Test => arms.push((pred, None)),
+                    _ => return Err("unsupported_predicate:-printf"),
+                }
+            }
+            let fmt = first_fmt.ok_or("unsupported_predicate:-printf")?;
             for (b, test) in branches.iter().zip(parsed_preds).rev() {
                 expr = match (b.act, expr) {
                     (Act::Printf { .. }, rest) => make_or(test, rest),
@@ -1231,7 +1262,12 @@ pub(super) fn parse_find_args(
                     (_, rest) => make_and(FindExpr::Not(Box::new(test)), rest),
                 };
             }
-            (None, FindAction::Printf(items))
+            let act = if all_same_fmt {
+                FindAction::Printf(parse_printf_fmt(fmt)?)
+            } else {
+                FindAction::PrintfBranches(arms)
+            };
+            (None, act)
         } else {
             let mut ends = branches.iter().filter_map(|b| match b.act {
                 Act::Print { print0, .. } => Some(print0),
@@ -2345,6 +2381,7 @@ fn write_printf_text_field(
 fn render_printf_into(
     items: &[PrintfItem],
     ctx: &mut CandCtx<'_>,
+    start_point: &[u8],
     rel: &[u8],
     depth: usize,
     tty_guard: bool,
@@ -2388,6 +2425,9 @@ fn render_printf_into(
         // Writing to a `Vec` cannot fail.
         let _ = match kind {
             PrintfKind::Path => write_printf_text_field(path, tty_guard, out_sent, buf)?,
+            PrintfKind::StartPoint => {
+                write_printf_text_field(start_point, tty_guard, out_sent, buf)?
+            }
             PrintfKind::File | PrintfKind::Head => {
                 let end = path.iter().rposition(|&b| b != b'/').map_or(0, |k| k + 1);
                 let slash = path[..end].iter().rposition(|&b| b == b'/');
@@ -2429,6 +2469,30 @@ fn render_printf_into(
             }
             PrintfKind::GidNum => write!(buf, "{}", ctx.lmeta()?.gid()),
             PrintfKind::TypeChar => buf.write_all(&[type_char(ctx.lmeta()?.file_type())]),
+            PrintfKind::TargetTypeChar => {
+                let lm = ctx.lmeta()?;
+                let ch = if !lm.file_type().is_symlink() {
+                    type_char(lm.file_type())
+                } else {
+                    ctx.bump_stat()?;
+                    let p = Path::new(OsStr::from_bytes(ctx.path));
+                    match fs::metadata(p) {
+                        Ok(tm) => type_char(tm.file_type()),
+                        Err(e) if is_broken_or_loop_link_err(&e) => {
+                            #[cfg(unix)]
+                            let is_loop = e.raw_os_error() == Some(libc::ELOOP);
+                            #[cfg(not(unix))]
+                            let is_loop = false;
+                            if is_loop { b'L' } else { b'N' }
+                        }
+                        Err(_) if !out_sent => {
+                            return Err(Stop::Source("printf_target_stat").into());
+                        }
+                        Err(_) => b'?',
+                    }
+                };
+                buf.write_all(&[ch])
+            }
             PrintfKind::LinkTarget => {
                 let link = ctx.read_link_bytes()?.unwrap_or(b"");
                 write_printf_text_field(link, tty_guard, out_sent, buf)?
@@ -2655,6 +2719,12 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     let stat_calls = std::cell::Cell::new(0usize);
     let out = RefCell::new(sink);
     let printf_buf = RefCell::new(Vec::<u8>::with_capacity(256));
+    let cur_start = RefCell::new(Vec::<u8>::with_capacity(64));
+    let set_start = |raw: &str| {
+        let mut s = cur_start.borrow_mut();
+        s.clear();
+        s.extend_from_slice(raw.as_bytes());
+    };
     let uid_cache: RefCell<HashMap<u32, Vec<u8>>> = RefCell::new(HashMap::new());
     let gid_cache: RefCell<HashMap<u32, Vec<u8>>> = RefCell::new(HashMap::new());
     let known_uids: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
@@ -2670,27 +2740,46 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     let min_d = plan.min_depth.unwrap_or(0);
     let prog = argv0.to_string_lossy();
 
+    let emit_printf = |items: &[PrintfItem],
+                       ctx: &mut CandCtx<'_>,
+                       rel: &[u8],
+                       depth: usize|
+     -> Result<(), EvalErr> {
+        let (tty_guard, out_sent) = {
+            let s = out.borrow();
+            (s.is_tty_guarded(), s.has_sent())
+        };
+        let mut pbuf = printf_buf.borrow_mut();
+        let start_pt = cur_start.borrow();
+        render_printf_into(
+            items,
+            ctx,
+            &start_pt,
+            rel,
+            depth,
+            tty_guard,
+            out_sent,
+            &mut uid_cache.borrow_mut(),
+            &mut gid_cache.borrow_mut(),
+            &mut pbuf,
+        )?;
+        out.borrow_mut().raw_formatted(&pbuf)?;
+        Ok(())
+    };
+
     let emit = |ctx: &mut CandCtx<'_>, rel: &[u8], depth: usize| -> Result<bool, EvalErr> {
         match &plan.action {
             FindAction::Print { .. } => out.borrow_mut().line(&[ctx.path])?,
-            FindAction::Printf(items) => {
-                let (tty_guard, out_sent) = {
-                    let s = out.borrow();
-                    (s.is_tty_guarded(), s.has_sent())
-                };
-                let mut pbuf = printf_buf.borrow_mut();
-                render_printf_into(
-                    items,
-                    ctx,
-                    rel,
-                    depth,
-                    tty_guard,
-                    out_sent,
-                    &mut uid_cache.borrow_mut(),
-                    &mut gid_cache.borrow_mut(),
-                    &mut pbuf,
-                )?;
-                out.borrow_mut().raw_formatted(&pbuf)?;
+            FindAction::Printf(items) => emit_printf(items, ctx, rel, depth)?,
+            FindAction::PrintfBranches(arms) => {
+                for (arm_expr, arm_items) in arms {
+                    if eval_find_expr(arm_expr, ctx, non_dir_bits)? {
+                        if let Some(items) = arm_items {
+                            emit_printf(items, ctx, rel, depth)?;
+                        }
+                        break;
+                    }
+                }
             }
             FindAction::Quit => {}
         }
@@ -2763,6 +2852,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     if plan.max_depth == Some(0) || plan.targets.iter().all(|t| t.root_kind != TYPE_DIR) {
         let mut res = Ok(());
         for t in plan.targets.iter().filter(|_| min_d == 0) {
+            set_start(&t.raw);
             match emit_if_match(t.raw.as_bytes(), t.name(), b"", 0, t.root_kind, true) {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -2783,7 +2873,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     }
 
     if plan.follow_all_links {
-        let res = run_find_follow_links(plan, min_d, &stat_calls, &emit_if_match_ext);
+        let res = run_find_follow_links(plan, min_d, &stat_calls, &set_start, &emit_if_match_ext);
         if matches!(res, Ok(()) | Err(Stop::Pipe)) {
             emit_perm_zero_warnings(&prog, &plan.perm_zero_warnings);
             out.borrow_mut().telem_mode = "direct_walk";
@@ -3062,6 +3152,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     let run_res = listing.run_with_post(
         judge,
         |t| {
+            set_start(&t.raw);
             dir_stack.borrow_mut().clear();
             if t.root_kind != TYPE_DIR {
                 cur_root_pruned.set(false);
@@ -3141,13 +3232,15 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
     Ok(i32::from(!denied.is_empty()))
 }
 
-fn run_find_follow_links<F>(
+fn run_find_follow_links<S, F>(
     plan: &FindPlan,
     min_d: usize,
     stat_calls: &std::cell::Cell<usize>,
+    set_start: &S,
     emit_if_match_ext: &F,
 ) -> Result<(), Stop>
 where
+    S: Fn(&str),
     F: Fn(&[u8], &[u8], &[u8], usize, u8, bool, bool, Option<fs::Metadata>) -> Result<bool, Stop>,
 {
     #[allow(clippy::too_many_arguments)]
@@ -3314,6 +3407,7 @@ where
     let mut printed_buf = Vec::with_capacity(512);
     let mut ancestors = Vec::with_capacity(32);
     for t in &plan.targets {
+        set_start(&t.raw);
         if t.root_kind != TYPE_DIR {
             if min_d == 0
                 && !emit_if_match_ext(

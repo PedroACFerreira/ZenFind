@@ -475,4 +475,13 @@ fn plocate_parser_covers_common_agent_flags() {
         Some("\\*Cargo\\.toml")
     );
     assert!(posix_to_rust_regex("[[=a=]]", true).is_none());
+
+    assert!(parse_printf_fmt("%H|%p|%f|%y|%Y\\n").is_ok());
+    assert!(
+        parse_find_args(
+            &os_words(". ( -name *.rs -printf RS:%f\\n ) -o ( -name *.toml -printf TOML:%f\\n )"),
+            0,
+        )
+        .is_ok()
+    );
 }
