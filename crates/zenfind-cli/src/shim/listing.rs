@@ -365,7 +365,16 @@ const DAEMON_ASK_BUDGET_UMBRELLA: Duration = Duration::from_millis(if cfg!(debug
     300
 });
 const SHIM_TOTAL_BUDGET: Duration = Duration::from_millis(3_000);
-const DIRECT_WALK_ENTRY_CAP: usize = 500_000;
+const DIRECT_WALK_HIT_CAP: usize = if cfg!(target_pointer_width = "64") {
+    2_000_000
+} else {
+    500_000
+};
+const DIRECT_WALK_SCANNED_CAP: usize = if cfg!(target_pointer_width = "64") {
+    8_000_000
+} else {
+    2_000_000
+};
 
 fn empty_raw_stream() -> RawStream<'static> {
     RawStream {
@@ -679,7 +688,7 @@ fn run_walk_worker<'scope, 'env: 'scope>(
         if Instant::now() > ctx.deadline {
             step_err = Some("busy_unwatched_folder");
         } else if ctx.scanned_total.load(std::sync::atomic::Ordering::Relaxed)
-            > DIRECT_WALK_ENTRY_CAP
+            > DIRECT_WALK_SCANNED_CAP
         {
             step_err = Some("walk_cap");
         } else if !(ctx.xdev
@@ -700,7 +709,7 @@ fn run_walk_worker<'scope, 'env: 'scope>(
                         .scanned_total
                         .fetch_add(4096, std::sync::atomic::Ordering::Relaxed)
                         + 4096
-                        > DIRECT_WALK_ENTRY_CAP
+                        > DIRECT_WALK_SCANNED_CAP
                     {
                         step_err = Some("walk_cap");
                         return false;
@@ -743,7 +752,7 @@ fn run_walk_worker<'scope, 'env: 'scope>(
                     .scanned_total
                     .fetch_add(seen & 4095, std::sync::atomic::Ordering::Relaxed)
                     + (seen & 4095)
-                    > DIRECT_WALK_ENTRY_CAP
+                    > DIRECT_WALK_SCANNED_CAP
             {
                 step_err = Some("walk_cap");
             }
@@ -1104,11 +1113,11 @@ impl<'a> Listing<'a> {
             .stat_cap_budget()
             .filter(|_| self.min_depth.unwrap_or(0) <= 1)
         {
-            Some(budget) if (budget as usize) <= DIRECT_WALK_ENTRY_CAP => {
+            Some(budget) if (budget as usize) <= DIRECT_WALK_HIT_CAP => {
                 ((budget as usize).saturating_sub(existing_hits), "stat_cap")
             }
             _ => (
-                DIRECT_WALK_ENTRY_CAP.saturating_sub(existing_hits),
+                DIRECT_WALK_HIT_CAP.saturating_sub(existing_hits),
                 "walk_cap",
             ),
         };
@@ -1146,7 +1155,7 @@ impl<'a> Listing<'a> {
             return Err(err);
         }
         self.walked.extend(st.hits);
-        if self.walked.len() > DIRECT_WALK_ENTRY_CAP {
+        if self.walked.len() > DIRECT_WALK_HIT_CAP {
             return Err("walk_cap");
         }
         if self.min_depth.unwrap_or(0) <= 1

@@ -853,38 +853,53 @@ fn search(plan: &FdPlan) -> Result<i32, String> {
     };
 
     if flags.quiet || (!flags.json && !flags.jsonl && !flags.list_details) {
+        let client_t0 = std::time::Instant::now();
         let resp = query_raw_paths_or_local(&query, modes, &opts).map_err(index_err)?;
         let tag = resp.mode("daemon_paths", "offline_paths");
-        record_event("zfd", tag, resp.elapsed_us, resp.total_matches);
+        let record_done = |daemon_us: u64, total_matches: u64| {
+            let wall_us = (client_t0.elapsed().as_micros() as u64).max(daemon_us);
+            record_event("zfd", tag, wall_us, total_matches);
+        };
         if resp.total_matches == 0 && warn_if_unindexed("zfd", &plan.dirs) {
+            record_done(resp.elapsed_us, resp.total_matches);
             return Ok(1);
         }
         if flags.quiet {
+            record_done(resp.elapsed_us, resp.total_matches);
             return Ok(i32::from(resp.total_matches == 0));
         }
         if flags.count_only {
             write_line_safe(&resp.total_matches.to_string()).map_err(write_err)?;
+            record_done(resp.elapsed_us, resp.total_matches);
             return Ok(0);
         }
         let strip = plan.strip_prefix.as_deref().map(str::as_bytes);
         let done = write_raw_paths(resp.chunks, strip, flags.print0).map_err(write_err)?;
+        record_done(resp.elapsed_us, resp.total_matches);
         return finish(done, resp.count as u64, resp.total_matches);
     }
 
+    let client_t0 = std::time::Instant::now();
     let resp = query_raw_hits_or_local(&query, modes, &opts)
         .map_err(|e| format!("cannot open index: {e} (run `zf --reindex`)"))?;
     let total = resp.total_matches;
+    let daemon_us = resp.elapsed_us;
+    let tag = resp.mode("daemon_query", "offline_query");
     if total == 0 && warn_if_unindexed("zfd", &plan.dirs) {
+        let wall_us = (client_t0.elapsed().as_micros() as u64).max(daemon_us);
+        record_event("zfd", tag, wall_us, total);
         return Ok(1);
     }
-    let tag = resp.mode("daemon_query", "offline_query");
-    record_event("zfd", tag, resp.elapsed_us, total);
     if flags.json {
         crate::common::write_streaming_json(resp).map_err(write_err)?;
+        let wall_us = (client_t0.elapsed().as_micros() as u64).max(daemon_us);
+        record_event("zfd", tag, wall_us, total);
         return Ok(0);
     }
     let (shown, strip) = (resp.count as u64, plan.strip_prefix.as_deref());
     let ok = write_rich_hits(resp.chunks, strip, flags.jsonl, false).map_err(write_err)?;
+    let wall_us = (client_t0.elapsed().as_micros() as u64).max(daemon_us);
+    record_event("zfd", tag, wall_us, total);
     finish(ok, shown, total)
 }
 

@@ -792,19 +792,54 @@ fn read_u32_le(stream: &mut IpcStream, deadline: Option<std::time::Instant>) -> 
 /// Next chunk of a `0x02` stream, or `None` at its `0u32` terminator.
 fn read_stream_chunk(stream: &mut IpcStream) -> io::Result<Option<Vec<u8>>> {
     let len = read_u32_le(stream, None)?;
+    if len == 0 {
+        return Ok(None);
+    }
     if len > 16 * 1024 * 1024 {
         return Err(invalid_data("invalid raw paths stream chunk size"));
     }
-    // Read straight into fresh memory: zeroing it first would write every page twice.
-    let mut data = Vec::with_capacity(len);
-    stream.take(len as u64).read_to_end(&mut data)?;
-    if data.len() < len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "path stream cut short",
-        ));
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut data: Vec<u8> = Vec::with_capacity(len);
+        let ptr = data.as_mut_ptr();
+        let mut filled = 0usize;
+        while filled < len {
+            // SAFETY: `ptr` comes from `Vec::with_capacity(len)` and `filled < len`, so
+            // `ptr.add(filled)` is valid for `len - filled` writable bytes via `libc::read`.
+            let rc = unsafe { libc::read(fd, ptr.add(filled).cast(), len - filled) };
+            if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "path stream cut short",
+                ));
+            }
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            filled += (rc as usize).min(len - filled);
+        }
+        // SAFETY: all `0..len` bytes were initialized by kernel `read` calls above.
+        unsafe { data.set_len(len) };
+        Ok(Some(data))
     }
-    Ok((len > 0).then_some(data))
+    #[cfg(not(unix))]
+    {
+        let mut data = vec![0u8; len];
+        stream.read_exact(&mut data).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "path stream cut short")
+            } else {
+                e
+            }
+        })?;
+        Ok(Some(data))
+    }
 }
 
 /// A binary answer that starts with one of `tags`, or else the JSON one that came instead: an error, or
@@ -2019,5 +2054,33 @@ mod tests {
         assert_eq!((stream.total_matches, stream.count), (2, 2));
         let chunks: Vec<Vec<u8>> = stream.chunks.map(Result::unwrap).collect();
         assert_eq!(chunks, vec![b"a/x.rs\0b/z\0\0".to_vec()]);
+    }
+
+    #[test]
+    fn read_stream_chunk_handles_multi_chunk_and_truncated_eof() {
+        let (mut tx, mut rx) = pair();
+        let writer = std::thread::spawn(move || {
+            let c1 = b"alpha/one.rs\0beta/two.rs\0";
+            let c2 = vec![b'x'; 131_072];
+            tx.write_all(&(c1.len() as u32).to_le_bytes()).unwrap();
+            tx.write_all(&c1[..5]).unwrap();
+            tx.write_all(&c1[5..]).unwrap();
+            tx.write_all(&(c2.len() as u32).to_le_bytes()).unwrap();
+            tx.write_all(&c2).unwrap();
+            tx.write_all(&0u32.to_le_bytes()).unwrap();
+            tx.write_all(&10u32.to_le_bytes()).unwrap();
+            tx.write_all(b"short").unwrap();
+        });
+        assert_eq!(
+            read_stream_chunk(&mut rx).unwrap().unwrap(),
+            b"alpha/one.rs\0beta/two.rs\0"
+        );
+        assert_eq!(read_stream_chunk(&mut rx).unwrap().unwrap().len(), 131_072);
+        assert!(read_stream_chunk(&mut rx).unwrap().is_none());
+        assert_eq!(
+            read_stream_chunk(&mut rx).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        writer.join().unwrap();
     }
 }

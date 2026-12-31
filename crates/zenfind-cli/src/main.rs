@@ -1452,6 +1452,7 @@ fn run_search(opts: &CliOpts) -> io::Result<i32> {
     };
 
     if !(opts.json || opts.jsonl || opts.csv || opts.long_fmt) {
+        let client_t0 = Instant::now();
         let (resp, tag) = match direct {
             Some((ref idx, parsed)) => (
                 Listing::of_index(
@@ -1472,7 +1473,8 @@ fn run_search(opts: &CliOpts) -> io::Result<i32> {
         warn_empty_scope(resp.total_matches);
         if opts.count_only {
             let res = write_line_safe(&resp.total_matches.to_string());
-            record_event("zf", tag, resp.elapsed_us, resp.total_matches);
+            let wall_us = (client_t0.elapsed().as_micros() as u64).max(resp.elapsed_us);
+            record_event("zf", tag, wall_us, resp.total_matches);
             return res.map(|()| 0);
         }
         let ok = write_raw_paths(
@@ -1480,16 +1482,12 @@ fn run_search(opts: &CliOpts) -> io::Result<i32> {
             rel_prefix.as_deref().map(str::as_bytes),
             opts.print0,
         )?;
-        finish_search(
-            tag,
-            ok,
-            resp.count as u64,
-            resp.total_matches,
-            resp.elapsed_us,
-        );
+        let wall_us = (client_t0.elapsed().as_micros() as u64).max(resp.elapsed_us);
+        finish_search(tag, ok, resp.count as u64, resp.total_matches, wall_us);
         return Ok(0);
     }
 
+    let client_t0 = Instant::now();
     let (resp, tag): (RawStream, _) = match direct {
         Some((ref idx, parsed)) => (
             Listing::of_index(idx, parsed, &search_opts, Encoding::Hits).into(),
@@ -1501,15 +1499,17 @@ fn run_search(opts: &CliOpts) -> io::Result<i32> {
             (resp, tag)
         }
     };
-    let (shown, total, us) = (resp.count as u64, resp.total_matches, resp.elapsed_us);
+    let (shown, total, daemon_us) = (resp.count as u64, resp.total_matches, resp.elapsed_us);
     warn_empty_scope(total);
     if opts.json {
         let res = write_streaming_json(resp);
-        record_event("zf", tag, us, total);
+        let wall_us = (client_t0.elapsed().as_micros() as u64).max(daemon_us);
+        record_event("zf", tag, wall_us, total);
         return res.map(|()| 0);
     }
     let ok = write_rich_hits(resp.chunks, rel_prefix.as_deref(), opts.jsonl, opts.csv)?;
-    finish_search(tag, ok, shown, total, us);
+    let wall_us = (client_t0.elapsed().as_micros() as u64).max(daemon_us);
+    finish_search(tag, ok, shown, total, wall_us);
     Ok(0)
 }
 
@@ -1965,6 +1965,7 @@ fn run_find_subcommand(args: &[String]) -> io::Result<()> {
     if target_str != "/" {
         terms.insert(0, quoted("in", &target_str));
     }
+    let client_t0 = Instant::now();
     let resp = query_raw_paths_or_local(
         &terms.join(" "),
         QueryModes::default(),
@@ -1977,7 +1978,6 @@ fn run_find_subcommand(args: &[String]) -> io::Result<()> {
         },
     )?;
     let tag = resp.mode("daemon_find", "offline_find");
-    record_event("zf", tag, resp.elapsed_us, resp.total_matches);
     if resp.total_matches == 0 {
         warn_if_unindexed("zf find", std::slice::from_ref(&target));
     }
@@ -2000,6 +2000,8 @@ fn run_find_subcommand(args: &[String]) -> io::Result<()> {
         }));
     }
     let completed = write_raw_paths(chunks, None, print0)?;
+    let wall_us = (client_t0.elapsed().as_micros() as u64).max(resp.elapsed_us);
+    record_event("zf", tag, wall_us, resp.total_matches);
     if completed && max_results.is_none() {
         note_capped("zenfind find", resp.count as u64, resp.total_matches);
     }

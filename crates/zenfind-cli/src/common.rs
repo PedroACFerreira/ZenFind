@@ -327,6 +327,21 @@ pub fn write_tty_safe_str(s: &str) -> io::Result<()> {
     })
 }
 
+#[inline]
+fn replace_nul_bytes(chunk: &mut [u8], end: u8) {
+    let (blocks, tail) = chunk.as_chunks_mut::<64>();
+    for blk in blocks {
+        for b in blk {
+            *b = if *b == 0 { end } else { *b };
+        }
+    }
+    for b in tail {
+        if *b == 0 {
+            *b = end;
+        }
+    }
+}
+
 /// Write raw OS-byte paths to stdout as their chunks arrive, with clean `EPIPE` exit-0 behavior.
 /// Neutralizes terminal escape sequences when stdout is an interactive TTY (leaving pipes & `-0` raw).
 /// Returns `Ok(true)` if all items were written, `Ok(false)` if downstream closed the pipe early.
@@ -337,30 +352,98 @@ pub fn write_raw_paths(
 ) -> io::Result<bool> {
     let escape_tty = !print0 && io::stdout().is_terminal();
     let end = if print0 { 0 } else { b'\n' };
+
+    #[cfg(unix)]
+    if !escape_tty {
+        // Hold `StdoutLock` (flushing any prior buffered output) and write directly to `STDOUT_FILENO`
+        // to bypass `std::io::Stdout`'s internal `LineWriter` (`memrchr(b'\n')` + split syscalls).
+        let stdout = io::stdout();
+        let mut guard = stdout.lock();
+        if let Err(e) = guard.flush() {
+            return if is_broken_pipe(&e) {
+                Ok(false)
+            } else {
+                Err(e)
+            };
+        }
+        // SAFETY: `STDOUT_FILENO` is open for the process lifetime and kept borrowed under `guard`
+        // without closing on drop (`ManuallyDrop`).
+        let mut raw_out = std::mem::ManuallyDrop::new(unsafe {
+            <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(libc::STDOUT_FILENO)
+        });
+        let mut compact: Vec<u8> = Vec::new();
+        let res = (|| -> io::Result<()> {
+            for chunk in chunks {
+                let mut chunk = chunk?;
+                if strip_prefix.is_none() {
+                    if !print0 {
+                        replace_nul_bytes(&mut chunk, end);
+                    }
+                    Write::write_all(&mut *raw_out, &chunk)?;
+                    continue;
+                }
+                if let Some(body) = chunk.strip_suffix(&[0]) {
+                    compact.clear();
+                    compact.reserve(chunk.len().saturating_sub(compact.capacity()));
+                    let mut start = 0usize;
+                    for nul in memchr::memchr_iter(0, body) {
+                        let p = &body[start..nul];
+                        let p = strip_prefix.and_then(|pr| p.strip_prefix(pr)).unwrap_or(p);
+                        compact.extend_from_slice(p);
+                        compact.push(end);
+                        start = nul + 1;
+                    }
+                    let p = &body[start..];
+                    let p = strip_prefix.and_then(|pr| p.strip_prefix(pr)).unwrap_or(p);
+                    compact.extend_from_slice(p);
+                    compact.push(end);
+                    Write::write_all(&mut *raw_out, &compact)?;
+                }
+            }
+            Ok(())
+        })();
+        return match res {
+            Ok(()) => Ok(true),
+            Err(e) if is_broken_pipe(&e) => Ok(false),
+            Err(e) => Err(e),
+        };
+    }
+
+    let mut compact: Vec<u8> = Vec::new();
     write_buffered_stdout_done(|out| {
         for chunk in chunks {
             let mut chunk = chunk?;
             let has_ctrl = escape_tty && zenfind_core::has_tty_control_bytes(&chunk);
             if strip_prefix.is_none() && !has_ctrl {
                 if !print0 {
-                    for b in &mut chunk {
-                        if *b == 0 {
-                            *b = end;
-                        }
-                    }
+                    replace_nul_bytes(&mut chunk, end);
                 }
                 out.write_all(&chunk)?;
                 continue;
             }
             if let Some(body) = chunk.strip_suffix(&[0]) {
-                for p in body.split(|&b| b == 0) {
-                    let p = strip_prefix.and_then(|pr| p.strip_prefix(pr)).unwrap_or(p);
-                    if has_ctrl {
-                        out.write_all(&zenfind_core::escape_tty_bytes(p))?;
-                    } else {
-                        out.write_all(p)?;
+                if !has_ctrl {
+                    compact.clear();
+                    compact.reserve(chunk.len().saturating_sub(compact.capacity()));
+                    let mut start = 0usize;
+                    for nul in memchr::memchr_iter(0, body) {
+                        let p = &body[start..nul];
+                        let p = strip_prefix.and_then(|pr| p.strip_prefix(pr)).unwrap_or(p);
+                        compact.extend_from_slice(p);
+                        compact.push(end);
+                        start = nul + 1;
                     }
-                    out.write_all(&[end])?;
+                    let p = &body[start..];
+                    let p = strip_prefix.and_then(|pr| p.strip_prefix(pr)).unwrap_or(p);
+                    compact.extend_from_slice(p);
+                    compact.push(end);
+                    out.write_all(&compact)?;
+                } else {
+                    for p in body.split(|&b| b == 0) {
+                        let p = strip_prefix.and_then(|pr| p.strip_prefix(pr)).unwrap_or(p);
+                        out.write_all(&zenfind_core::escape_tty_bytes(p))?;
+                        out.write_all(&[end])?;
+                    }
                 }
             }
         }
