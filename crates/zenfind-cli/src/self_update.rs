@@ -867,6 +867,9 @@ fn reheal_wired_agents_if_present(zf_bin: &Path, quiet: bool) {
 }
 
 pub fn run_self_update(opts: UpdateOpts) -> io::Result<()> {
+    if opts.quiet_auto {
+        zenfind_core::lower_background_thread_priority();
+    }
     let cur_str = env!("CARGO_PKG_VERSION");
     let cur_ver = parse_semver(cur_str)
         .ok_or_else(|| io::Error::other(format!("invalid current version '{cur_str}'")))?;

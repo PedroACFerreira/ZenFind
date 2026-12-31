@@ -258,7 +258,7 @@ fn spawn_autoupdate_inner(reap_in_background: bool) {
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0200);
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_4200);
     if let Ok(mut child) = cmd.spawn()
         && reap_in_background
     {

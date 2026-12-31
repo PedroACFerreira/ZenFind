@@ -42,6 +42,10 @@ pub fn lower_background_thread_priority() {
     unsafe {
         let _ = libc::setpriority(libc::PRIO_DARWIN_THREAD, 0, libc::PRIO_DARWIN_BG);
     }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+    }
     #[cfg(target_os = "linux")]
     unsafe {
         let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
