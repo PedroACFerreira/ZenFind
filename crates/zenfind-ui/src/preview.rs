@@ -510,7 +510,11 @@ pub fn encode_image_file_as_png(path: &str) -> Result<Vec<u8>, String> {
 
     let rgba = decode_oriented_image_file(file, fmt)?.into_rgba8();
     let (ow, oh) = rgba.dimensions();
-    let mut out = Vec::with_capacity((ow as usize).saturating_mul(oh as usize).min(4 * 1024 * 1024));
+    let mut out = Vec::with_capacity(
+        (ow as usize)
+            .saturating_mul(oh as usize)
+            .min(4 * 1024 * 1024),
+    );
     write_rgba_png(&mut out, rgba.as_raw(), ow, oh)
         .map_err(|e| format!("PNG encode failed: {e}"))?;
     Ok(out)

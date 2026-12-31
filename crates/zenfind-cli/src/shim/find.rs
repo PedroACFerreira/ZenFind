@@ -27,8 +27,8 @@ use super::listing::{
     ALL_TYPES, DevTracker, Listing, Target, Verdict, below, charge_stat, gid_has_group_entry,
     has_overlap, has_umbrella, is_broken_or_loop_link_err, is_closed, is_walkable_local_dir,
     logical_cwd, lookup_gid_by_name_or_num, lookup_uid_by_name_or_num, next_local_midnight_ns,
-    parse_frac_ns, parse_iso_datetime_ns, resolve_find_target, resolve_maxdepth0_target,
-    subtract_local_days_ns, type_of, uid_has_passwd_entry, with_slash,
+    offset_gnu_calendar_ns, parse_frac_ns, parse_iso_datetime_ns, resolve_find_target,
+    resolve_maxdepth0_target, type_of, uid_has_passwd_entry, with_slash,
 };
 #[cfg(not(unix))]
 use super::portable::{MetadataExt, OsStrExt, R_OK, W_OK, X_OK};
@@ -638,6 +638,49 @@ pub(super) fn parse_perm_spec(spec: &str) -> Option<(FindExpr, bool)> {
     ))
 }
 
+fn apply_gnu_rel_unit_ns(start_ns: i128, signed_n: i64, unit_raw: &str) -> Option<i128> {
+    if signed_n.abs() > 100_000_000 {
+        return None;
+    }
+    let n128 = i128::from(signed_n);
+    match unit_raw.to_ascii_lowercase().as_str() {
+        "sec" | "secs" | "second" | "seconds" => start_ns.checked_add(n128 * 1_000_000_000),
+        "min" | "mins" | "minute" | "minutes" => start_ns.checked_add(n128 * 60_000_000_000),
+        "hour" | "hours" => start_ns.checked_add(n128 * 3_600_000_000_000),
+        "day" | "days" => offset_gnu_calendar_ns(start_ns, 0, signed_n),
+        "week" | "weeks" => signed_n
+            .checked_mul(7)
+            .and_then(|d| offset_gnu_calendar_ns(start_ns, 0, d)),
+        "fortnight" | "fortnights" => signed_n
+            .checked_mul(14)
+            .and_then(|d| offset_gnu_calendar_ns(start_ns, 0, d)),
+        "month" | "months" => offset_gnu_calendar_ns(start_ns, signed_n, 0),
+        "year" | "years" => signed_n
+            .checked_mul(12)
+            .and_then(|m| offset_gnu_calendar_ns(start_ns, m, 0)),
+        _ => None,
+    }
+}
+
+fn split_signed_num_unit(token: &str) -> Option<(i64, &str)> {
+    let (sign, rest) = if let Some(r) = token.strip_prefix('-') {
+        (-1i64, r)
+    } else if let Some(r) = token.strip_prefix('+') {
+        (1i64, r)
+    } else {
+        (1i64, token)
+    };
+    let d_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if d_end == 0 {
+        return None;
+    }
+    let mag: i64 = rest[..d_end].parse().ok()?;
+    Some((sign.checked_mul(mag)?, &rest[d_end..]))
+}
+
 pub(super) fn parse_newermt_ns(spec: &str, start_ns: i128) -> Option<i128> {
     if let Some(epoch_s) = spec.strip_prefix('@') {
         let (sec, ns) = match epoch_s.split_once('.') {
@@ -649,25 +692,51 @@ pub(super) fn parse_newermt_ns(spec: &str, start_ns: i128) -> Option<i128> {
     }
 
     let trimmed = spec.trim_ascii();
-    if trimmed.eq_ignore_ascii_case("now") {
+    if trimmed.eq_ignore_ascii_case("now") || trimmed.eq_ignore_ascii_case("today") {
         return Some(start_ns);
     }
+    if trimmed.eq_ignore_ascii_case("yesterday") {
+        return offset_gnu_calendar_ns(start_ns, 0, -1);
+    }
+    if trimmed.eq_ignore_ascii_case("tomorrow") {
+        return offset_gnu_calendar_ns(start_ns, 0, 1);
+    }
+
     let parts: Vec<&str> = trimmed.split_ascii_whitespace().collect();
-    if let [n_str, unit_str, ago_str] = parts.as_slice()
-        && ago_str.eq_ignore_ascii_case("ago")
-        && is_digits(n_str)
-    {
-        let n: u64 = n_str.parse().ok().filter(|&v| v <= 100_000_000)?;
-        return match unit_str.to_ascii_lowercase().as_str() {
-            "sec" | "secs" | "second" | "seconds" => Some(start_ns - (n as i128) * 1_000_000_000),
-            "min" | "mins" | "minute" | "minutes" => Some(start_ns - (n as i128) * 60_000_000_000),
-            "hour" | "hours" => Some(start_ns - (n as i128) * 3_600_000_000_000),
-            "day" | "days" => subtract_local_days_ns(start_ns, n, true),
-            "week" | "weeks" => n
-                .checked_mul(7)
-                .and_then(|d| subtract_local_days_ns(start_ns, d, true)),
-            _ => None,
-        };
+    match parts.as_slice() {
+        [tok] => {
+            if (tok.starts_with('-') || tok.starts_with('+'))
+                && let Some((signed_n, unit)) = split_signed_num_unit(tok)
+                && !unit.is_empty()
+            {
+                return apply_gnu_rel_unit_ns(start_ns, signed_n, unit);
+            }
+        }
+        [first, second] => {
+            if first.eq_ignore_ascii_case("last") {
+                return apply_gnu_rel_unit_ns(start_ns, -1, second);
+            }
+            if first.eq_ignore_ascii_case("next") {
+                return apply_gnu_rel_unit_ns(start_ns, 1, second);
+            }
+            if second.eq_ignore_ascii_case("ago")
+                && let Some((signed_n, unit)) = split_signed_num_unit(first)
+                && !unit.is_empty()
+            {
+                return apply_gnu_rel_unit_ns(start_ns, -signed_n, unit);
+            }
+            if (first.starts_with('-') || first.starts_with('+'))
+                && let Some((signed_n, "")) = split_signed_num_unit(first)
+            {
+                return apply_gnu_rel_unit_ns(start_ns, signed_n, second);
+            }
+        }
+        [n_str, unit_str, ago_str] if ago_str.eq_ignore_ascii_case("ago") => {
+            if let Some((signed_n, "")) = split_signed_num_unit(n_str) {
+                return apply_gnu_rel_unit_ns(start_ns, -signed_n, unit_str);
+            }
+        }
+        _ => {}
     }
 
     parse_iso_datetime_ns(spec)

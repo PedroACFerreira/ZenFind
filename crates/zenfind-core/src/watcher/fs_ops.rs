@@ -202,13 +202,19 @@ pub(super) fn with_cstr_path<R>(
     f: impl FnOnce(*const libc::c_char) -> R,
 ) -> Option<R> {
     let bytes = path.as_os_str().as_bytes();
-    if bytes.is_empty() || bytes.contains(&0) {
+    if bytes.is_empty() || memchr::memchr(0, bytes).is_some() {
         return None;
     }
     if bytes.len() < 4096 {
-        let mut stack_buf = [0u8; 4096];
-        stack_buf[..bytes.len()].copy_from_slice(bytes);
-        Some(f(stack_buf.as_ptr().cast()))
+        // Avoid zeroing 4 KiB per path (saves ~9 GB of stack memset across 2.2M inotify watches).
+        let mut stack_buf: [std::mem::MaybeUninit<u8>; 4096] =
+            [const { std::mem::MaybeUninit::uninit() }; 4096];
+        let dst = stack_buf.as_mut_ptr().cast::<u8>();
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            *dst.add(bytes.len()) = 0;
+        }
+        Some(f(dst.cast()))
     } else {
         let cpath = CString::new(bytes).ok()?;
         Some(f(cpath.as_ptr()))

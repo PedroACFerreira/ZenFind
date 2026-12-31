@@ -1811,16 +1811,6 @@ pub(super) fn local_epoch(_expected: (i32, i32, i32, i32, i32, i32)) -> Option<i
     None
 }
 
-/// Subtracts `days` local calendar days from `start_ns` preserving local time-of-day and subsecond ns,
-/// returning `None` if the resulting local timestamp lands in a DST gap or fold.
-pub(super) fn subtract_local_days_ns(
-    start_ns: i128,
-    days: u64,
-    preserve_isdst: bool,
-) -> Option<i128> {
-    subtract_local_months_days_ns(start_ns, 0, days, preserve_isdst)
-}
-
 /// Subtracts `months` local calendar months (clamping day-of-month to target month length, matching `jiff`)
 /// followed by `days` local calendar days from `start_ns`, returning `None` on DST gap/fold when `!preserve_isdst`.
 #[cfg(unix)]
@@ -1891,6 +1881,63 @@ pub(super) fn subtract_local_months_days_ns(
     _months: u64,
     _days: u64,
     _preserve_isdst: bool,
+) -> Option<i128> {
+    None
+}
+
+/// Offsets `start_ns` by signed `month_delta` and `day_delta` using POSIX `mktime` unclamped
+/// normalization (matching gnulib `parse-datetime` in GNU `find -newermt`, e.g. `2026-03-31 - 1 month`
+/// -> `2026-03-03` and `2024-02-29 - 1 year` -> `2023-03-01`).
+#[cfg(unix)]
+pub(super) fn offset_gnu_calendar_ns(
+    start_ns: i128,
+    month_delta: i64,
+    day_delta: i64,
+) -> Option<i128> {
+    if month_delta == 0 && day_delta == 0 {
+        return Some(start_ns);
+    }
+    if month_delta.abs() > 12_000 || day_delta.abs() > 365_000 {
+        return None;
+    }
+    ensure_tz_init();
+    let start_sec = start_ns.div_euclid(1_000_000_000) as i64;
+    let subsec_ns = start_ns.rem_euclid(1_000_000_000);
+    #[allow(deprecated)]
+    let raw = start_sec as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&raw, &mut tm) }.is_null() {
+        return None;
+    }
+    let y = i64::from(tm.tm_year) + 1900;
+    let m = i64::from(tm.tm_mon) + 1;
+    let d = i64::from(tm.tm_mday);
+    let ym = (y * 12 + (m - 1)).checked_add(month_delta)?;
+    let y_t = ym.div_euclid(12);
+    let m_t = ym.rem_euclid(12) + 1;
+    let target_days = days_from_civil(y_t, m_t, 1)
+        .checked_add(d - 1)?
+        .checked_add(day_delta)?;
+    let (y2, m2, d2) = civil_from_days(target_days);
+    tm.tm_year = i32::try_from(y2 - 1900).ok()?;
+    tm.tm_mon = (m2 - 1) as i32;
+    tm.tm_mday = d2 as i32;
+    tm.tm_wday = -1;
+    #[allow(deprecated)]
+    let t = unsafe { libc::mktime(&mut tm) };
+    if tm.tm_wday < 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let secs = t as i64;
+    Some(i128::from(secs) * 1_000_000_000 + subsec_ns)
+}
+
+#[cfg(not(unix))]
+pub(super) fn offset_gnu_calendar_ns(
+    _start_ns: i128,
+    _month_delta: i64,
+    _day_delta: i64,
 ) -> Option<i128> {
     None
 }

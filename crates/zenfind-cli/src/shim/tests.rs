@@ -484,4 +484,40 @@ fn plocate_parser_covers_common_agent_flags() {
         )
         .is_ok()
     );
+
+    // Relative and keyword `-newermt` formats (matching GNU find / gnulib parse-datetime):
+    let ref_ns: i128 = 1_774_958_400_000_000_000; // 2026-03-31 12:00:00 UTC
+    assert_eq!(parse_newermt_ns("today", ref_ns), Some(ref_ns));
+    assert_eq!(
+        parse_newermt_ns("-1 hour", ref_ns),
+        Some(ref_ns - 3_600_000_000_000)
+    );
+    assert_eq!(
+        parse_newermt_ns("+30 minutes", ref_ns),
+        Some(ref_ns + 1_800_000_000_000)
+    );
+    assert_eq!(
+        parse_newermt_ns("-1hour", ref_ns),
+        Some(ref_ns - 3_600_000_000_000)
+    );
+    assert_eq!(
+        parse_newermt_ns("last hour", ref_ns),
+        Some(ref_ns - 3_600_000_000_000)
+    );
+    #[cfg(unix)]
+    {
+        assert!(parse_newermt_ns("yesterday", ref_ns).is_some());
+        assert!(parse_newermt_ns("tomorrow", ref_ns).is_some());
+        assert!(parse_newermt_ns("1 month ago", ref_ns).is_some());
+        assert!(parse_newermt_ns("-1 year", ref_ns).is_some());
+        assert_eq!(
+            parse_newermt_ns("last week", ref_ns),
+            parse_newermt_ns("-7 days", ref_ns)
+        );
+    }
+    // Single-letter unit abbreviations (`-1h`, `2h ago`, `-1d`) are rejected by GNU find's
+    // parse-datetime and must keep delegating so GNU find emits its diagnostic error:
+    assert_eq!(parse_newermt_ns("-1h", ref_ns), None);
+    assert_eq!(parse_newermt_ns("2h ago", ref_ns), None);
+    assert_eq!(parse_newermt_ns("-1d", ref_ns), None);
 }

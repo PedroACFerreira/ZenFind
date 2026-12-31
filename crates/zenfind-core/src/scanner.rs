@@ -654,26 +654,38 @@ pub fn is_excluded_path(path: &str) -> bool {
     {
         return true;
     }
-    if EXCLUDED_EXACT
-        .iter()
-        .any(|ex| crate::paths::str_is_under_dir(path, ex))
+    let bytes = path.as_bytes();
+    // Fast first-component dispatch on absolute Unix paths: skips 9+ prefix checks on `/home/...`, `/usr/...`, etc.
+    let maybe_sys_prefix = bytes.first() != Some(&b'/')
+        || matches!(
+            bytes.get(1),
+            Some(b'p' | b's' | b'd' | b't' | b'b' | b'v' | b'r' | b'S')
+        );
+    if maybe_sys_prefix {
+        if EXCLUDED_EXACT
+            .iter()
+            .any(|ex| crate::paths::str_is_under_dir(path, ex))
+        {
+            return true;
+        }
+        // Exclude /run/* EXCEPT /run/media/* (udisks removable/secondary drive mounts).
+        if (path == "/run" || path.starts_with("/run/")) && !path.starts_with("/run/media/") {
+            return true;
+        }
+        if path.starts_with("/snap/") || path.starts_with("/var/lib/snapd") {
+            return true;
+        }
+    }
+    // Skip read-only Snapper / Timeshift Btrfs snapshot trees by default so snapshots don't multiply index size.
+    if memchr::memchr(b'.', bytes).is_some()
+        && (path == "/.snapshots" || path.ends_with("/.snapshots") || path.contains("/.snapshots/"))
     {
         return true;
     }
-    // Exclude /run/* EXCEPT /run/media/* (udisks removable/secondary drive mounts).
-    if (path == "/run" || path.starts_with("/run/")) && !path.starts_with("/run/media/") {
-        return true;
-    }
-    if path.starts_with("/snap/") || path.starts_with("/var/lib/snapd") {
-        return true;
-    }
-    // Skip read-only Snapper / Timeshift Btrfs snapshot trees by default so snapshots don't multiply index size.
-    if path == "/.snapshots"
-        || path.ends_with("/.snapshots")
-        || path.contains("/.snapshots/")
-        || path.starts_with("/timeshift-btrfs")
-        || path.ends_with("/timeshift-btrfs")
-        || path.contains("/timeshift-btrfs/")
+    if memchr::memchr(b't', bytes).is_some()
+        && (path.starts_with("/timeshift-btrfs")
+            || path.ends_with("/timeshift-btrfs")
+            || path.contains("/timeshift-btrfs/"))
     {
         return true;
     }

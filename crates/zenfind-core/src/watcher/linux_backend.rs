@@ -1528,9 +1528,15 @@ impl Inotify {
                     break;
                 }
                 base.reconstruct_path_bytes(dir_id, &mut path_buf);
-                let lossy = String::from_utf8_lossy(&path_buf);
-                let skip_sub = is_excluded_path(&lossy)
-                    || memchr::memmem::find(&path_buf, b"/.local/share/Trash").is_some()
+                let excluded = match std::str::from_utf8(&path_buf) {
+                    Ok(s) => is_excluded_path(s),
+                    Err(_) => is_excluded_path(&String::from_utf8_lossy(&path_buf)),
+                };
+                let is_trash = memchr::memchr(b'T', &path_buf).is_some()
+                    && (path_buf.ends_with(b"/.local/share/Trash")
+                        || memchr::memmem::find(&path_buf, b"/.local/share/Trash/").is_some());
+                let skip_sub = excluded
+                    || is_trash
                     || self.is_user_watch_skipped(&path_buf)
                     || (depth <= 4 && is_readonly_subvol_bytes(&path_buf));
                 if skip_sub {
