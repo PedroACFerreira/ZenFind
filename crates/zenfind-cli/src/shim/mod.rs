@@ -907,7 +907,9 @@ pub fn shim_main() {
                 {
                     return Err("locate_multi_pattern");
                 }
-                run_with_sink(kind, t0, p.print0, false, |s| plocate::run_plocate(&p, s))
+                run_with_sink(kind, t0, p.print0, p.has_locale_regex, |s| {
+                    plocate::run_plocate(&p, s)
+                })
             })
         }
         ProgKind::Find if find::real_find_is_bsd() && !find::is_alike_in_bsd_find(&raw_args) => {

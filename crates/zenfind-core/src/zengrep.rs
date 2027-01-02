@@ -1055,13 +1055,10 @@ fn search_file_contents_builtin(
         if peek.iter().take(8192).any(|&b| b == 0) {
             continue;
         }
-        if meta.len() > MAX_ZRG_STDOUT_BYTES {
-            hit_cap_reached = true;
-        }
-
         let mut line_buf = Vec::new();
         let mut line_no = 0u64;
         let mut file_hits = 0usize;
+        let mut stopped_early = false;
         while reader.read_until(b'\n', &mut line_buf).unwrap_or(0) > 0 {
             line_no += 1;
             if line_no.is_multiple_of(CANCEL_POLL_LINES) {
@@ -1071,6 +1068,7 @@ fn search_file_contents_builtin(
                 if Instant::now() >= overall_deadline {
                     if !hits.is_empty() || file_hits > 0 {
                         hit_cap_reached = true;
+                        stopped_early = true;
                         break;
                     }
                     return Err(io::Error::new(
@@ -1086,10 +1084,12 @@ fn search_file_contents_builtin(
             if re.is_match(trimmed_bytes) {
                 if file_hits >= eff_per_file {
                     per_file_cap_reached = true;
+                    stopped_early = true;
                     break;
                 }
                 if hits.len() >= max_total_hits {
                     hit_cap_reached = true;
+                    stopped_early = true;
                     break;
                 }
                 file_hits += 1;
@@ -1100,6 +1100,9 @@ fn search_file_contents_builtin(
                 });
             }
             line_buf.clear();
+        }
+        if meta.len() > MAX_ZRG_STDOUT_BYTES && !stopped_early {
+            hit_cap_reached = true;
         }
         if file_hits > 0 {
             matched_files += 1;

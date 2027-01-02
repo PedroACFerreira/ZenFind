@@ -49,7 +49,7 @@ mod windows_ext {
 
 /// `bytes` starts at the top of a drive: `/...`, or `C:/...` on Windows.
 #[inline]
-pub(crate) fn is_abs_bytes(bytes: &[u8]) -> bool {
+pub fn is_abs_bytes(bytes: &[u8]) -> bool {
     bytes.starts_with(b"/") || drive_root_len(bytes) > 0
 }
 

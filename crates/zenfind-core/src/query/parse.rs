@@ -221,25 +221,7 @@ pub(crate) fn parse_with_modes_impl(raw: &str, mut modes: QueryModes) -> ParsedQ
     for mut toks in branch_tokens {
         // What `!folder:x` excludes depends on the kind the other terms ask for.
         toks.sort_by_key(excludes_one_kind);
-        let branch_has_dir_filter = toks.iter().any(|t| {
-            !t.quoted && !excludes_one_kind(t) && {
-                let tl = t.text.to_ascii_lowercase();
-                let stripped = tl.strip_prefix('!').unwrap_or(&tl);
-                matches!(
-                    tl.as_str(),
-                    "dirs:" | "type:dir" | "type:folder" | "!file:" | "!files:" | "!type:file"
-                ) || ["folder:", "dir:"].iter().any(|p| tl.starts_with(p))
-                    || [
-                        "child:",
-                        "childcount:",
-                        "childfilecount:",
-                        "childfoldercount:",
-                    ]
-                    .iter()
-                    .any(|p| stripped.starts_with(p))
-                    || tl.strip_prefix("attrib:").is_some_and(|a| a.contains('d'))
-            }
-        });
+        let branch_has_dir_filter = toks.iter().any(token_implies_dir_filter);
         // Accents are compared one way per branch, so an inline `diacritics:X` covers all its terms.
         let mut branch_modes = modes;
         if let Some(on) = inline_diacritics(&toks) {
@@ -949,6 +931,54 @@ impl InlineModifier {
     }
 }
 
+/// Whether `tok` restricts its branch to directories (or child-bearing folders), peeling inline modifiers.
+fn token_implies_dir_filter(tok: &Token) -> bool {
+    if tok.quoted || excludes_one_kind(tok) {
+        return false;
+    }
+    let (mut rest, mut negated) = (tok.text.as_str(), false);
+    loop {
+        if let Some(r) = rest.strip_prefix('!') {
+            (rest, negated) = (r, !negated);
+        } else if let Some((modifier, r)) = strip_inline_modifier(rest) {
+            if let Some(kind) = modifier.kind() {
+                return !negated && kind == KindFilter::DirsOnly;
+            }
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    let tl = rest.to_ascii_lowercase();
+    (!negated
+        && matches!(
+            tl.as_str(),
+            "folder:" | "dir:" | "dirs:" | "type:dir" | "type:folder"
+        ))
+        || (negated && matches!(tl.as_str(), "file:" | "files:" | "type:file"))
+        || [
+            "child:",
+            "childcount:",
+            "childfilecount:",
+            "childfoldercount:",
+        ]
+        .iter()
+        .any(|p| tl.starts_with(p))
+        || (!negated && tl.strip_prefix("attrib:").is_some_and(|a| a.contains('d')))
+}
+
+#[inline]
+fn term_is_path(tok: &str, modes: QueryModes) -> bool {
+    modes.match_path
+        || tok.contains('/')
+        || (cfg!(windows)
+            && (tok.contains('\\')
+                || crate::paths::is_abs_bytes(tok.as_bytes())
+                || (tok.len() == 2
+                    && tok.as_bytes()[0].is_ascii_alphabetic()
+                    && tok.as_bytes()[1] == b':')))
+}
+
 /// Whether `tok` is a `!folder:x` / `!file:x` term.
 fn excludes_one_kind(tok: &Token) -> bool {
     let (mut rest, mut negated) = (tok.text.as_str(), false);
@@ -1133,6 +1163,28 @@ fn push_anchored_term(
     modes: QueryModes,
     negated: bool,
 ) {
+    let norm_rest: Cow<'_, str> = {
+        #[cfg(windows)]
+        {
+            if rest.contains('\\') || rest.as_bytes().get(1) == Some(&b':') {
+                if rest.len() == 2
+                    && rest.as_bytes()[0].is_ascii_alphabetic()
+                    && rest.as_bytes()[1] == b':'
+                {
+                    Cow::Borrowed(rest)
+                } else {
+                    Cow::Owned(crate::paths::index_spelling(rest))
+                }
+            } else {
+                Cow::Borrowed(rest)
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Cow::Borrowed(rest)
+        }
+    };
+    let rest = norm_rest.as_ref();
     let case_sensitive = modes.match_case;
     let lower = |s: &str| -> Vec<u8> { s.bytes().map(|c| c.to_ascii_lowercase()).collect() };
     if is_prefix {
@@ -1217,7 +1269,7 @@ pub(crate) fn apply_token(
     // Quoted tokens always match literally (preserving `"OR"`, `"file:"`, `"*.rs"`, `zfd -F`).
     if token.quoted {
         if let Ok(matcher) = build_term_matcher(raw_tok, modes, true, regex_budget) {
-            let is_path = modes.match_path || raw_tok.contains('/');
+            let is_path = term_is_path(raw_tok, modes);
             push_matcher(b, matcher, is_path, token.negated_quote);
         }
         return;
@@ -1524,11 +1576,13 @@ pub(crate) fn apply_token(
         {
             apply_in_dir_scope(b, rest_s, negated);
         } else if !trimmed.is_empty() {
-            let pat = if trimmed.contains('*') || trimmed.contains('?') {
-                format!("*/{trimmed}/*")
-            } else {
-                format!("/{trimmed}/")
-            };
+            let pat =
+                if trimmed.contains('*') || trimmed.contains('?') || has_brace_alternation(trimmed)
+                {
+                    format!("*/{trimmed}/*")
+                } else {
+                    format!("/{trimmed}/")
+                };
             let mut sub_modes = modes;
             sub_modes.regex_mode = false;
             sub_modes.whole_word = false;
@@ -1652,7 +1706,11 @@ pub(crate) fn apply_token(
                 b.unsatisfiable = true;
             }
             b.kind = KindFilter::DirsOnly;
-            match build_term_matcher(rest, modes, false, regex_budget) {
+            let child_modes = QueryModes {
+                match_path: false,
+                ..modes
+            };
+            match build_term_matcher(rest, child_modes, false, regex_budget) {
                 Ok(m) if negated => b.child_must_not.push(m),
                 Ok(m) => b.child_must.push(m),
                 Err(e) => {
@@ -1703,7 +1761,7 @@ pub(crate) fn apply_token(
                 rest,
                 modes,
                 true,
-                modes.match_path || rest.contains('/'),
+                term_is_path(rest, modes),
                 negated,
                 regex_budget,
                 first_error,
@@ -1865,7 +1923,7 @@ pub(crate) fn apply_token(
         tok,
         modes,
         false,
-        modes.match_path || tok.contains('/'),
+        term_is_path(tok, modes),
         negated,
         regex_budget,
         first_error,
@@ -2418,5 +2476,34 @@ mod round1_parse_tests {
         assert!(q3.error.is_none(), "{:?}", q3.error);
         assert_eq!(q3.dupe_mode, DupeMode::Name);
         assert!(q3.modes.match_case);
+
+        let q_brace = ParsedQuery::parse("indir:{src,tests}");
+        assert!(q_brace.error.is_none());
+        assert!(q_brace.branches[0].path_must[0].matches(b"/home/u/proj/src/lib.rs"));
+        assert!(!q_brace.branches[0].path_must[0].matches(b"/home/u/proj/docs/lib.rs"));
+
+        let q_child = ParsedQuery::parse("path: child:Cargo*");
+        assert!(q_child.error.is_none());
+        assert!(q_child.branches[0].child_must[0].matches(b"Cargo.toml"));
+
+        let q_dir_order = ParsedQuery::parse("*.d case:folder:conf");
+        assert!(q_dir_order.error.is_none());
+        assert!(!q_dir_order.branches[0].exts_constrained);
+        assert!(
+            q_dir_order.branches[0]
+                .name_must
+                .iter()
+                .any(|m| m.matches(b"conf.d"))
+        );
+
+        #[cfg(windows)]
+        {
+            let q_win_term = ParsedQuery::parse(r"src\*.rs");
+            assert_eq!(q_win_term.branches[0].path_must.len(), 1);
+            assert!(q_win_term.branches[0].name_must.is_empty());
+
+            let q_win_end = ParsedQuery::parse(r"endwith:src\main.rs");
+            assert_eq!(q_win_end.branches[0].path_must.len(), 1);
+        }
     }
 }

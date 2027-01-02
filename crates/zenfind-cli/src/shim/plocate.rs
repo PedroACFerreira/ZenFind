@@ -34,6 +34,7 @@ pub(super) struct PlocatePlan {
     pub(super) literal_names: bool,
     pub(super) existing_only: bool,
     pub(super) regex_mode: Option<bool>,
+    pub(super) has_locale_regex: bool,
     pub(super) matchers: Vec<PlocateMatcher>,
     pub(super) limit: Option<usize>,
     pub(super) patterns: Vec<String>,
@@ -41,12 +42,16 @@ pub(super) struct PlocatePlan {
 
 /// Convert a clean POSIX BRE (`is_bre = true`) or ERE (`is_bre = false`) into a Rust regex.
 pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
+    posix_to_rust_regex_with_locale(pat, is_bre).map(|(s, _)| s)
+}
+
+fn posix_to_rust_regex_with_locale(pat: &str, is_bre: bool) -> Option<(String, bool)> {
     if !is_bre && pat.contains("(?") {
         return None;
     }
     let bytes = pat.as_bytes();
     let mut out = String::with_capacity(pat.len() + 8);
-    let (mut i, mut in_bracket) = (0usize, false);
+    let (mut i, mut in_bracket, mut saw_locale) = (0usize, false, false);
     while i < bytes.len() {
         let ch = pat[i..].chars().next()?;
         let clen = ch.len_utf8();
@@ -88,6 +93,7 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
                 ) {
                     return None;
                 }
+                saw_locale = true;
                 out.push_str(&pat[i..i + 4 + rel]);
                 i += 4 + rel;
                 continue;
@@ -121,14 +127,38 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
                 '1'..='9' => return None,
                 '`' => out.push_str("\\A"),
                 '\'' => out.push_str("\\z"),
-                '<' => out.push_str("\\b{start}"),
-                '>' => out.push_str("\\b{end}"),
-                'b' => out.push_str("\\b"),
-                'B' => out.push_str("\\B"),
-                'w' => out.push_str("[0-9A-Za-z_]"),
-                'W' => out.push_str("[^0-9A-Za-z_]"),
-                's' => out.push_str("[\\t\\n\\x0B\\x0C\\r ]"),
-                'S' => out.push_str("[^\\t\\n\\x0B\\x0C\\r ]"),
+                '<' => {
+                    saw_locale = true;
+                    out.push_str("\\b{start}");
+                }
+                '>' => {
+                    saw_locale = true;
+                    out.push_str("\\b{end}");
+                }
+                'b' => {
+                    saw_locale = true;
+                    out.push_str("\\b");
+                }
+                'B' => {
+                    saw_locale = true;
+                    out.push_str("\\B");
+                }
+                'w' => {
+                    saw_locale = true;
+                    out.push_str("[0-9A-Za-z_]");
+                }
+                'W' => {
+                    saw_locale = true;
+                    out.push_str("[^0-9A-Za-z_]");
+                }
+                's' => {
+                    saw_locale = true;
+                    out.push_str("[\\t\\n\\x0B\\x0C\\r ]");
+                }
+                'S' => {
+                    saw_locale = true;
+                    out.push_str("[^\\t\\n\\x0B\\x0C\\r ]");
+                }
                 '(' | ')' | '{' | '}' | '+' | '?' | '|' if is_bre => {
                     if next == '?' && out.ends_with(['*', '+', '?', '}']) {
                         return None;
@@ -175,7 +205,7 @@ pub(super) fn posix_to_rust_regex(pat: &str, is_bre: bool) -> Option<String> {
         out.push(ch);
         i += clen;
     }
-    (!in_bracket && !out.contains("(?")).then_some(out)
+    (!in_bracket && !out.contains("(?")).then_some((out, saw_locale))
 }
 
 fn apply_plocate_flag(plan: &mut PlocatePlan, ch: u8) -> Result<(), &'static str> {
@@ -278,7 +308,9 @@ pub(super) fn parse_plocate_args(raw_args: &[OsString]) -> Result<PlocatePlan, &
     }
     for pat in &plan.patterns {
         let m = if let Some(is_bre) = plan.regex_mode {
-            let rust_re = posix_to_rust_regex(pat, is_bre).ok_or("posix_regex")?;
+            let (rust_re, saw_loc) =
+                posix_to_rust_regex_with_locale(pat, is_bre).ok_or("posix_regex")?;
+            plan.has_locale_regex |= super::is_utf8_locale() && saw_loc;
             PlocateMatcher::Regex(compile_bytes_regex(
                 &rust_re,
                 plan.ignore_case,
@@ -367,6 +399,16 @@ pub(super) fn run_plocate(plan: &PlocatePlan, sink: &mut Sink) -> Result<i32, St
         matched = resp.total_matches.min(limit as u64);
     } else {
         each_path(resp.chunks, |path| {
+            if plan.has_locale_regex {
+                let target = if plan.basename_only {
+                    base_name(path)
+                } else {
+                    path
+                };
+                if !target.is_ascii() {
+                    return Err(Stop::Source("unicode_regex_class"));
+                }
+            }
             if !exact && !plocate_matches_entry(plan, path) {
                 return Ok(true);
             }

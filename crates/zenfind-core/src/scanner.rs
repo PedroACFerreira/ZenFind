@@ -1101,7 +1101,9 @@ pub(crate) fn scan_single_root(
         }
         // Only record a clean baseline generation when `syncfs` succeeded before the scan AND
         // B-tree leaves did not observe a newer mid-scan transaction (`max_transid > pre_scan_gen`).
-        let transid = if pre_scan_gen > 0 && btrfs_res.max_transid <= pre_scan_gen {
+        let transid = if pre_scan_gen > 0
+            && btrfs_res.max_transid <= btrfs::btrfs_token_raw_gen(pre_scan_gen)
+        {
             pre_scan_gen
         } else {
             0

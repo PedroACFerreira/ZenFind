@@ -654,9 +654,43 @@ mod imp {
         None
     }
 
-    /// Read `/sys/fs/btrfs/<uuid>/generation` (`0444`) without root privileges.
+    const BTRFS_RAW_GEN_MASK: u64 = (1u64 << 48) - 1;
+
+    /// Extract the raw 48-bit Btrfs `generation` from a packed state token.
+    #[inline]
+    pub fn btrfs_token_raw_gen(token: u64) -> u64 {
+        token & BTRFS_RAW_GEN_MASK
+    }
+
+    fn read_btrfs_commits(uuid_dir: &Path) -> u64 {
+        let Ok(mut f) = std::fs::File::open(uuid_dir.join("commit_stats")) else {
+            return 0;
+        };
+        let mut buf = [0u8; 128];
+        let Ok(n) = f.read(&mut buf) else {
+            return 0;
+        };
+        std::str::from_utf8(&buf[..n])
+            .ok()
+            .and_then(|s| s.lines().next())
+            .and_then(|l| l.strip_prefix("commits "))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
+    fn read_btrfs_state_token(uuid_dir: &Path) -> Option<u64> {
+        let g = read_sysfs_u64(&uuid_dir.join("generation")).filter(|&g| g > 0)?;
+        let commits = read_btrfs_commits(uuid_dir);
+        Some((g & BTRFS_RAW_GEN_MASK) | ((commits & 0xFFFF) << 48))
+    }
+
+    /// Read `/sys/fs/btrfs/<uuid>/{generation,commit_stats}` (`0444`) without root privileges.
+    /// Combining `generation` (`fs_info->generation`, bumped when a transaction opens) with
+    /// `commit_stats.commits` (bumped when a transaction commits) ensures that even if an open
+    /// transaction was already in flight at capture time, any subsequent write joining it will
+    /// advance `commits` when `is_btrfs_generation_clean` runs `syncfs`.
     pub fn read_btrfs_generation_unprivileged(mount_path: &Path) -> Option<u64> {
-        read_sysfs_u64(&find_btrfs_sysfs_dir(mount_path)?.join("generation"))
+        read_btrfs_state_token(&find_btrfs_sysfs_dir(mount_path)?)
     }
 
     fn syncfs_dir(mount_path: &Path) -> bool {
@@ -700,24 +734,23 @@ mod imp {
     }
 
     /// Commit any pending Btrfs transaction via unprivileged `syncfs(dir_fd)` and return the
-    /// committed superblock `/sys/fs/btrfs/<uuid>/generation` only when verified clean at capture.
+    /// committed superblock `(commits16 | gen48)` token only when verified clean at capture.
     pub fn sync_and_read_btrfs_generation(mount_path: &Path) -> Option<u64> {
         let uuid_dir = find_btrfs_sysfs_dir(mount_path)?;
         if !syncfs_dir(mount_path) {
             return None;
         }
-        let gen_path = uuid_dir.join("generation");
-        let g = read_sysfs_u64(&gen_path).filter(|&g| g > 0)?;
-        (has_no_pending_reservations(&uuid_dir) && read_sysfs_u64(&gen_path) == Some(g))
-            .then_some(g)
+        let tok = read_btrfs_state_token(&uuid_dir)?;
+        (has_no_pending_reservations(&uuid_dir) && read_btrfs_state_token(&uuid_dir) == Some(tok))
+            .then_some(tok)
     }
 
     /// True iff `mount_path` is on Btrfs at exact `saved_gen` with zero uncommitted edits:
     /// 1. Fast path (zero `syncfs` on busy drives): returns `false` immediately when sysfs
-    ///    `generation != saved_gen`.
+    ///    `(commits16 | gen48) != saved_gen`.
     /// 2. Confirm path: commits any dirty in-RAM Btrfs transaction via `syncfs(dir_fd)` (a `<0.05 ms`
     ///    no-op when clean), verifies zero pending metadata/data reservations, and re-reads
-    ///    `generation == saved_gen`.
+    ///    `(commits16 | gen48) == saved_gen`.
     pub fn is_btrfs_generation_clean(mount_path: &Path, saved_gen: u64) -> bool {
         if saved_gen == 0 {
             return false;
@@ -725,14 +758,13 @@ mod imp {
         let Some(uuid_dir) = find_btrfs_sysfs_dir(mount_path) else {
             return false;
         };
-        let gen_path = uuid_dir.join("generation");
-        if read_sysfs_u64(&gen_path) != Some(saved_gen) {
+        if read_btrfs_state_token(&uuid_dir) != Some(saved_gen) {
             return false;
         }
         syncfs_dir(mount_path)
-            && read_sysfs_u64(&gen_path) == Some(saved_gen)
+            && read_btrfs_state_token(&uuid_dir) == Some(saved_gen)
             && has_no_pending_reservations(&uuid_dir)
-            && read_sysfs_u64(&gen_path) == Some(saved_gen)
+            && read_btrfs_state_token(&uuid_dir) == Some(saved_gen)
     }
 }
 
@@ -745,6 +777,11 @@ use std::path::Path;
 #[cfg(not(target_os = "linux"))]
 pub fn is_btrfs_path(_path: &Path) -> bool {
     false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn btrfs_token_raw_gen(token: u64) -> u64 {
+    token & ((1u64 << 48) - 1)
 }
 
 #[cfg(not(target_os = "linux"))]

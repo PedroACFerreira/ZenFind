@@ -592,9 +592,29 @@ impl MmapIndex {
             .any(|&(p, r)| p == dir_id && !delta.is_base_deleted(r))
     }
 
+    #[inline]
+    pub(crate) fn full_root_or_name_bytes(&self, entry_id: u32) -> &[u8] {
+        let nb = self.name_bytes(entry_id);
+        if nb.len() >= 255
+            && self
+                .entries()
+                .get(entry_id as usize)
+                .is_some_and(|e| e.is_dir())
+            && self.dir_parent_of(entry_id) == u32::MAX
+        {
+            let pos = self.roots.partition_point(|r| r.entry_id <= entry_id);
+            if let Some(r) = pos.checked_sub(1).and_then(|i| self.roots.get(i))
+                && r.entry_id == entry_id
+            {
+                return r.path.as_bytes();
+            }
+        }
+        nb
+    }
+
     /// Last path segment of a root entry, whose stored name is its full path.
     pub(crate) fn root_leaf_name(&self, root_entry_id: u32) -> &[u8] {
-        let nb = self.name_bytes(root_entry_id);
+        let nb = self.full_root_or_name_bytes(root_entry_id);
         &nb[memchr::memrchr(b'/', nb).map_or(0, |p| p + 1)..]
     }
 
@@ -1438,8 +1458,17 @@ impl MmapIndex {
         let mut chain: [u32; 64] = [0; 64];
         let mut overflow: Vec<u32> = Vec::new();
         let depth = self.collect_ancestor_chain(entry_id, &mut chain, &mut overflow);
-        for &id in overflow.iter().rev().chain(chain[..depth].iter().rev()) {
-            on_seg(self.name_bytes(id));
+        for (idx, &id) in overflow
+            .iter()
+            .rev()
+            .chain(chain[..depth].iter().rev())
+            .enumerate()
+        {
+            if idx == 0 {
+                on_seg(self.full_root_or_name_bytes(id));
+            } else {
+                on_seg(self.name_bytes(id));
+            }
         }
     }
 

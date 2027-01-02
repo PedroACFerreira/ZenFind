@@ -999,6 +999,12 @@ fn backup_existing_skill(sf: &Path, cur: &[u8]) -> std::io::Result<()> {
     fs::copy(sf, dest).map(|_| ())
 }
 
+fn is_zenfind_skill(b: &[u8]) -> bool {
+    b == EMBEDDED_SKILL_MD.as_bytes()
+        || b.starts_with(b"---\nname: zenfind\n")
+        || b.starts_with(b"---\r\nname: zenfind\r\n")
+}
+
 fn ensure_agent_skills(home: &Path, fix: bool) -> (usize, usize, usize, usize) {
     let (mut present_roots, mut installed, mut fixed, mut errors) =
         (0usize, 0usize, 0usize, 0usize);
@@ -1022,7 +1028,12 @@ fn ensure_agent_skills(home: &Path, fix: bool) -> (usize, usize, usize, usize) {
             if fix {
                 match fs::read(&sf) {
                     Ok(cur) if cur != EMBEDDED_SKILL_MD.as_bytes() => {
-                        if backup_existing_skill(&sf, &cur)
+                        let bak_res = if is_zenfind_skill(&cur) {
+                            Ok(())
+                        } else {
+                            backup_existing_skill(&sf, &cur)
+                        };
+                        if bak_res
                             .and_then(|()| {
                                 write_preserving_mode(&sf, EMBEDDED_SKILL_MD.as_bytes(), 0o644)
                             })
@@ -1330,8 +1341,18 @@ fn unwire_in(home: &Path, cfg_dir: &Path, shim_bin: &Path) -> Result<(), (PathBu
         let file = skill_file(home, agent_root);
         let bak = with_suffix(&file, ".bak");
         match fs::read(&file) {
-            Ok(cur) if cur == EMBEDDED_SKILL_MD.as_bytes() => {
-                if fs::symlink_metadata(&bak).is_ok() {
+            Ok(cur) if is_zenfind_skill(&cur) => {
+                let has_user_bak = if fs::symlink_metadata(&bak).is_ok() {
+                    if fs::read(&bak).is_ok_and(|b| is_zenfind_skill(&b)) {
+                        let _ = fs::remove_file(&bak);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if has_user_bak {
                     if let Err(e) = fs::rename(&bak, &file) {
                         failures.push(format!(
                             "could not restore {} to {}: {e}",

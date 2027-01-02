@@ -150,7 +150,7 @@ impl MmapIndex {
                 cur = sub_end;
             }
             nodes[rel] = Some(RawDirNode {
-                name: self.name_bytes(id).to_vec(),
+                name: self.full_root_or_name_bytes(id).to_vec(),
                 mtime_sec: self.mtime_of(id),
                 names,
                 files,
@@ -287,7 +287,7 @@ impl MmapIndex {
                 }
             }
             nodes[rel] = Some(RawDirNode {
-                name: self.name_bytes(id).to_vec(),
+                name: self.full_root_or_name_bytes(id).to_vec(),
                 mtime_sec: self.mtime_of(id),
                 names,
                 files,

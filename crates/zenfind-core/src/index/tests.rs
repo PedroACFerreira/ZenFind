@@ -1028,5 +1028,28 @@ fn regex_required_literals_case_sensitivity_posix_glob_classes_and_transient_mou
     assert_eq!(listing.total_matches, 2);
     assert!(bytes.windows(8).any(|w| w == b"alpha.rs"));
     assert!(bytes.windows(7).any(|w| w == b"beta.rs"));
+
+    // Root path > 255 bytes must reconstruct full untruncated paths cleanly.
+    let long_root = d
+        .join("a".repeat(120))
+        .join("b".repeat(120))
+        .join("c".repeat(60));
+    fs::create_dir_all(&long_root).unwrap();
+    assert!(long_root.as_os_str().len() > 260);
+    fs::write(long_root.join("deep_leaf.rs"), b"fn ok() {}\n").unwrap();
+    let long_idx_path = d.join("long.zfn");
+    build_index_with_logging(
+        std::slice::from_ref(&long_root),
+        Some(&long_idx_path),
+        false,
+    )
+    .unwrap();
+    let long_idx = MmapIndex::open(&long_idx_path).unwrap();
+    let mut rec_path = String::new();
+    long_idx.reconstruct_path(1, &mut rec_path);
+    assert!(
+        rec_path.ends_with("/deep_leaf.rs") && Path::new(&rec_path).is_file(),
+        "reconstructed path truncated or missing: {rec_path}"
+    );
     let _ = fs::remove_dir_all(&d);
 }

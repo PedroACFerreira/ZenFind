@@ -510,7 +510,8 @@ impl PathCache {
             if !self.parent_bytes.is_empty() && !self.parent_bytes.ends_with(b"/") {
                 self.parent_bytes.push(b'/');
             }
-            self.parent_bytes.extend_from_slice(base.name_bytes(id));
+            self.parent_bytes
+                .extend_from_slice(base.full_root_or_name_bytes(id));
             self.above.push((id, self.parent_bytes.len()));
         }
         if !self.chain.is_empty() {
@@ -548,14 +549,14 @@ impl PathCache {
         } else {
             b"/"
         };
-        [parent, sep, base.name_bytes(cref)]
+        [parent, sep, base.full_root_or_name_bytes(cref)]
     }
 
     /// `(path, length of the folder part, start of the name)`, with what is not UTF-8 replaced.
     #[inline]
     fn resolve(&mut self, base: &MmapIndex, id: u32) -> (&str, usize, usize) {
         self.load_parent(base, id);
-        let name = base.name_bytes(id);
+        let name = base.full_root_or_name_bytes(id);
         let parent_len = self.parent_bytes.len();
         self.path_bytes.clear();
         self.path_bytes.extend_from_slice(&self.parent_bytes);

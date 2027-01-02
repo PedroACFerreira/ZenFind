@@ -164,6 +164,7 @@ pub(super) enum FindExpr {
     PathRegex {
         re: regex::bytes::Regex,
         narrow_lits: Vec<String>,
+        ascii_locale_class: bool,
     },
     Type(u8),
     Stat(StatPred),
@@ -184,6 +185,18 @@ impl FindExpr {
 
     fn has_stat(&self) -> bool {
         self.any(&|x| matches!(x, Self::Stat(_)))
+    }
+
+    fn has_locale_regex(&self) -> bool {
+        self.any(&|x| {
+            matches!(
+                x,
+                Self::PathRegex {
+                    ascii_locale_class: true,
+                    ..
+                }
+            )
+        })
     }
 
     /// Whether a type test tells some of the non-folder types in `nondir` from the others.
@@ -233,7 +246,11 @@ impl FindExpr {
         match self {
             Self::Name { pat, case_fold } => Some(match_posix_glob(pat, name, !*case_fold)),
             Self::Path { pat, case_fold } => Some(match_posix_glob(pat, path, !*case_fold)),
-            Self::PathRegex { re, .. } => Some(re.is_match(path)),
+            Self::PathRegex {
+                re,
+                ascii_locale_class,
+                ..
+            } => (!*ascii_locale_class || path.is_ascii()).then(|| re.is_match(path)),
             Self::Type(m) => Some(m & kind != 0),
             _ => None,
         }
@@ -412,6 +429,7 @@ impl FindPlan {
     pub(super) fn needs_hold_flush(&self) -> bool {
         self.xdev
             || self.expr.has_stat()
+            || self.either(FindExpr::has_locale_regex)
             || self.either(|e| e.splits(self.type_mask & !TYPE_DIR))
             || self.printf_needs_stat()
     }
@@ -1049,7 +1067,11 @@ fn classify_find_branch<'a>(raw_b: &'a [&'a str]) -> Result<Branch<'a>, &'static
 
 fn is_pure_prune_expr(e: &FindExpr) -> bool {
     !e.any(&|x| match x {
-        FindExpr::Stat(_) => true,
+        FindExpr::Stat(_)
+        | FindExpr::PathRegex {
+            ascii_locale_class: true,
+            ..
+        } => true,
         FindExpr::Type(m) => *m != TYPE_DIR && *m != (ALL_TYPES & !TYPE_DIR),
         _ => false,
     })
@@ -1575,9 +1597,13 @@ impl<'a, 'w> FindParser<'a, 'w> {
             }
             "-regex" | "-iregex" => {
                 let pat = self.pull(bad)?;
-                let (re, narrow_lits) =
+                let (re, narrow_lits, ascii_locale_class) =
                     compile_find_regex(pat, *self.regex_kind, tok == "-iregex").ok_or(bad)?;
-                return Ok(FindExpr::PathRegex { re, narrow_lits });
+                return Ok(FindExpr::PathRegex {
+                    re,
+                    narrow_lits,
+                    ascii_locale_class,
+                });
             }
             "-type" => {
                 return Ok(FindExpr::Type(parse_type_mask(
@@ -1704,21 +1730,40 @@ fn parse_find_regex_kind(raw: &str) -> Option<FindRegexKind> {
     }
 }
 
-fn copy_find_regex_bracket(bytes: &[u8], start: usize, out: &mut String) -> Option<usize> {
+fn copy_find_regex_bracket(
+    bytes: &[u8],
+    start: usize,
+    out: &mut String,
+    saw_locale_class: &mut bool,
+) -> Option<usize> {
     let n = bytes.len();
     let mut i = start + 1;
-    out.push('[');
+    let mut br = String::with_capacity(24);
+    let mut has_posix_cls = false;
+    let mut has_non_ascii = false;
+    br.push('[');
     if i < n && bytes[i] == b'^' {
-        out.push('^');
+        br.push('^');
         i += 1;
     }
     if i < n && bytes[i] == b']' {
-        out.push_str("\\]");
+        br.push_str("\\]");
         i += 1;
     }
     while i < n {
         if bytes[i] == b']' {
-            out.push(']');
+            br.push(']');
+            if has_posix_cls {
+                if has_non_ascii {
+                    return None;
+                }
+                *saw_locale_class = true;
+                out.push_str("(?-u:");
+                out.push_str(&br);
+                out.push(')');
+            } else {
+                out.push_str(&br);
+            }
             return Some(i + 1);
         }
         if bytes[i] == b'[' && i + 1 < n {
@@ -1747,9 +1792,10 @@ fn copy_find_regex_bracket(bytes: &[u8], start: usize, out: &mut String) -> Opti
                 ) {
                     return None;
                 }
-                out.push_str("[:");
-                out.push_str(cls);
-                out.push_str(":]");
+                has_posix_cls = true;
+                br.push_str("[:");
+                br.push_str(cls);
+                br.push_str(":]");
                 i += close + 4;
                 continue;
             }
@@ -1762,23 +1808,24 @@ fn copy_find_regex_bracket(bytes: &[u8], start: usize, out: &mut String) -> Opti
             if !safe {
                 return None;
             }
-            out.push(lo as char);
-            out.push('-');
-            out.push(hi as char);
+            br.push(lo as char);
+            br.push('-');
+            br.push(hi as char);
             i += 3;
             continue;
         }
         let b = bytes[i];
         if b >= 0x80 {
+            has_non_ascii = true;
             let s = std::str::from_utf8(&bytes[i..]).ok()?;
             let ch = s.chars().next()?;
-            out.push(ch);
+            br.push(ch);
             i += ch.len_utf8();
         } else {
             if matches!(b, b'\\' | b'[' | b'-' | b'&' | b'~') {
-                out.push('\\');
+                br.push('\\');
             }
-            out.push(b as char);
+            br.push(b as char);
             i += 1;
         }
     }
@@ -1803,7 +1850,7 @@ fn compile_find_regex(
     pat: &str,
     kind: FindRegexKind,
     case_fold: bool,
-) -> Option<(regex::bytes::Regex, Vec<String>)> {
+) -> Option<(regex::bytes::Regex, Vec<String>, bool)> {
     if case_fold && !pat.is_ascii() && !super::is_utf8_locale() {
         return None;
     }
@@ -1812,6 +1859,7 @@ fn compile_find_regex(
     let mut out = String::with_capacity(n + 16);
     out.push_str("\\A(?:");
     let mut paren_depth = 0usize;
+    let mut saw_locale_class = false;
     let mut i = 0usize;
     while i < n {
         let b = bytes[i];
@@ -1858,17 +1906,37 @@ fn compile_find_regex(
                     }
                     (_, b'`') => out.push_str("\\A"),
                     (_, b'\'') => out.push_str("\\z"),
-                    (_, b'<') => out.push_str("(?-u:\\b{start})"),
-                    (_, b'>') => out.push_str("(?-u:\\b{end})"),
-                    (_, b'b') => out.push_str("(?-u:\\b)"),
-                    (_, b'B') => out.push_str("(?-u:\\B)"),
-                    (_, b'w') => out.push_str("(?-u:[[:alnum:]_])"),
-                    (_, b'W') => out.push_str("(?-u:[^[:alnum:]_])"),
+                    (_, b'<') => {
+                        saw_locale_class = true;
+                        out.push_str("(?-u:\\b{start})");
+                    }
+                    (_, b'>') => {
+                        saw_locale_class = true;
+                        out.push_str("(?-u:\\b{end})");
+                    }
+                    (_, b'b') => {
+                        saw_locale_class = true;
+                        out.push_str("(?-u:\\b)");
+                    }
+                    (_, b'B') => {
+                        saw_locale_class = true;
+                        out.push_str("(?-u:\\B)");
+                    }
+                    (_, b'w') => {
+                        saw_locale_class = true;
+                        out.push_str("(?-u:[[:alnum:]_])");
+                    }
+                    (_, b'W') => {
+                        saw_locale_class = true;
+                        out.push_str("(?-u:[^[:alnum:]_])");
+                    }
                     (FindRegexKind::PosixBasic | FindRegexKind::PosixExtended, b's') => {
-                        out.push_str("(?-u:[[:space:]])")
+                        saw_locale_class = true;
+                        out.push_str("(?-u:[[:space:]])");
                     }
                     (FindRegexKind::PosixBasic | FindRegexKind::PosixExtended, b'S') => {
-                        out.push_str("(?-u:[^[:space:]])")
+                        saw_locale_class = true;
+                        out.push_str("(?-u:[^[:space:]])");
                     }
                     (_, c) if c.is_ascii_punctuation() || c == b' ' => {
                         out.push('\\');
@@ -1879,7 +1947,7 @@ fn compile_find_regex(
                 i += 1;
             }
             b'[' => {
-                i = copy_find_regex_bracket(bytes, i, &mut out)?;
+                i = copy_find_regex_bracket(bytes, i, &mut out, &mut saw_locale_class)?;
             }
             b'.' | b'*' | b'^' | b'$' => {
                 if b == b'^' {
@@ -1965,13 +2033,14 @@ fn compile_find_regex(
     out.push_str("\\z");
     let body = &out[5..out.len() - 3];
     let narrow_lits = extract_regex_required_literals_min(body, !case_fold, 2);
+    let utf8_loc = super::is_utf8_locale();
     let re = regex::bytes::RegexBuilder::new(&out)
-        .unicode(super::is_utf8_locale())
+        .unicode(utf8_loc)
         .case_insensitive(case_fold)
         .dot_matches_new_line(kind != FindRegexKind::Emacs)
         .build()
         .ok()?;
-    Some((re, narrow_lits))
+    Some((re, narrow_lits, utf8_loc && saw_locale_class))
 }
 
 fn possible_types(e: &FindExpr) -> u8 {
@@ -2251,6 +2320,10 @@ fn eval_stat_pred(sp: &StatPred, ctx: &mut CandCtx<'_>) -> Result<bool, EvalErr>
 fn eval_find_expr(e: &FindExpr, ctx: &mut CandCtx<'_>, wanted_nondir: u8) -> Result<bool, EvalErr> {
     let v = e.eval(&mut |x| match x {
         FindExpr::Stat(sp) => eval_stat_pred(sp, ctx).map(Some),
+        FindExpr::PathRegex {
+            ascii_locale_class: true,
+            ..
+        } if !ctx.path.is_ascii() => Err(EvalErr::Stop(Stop::Source("unicode_regex_class"))),
         FindExpr::Type(m)
             if !ctx.known_exact_kind && !type_is_listed(*m, ctx.entry_kind, wanted_nondir) =>
         {
@@ -3166,12 +3239,16 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
                 any_target = true;
                 eval_pure_expr(&pr.expr, &t.printed(rel.as_bytes()), name, TYPE_DIR)
             } else {
-                true
+                !(t.root_kind == TYPE_DIR
+                    && (canon_str == "/"
+                        || (t.canon.starts_with(canon_str)
+                            && t.canon.as_bytes().get(canon_str.len()) == Some(&b'/'))))
             }
         }) && any_target
     };
     let single_canon_strip = (has_path
         && !has_stat
+        && !plan.expr.has_locale_regex()
         && plan.prune.is_none()
         && exact_nondir
         && plan.targets.len() == 1
@@ -3607,16 +3684,18 @@ mod round1_find_regex_tests {
         assert!(parse_find_regex_kind("awk").is_none());
         assert!(parse_find_regex_kind("posix-awk").is_none());
 
-        let (re_emacs, _) = compile_find_regex(".*a$b", FindRegexKind::Emacs, false).unwrap();
+        let (re_emacs, _, _) = compile_find_regex(".*a$b", FindRegexKind::Emacs, false).unwrap();
         assert!(re_emacs.is_match(b"./a$b"));
 
-        let (re_bre, _) = compile_find_regex(".*a$b", FindRegexKind::PosixBasic, false).unwrap();
+        let (re_bre, _, _) = compile_find_regex(".*a$b", FindRegexKind::PosixBasic, false).unwrap();
         assert!(re_bre.is_match(b"./a$b"));
 
-        let (re_ere, _) = compile_find_regex(".*a$b", FindRegexKind::PosixExtended, false).unwrap();
+        let (re_ere, _, _) =
+            compile_find_regex(".*a$b", FindRegexKind::PosixExtended, false).unwrap();
         assert!(!re_ere.is_match(b"./a$b"));
 
-        let (re_word, _) = compile_find_regex(r".*\<foo\>.*", FindRegexKind::Emacs, false).unwrap();
+        let (re_word, _, _) =
+            compile_find_regex(r".*\<foo\>.*", FindRegexKind::Emacs, false).unwrap();
         assert!(re_word.is_match(b"./foo-bar"));
         assert!(!re_word.is_match(b"./foobar"));
         assert!(!re_word.is_match(b"./xfoo"));

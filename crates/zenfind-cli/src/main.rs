@@ -1810,27 +1810,56 @@ fn parse_num_or_err<T: FromStr>(flag: &str, s: &str) -> io::Result<T> {
 
 /// `text` as a glob that matches just that.
 fn glob_literal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 4);
-    for c in text.chars() {
-        if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
-            out.push('\\');
+    let mut out = String::with_capacity(text.len() + 8);
+    #[cfg(windows)]
+    {
+        for c in text.chars() {
+            match c {
+                '\\' => out.push('/'),
+                '*' | '?' | '[' | ']' | '{' | '}' => out.extend(['[', c, ']']),
+                _ => out.push(c),
+            }
         }
-        out.push(c);
+    }
+    #[cfg(not(windows))]
+    {
+        for c in text.chars() {
+            if matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
     }
     out
 }
 
 /// A `find` pattern as a ZenFind glob: to `find`, braces are plain characters and `**` is just `*`.
 fn find_glob(pat: &str) -> String {
-    let mut out = String::with_capacity(pat.len() + 4);
+    let mut out = String::with_capacity(pat.len() + 8);
     let (mut chars, mut after_star) = (pat.chars(), false);
     while let Some(c) = chars.next() {
         match c {
             '*' if after_star => continue,
-            '{' | '}' => out.extend(['\\', c]),
+            '{' | '}' => {
+                #[cfg(windows)]
+                out.extend(['[', c, ']']);
+                #[cfg(not(windows))]
+                out.extend(['\\', c]);
+            }
             '\\' => {
-                out.push(c);
-                out.extend(chars.next());
+                #[cfg(windows)]
+                if let Some(esc) = chars.next() {
+                    if matches!(esc, '*' | '?' | '[' | ']' | '{' | '}') {
+                        out.extend(['[', esc, ']']);
+                    } else {
+                        out.push(esc);
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    out.push(c);
+                    out.extend(chars.next());
+                }
             }
             _ => out.push(c),
         }
@@ -1841,11 +1870,17 @@ fn find_glob(pat: &str) -> String {
 
 /// The glob for a `find -path` pattern, taken relative to the folder `dir` unless it can match anywhere.
 fn find_path_glob(dir: &str, pat: &str) -> String {
-    let rel = pat.strip_prefix("./");
-    if rel.is_none() && (pat.starts_with('/') || pat.contains(['*', '?', '['])) {
+    let rel = pat
+        .strip_prefix("./")
+        .or_else(|| cfg!(windows).then(|| pat.strip_prefix(".\\")).flatten());
+    if rel.is_none()
+        && (zenfind_core::paths::is_abs_bytes(pat.as_bytes())
+            || Path::new(pat).is_absolute()
+            || pat.contains(['*', '?', '[']))
+    {
         return find_glob(pat);
     }
-    let dir = glob_literal(dir.trim_end_matches('/'));
+    let dir = glob_literal(dir.trim_end_matches(['/', '\\']));
     format!("{dir}/{}", find_glob(rel.unwrap_or(pat)))
 }
 
