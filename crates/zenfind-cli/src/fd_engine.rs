@@ -705,6 +705,49 @@ fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
     terms.join(" ")
 }
 
+fn unescape_globset_utf8_hex(body: &str) -> Option<String> {
+    if !body.contains(r"\x") {
+        return Some(body.to_owned());
+    }
+    let b = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' && b.get(i + 1) == Some(&b'\\') {
+            out.push_str(r"\\");
+            i += 2;
+            continue;
+        }
+        if b[i] == b'\\'
+            && b.get(i + 1) == Some(&b'x')
+            && i + 4 <= b.len()
+            && let Ok(hi_str) = std::str::from_utf8(&b[i + 2..i + 4])
+            && let Ok(first_byte) = u8::from_str_radix(hi_str, 16)
+            && first_byte >= 0x80
+        {
+            let mut raw_utf8 = vec![first_byte];
+            i += 4;
+            while i + 4 <= b.len()
+                && b[i] == b'\\'
+                && b[i + 1] == b'x'
+                && let Ok(hs) = std::str::from_utf8(&b[i + 2..i + 4])
+                && let Ok(nb) = u8::from_str_radix(hs, 16)
+                && nb >= 0x80
+            {
+                raw_utf8.push(nb);
+                i += 4;
+            }
+            let decoded = std::str::from_utf8(&raw_utf8).ok()?;
+            out.push_str(&regex::escape(decoded));
+            continue;
+        }
+        let ch = body[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
 /// Convert an `fd` glob (`literal_separator = true`) into a Rust regex fragment using `globset::GlobBuilder`
 /// (the exact same glob compiler `fd` uses!) so `*` and `?` never cross `/`, `**` works in every position,
 /// and edge-case bracket classes (`[_-]`, `[!-a]`, `[!]a]`) always produce valid `regex::bytes::Regex` syntax.
@@ -720,7 +763,10 @@ fn fd_glob_to_regex(glob: &str) -> String {
             .strip_prefix('^')
             .and_then(|s| s.strip_suffix('$'))
             .unwrap_or(raw);
-        format!("(?:{body})")
+        match unescape_globset_utf8_hex(body) {
+            Some(uni) => format!("(?:{uni})"),
+            None => format!("(?-u:{body})"),
+        }
     } else {
         regex::escape(glob)
     }
