@@ -1307,7 +1307,8 @@ impl Inotify {
             }
             Err(_) => return false,
         };
-        for (dir, listed_sec, dirty_root) in batch {
+        let mut it = batch.into_iter();
+        while let Some((dir, listed_sec, dirty_root)) = it.next() {
             if self.stopping() {
                 return false;
             }
@@ -1316,6 +1317,9 @@ impl Inotify {
             }
             if !self.has_room(self.watched) {
                 self.st.mark_dirty_subtree(&dirty_root);
+                for (_, _, r) in it.by_ref() {
+                    self.st.mark_dirty_subtree(&r);
+                }
                 if let Ok(mut q) = self.st.unwatched_dirs.lock() {
                     let rest: Vec<Arc<Path>> = q.drain(..).map(|(_, _, r)| r).collect();
                     drop(q);
@@ -1337,6 +1341,17 @@ impl Inotify {
                 }
                 None if !self.has_room(self.watched) => {
                     self.st.mark_dirty_subtree(&dirty_root);
+                    for (_, _, r) in it.by_ref() {
+                        self.st.mark_dirty_subtree(&r);
+                    }
+                    if let Ok(mut q) = self.st.unwatched_dirs.lock() {
+                        let rest: Vec<Arc<Path>> = q.drain(..).map(|(_, _, r)| r).collect();
+                        drop(q);
+                        for r in rest {
+                            self.st.mark_dirty_subtree(&r);
+                        }
+                    }
+                    return false;
                 }
                 _ => {}
             }
@@ -2062,7 +2077,7 @@ impl Inotify {
                     .is_none_or(|cid| {
                         subtree_dir_count(&self.watched_base, cid) <= SUBTREE_DIR_BUDGET / 2
                     });
-                if base_fits && subtree_fits_budget(&child_path, SUBTREE_DIR_BUDGET / 2) {
+                if base_fits && subtree_fits_budget(&child_path, &self.st, SUBTREE_DIR_BUDGET / 2) {
                     batch.push((child_path.clone(), false, parent_base_id));
                     batch.push((child_path.clone(), true, parent_base_id));
                 }

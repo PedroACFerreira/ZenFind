@@ -145,6 +145,7 @@ pub(super) enum StatPred {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FindRegexKind {
     Emacs,
+    FindutilsDefault,
     PosixBasic,
     PosixExtended,
 }
@@ -1723,7 +1724,8 @@ impl<'a, 'w> FindParser<'a, 'w> {
 
 fn parse_find_regex_kind(raw: &str) -> Option<FindRegexKind> {
     match raw {
-        "emacs" | "findutils-default" => Some(FindRegexKind::Emacs),
+        "emacs" => Some(FindRegexKind::Emacs),
+        "findutils-default" => Some(FindRegexKind::FindutilsDefault),
         "posix-basic" | "grep" | "sed" => Some(FindRegexKind::PosixBasic),
         "posix-extended" | "posix-egrep" | "egrep" => Some(FindRegexKind::PosixExtended),
         _ => None,
@@ -1733,6 +1735,7 @@ fn parse_find_regex_kind(raw: &str) -> Option<FindRegexKind> {
 fn copy_find_regex_bracket(
     bytes: &[u8],
     start: usize,
+    allow_posix_classes: bool,
     out: &mut String,
     saw_locale_class: &mut bool,
 ) -> Option<usize> {
@@ -1772,6 +1775,9 @@ fn copy_find_regex_bracket(
                 return None;
             }
             if next == b':' {
+                if !allow_posix_classes {
+                    return None;
+                }
                 let close = bytes[i + 2..].windows(2).position(|w| w == b":]")?;
                 let cls = std::str::from_utf8(&bytes[i + 2..i + 2 + close]).ok()?;
                 if !matches!(
@@ -1872,15 +1878,30 @@ fn compile_find_regex(
                 let esc = bytes[i];
                 match (kind, esc) {
                     (_, b'1'..=b'9') => return None,
-                    (FindRegexKind::Emacs | FindRegexKind::PosixBasic, b'(') => {
+                    (
+                        FindRegexKind::Emacs
+                        | FindRegexKind::FindutilsDefault
+                        | FindRegexKind::PosixBasic,
+                        b'(',
+                    ) => {
                         paren_depth += 1;
                         out.push('(');
                     }
-                    (FindRegexKind::Emacs | FindRegexKind::PosixBasic, b')') => {
+                    (
+                        FindRegexKind::Emacs
+                        | FindRegexKind::FindutilsDefault
+                        | FindRegexKind::PosixBasic,
+                        b')',
+                    ) => {
                         paren_depth = paren_depth.checked_sub(1)?;
                         out.push(')');
                     }
-                    (FindRegexKind::Emacs | FindRegexKind::PosixBasic, b'|') => {
+                    (
+                        FindRegexKind::Emacs
+                        | FindRegexKind::FindutilsDefault
+                        | FindRegexKind::PosixBasic,
+                        b'|',
+                    ) => {
                         out.push('|');
                     }
                     (FindRegexKind::PosixBasic, b'+' | b'?') => out.push(esc as char),
@@ -1947,7 +1968,17 @@ fn compile_find_regex(
                 i += 1;
             }
             b'[' => {
-                i = copy_find_regex_bracket(bytes, i, &mut out, &mut saw_locale_class)?;
+                let allow_posix_cls = matches!(
+                    kind,
+                    FindRegexKind::PosixBasic | FindRegexKind::PosixExtended
+                );
+                i = copy_find_regex_bracket(
+                    bytes,
+                    i,
+                    allow_posix_cls,
+                    &mut out,
+                    &mut saw_locale_class,
+                )?;
             }
             b'.' | b'*' | b'^' | b'$' => {
                 if b == b'^' {
@@ -1975,7 +2006,12 @@ fn compile_find_regex(
                 i += 1;
             }
             b'+' | b'?' => {
-                if matches!(kind, FindRegexKind::Emacs | FindRegexKind::PosixExtended) {
+                if matches!(
+                    kind,
+                    FindRegexKind::Emacs
+                        | FindRegexKind::FindutilsDefault
+                        | FindRegexKind::PosixExtended
+                ) {
                     out.push(b as char);
                 } else {
                     out.push('\\');

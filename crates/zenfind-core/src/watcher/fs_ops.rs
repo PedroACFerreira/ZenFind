@@ -1016,7 +1016,7 @@ pub(super) fn index_new_ignored_subtrees(
 
 /// Check if an on-disk directory subtree has at most `limit` directories without mutating `live`.
 #[cfg(target_os = "linux")]
-pub(super) fn subtree_fits_budget(root_dir: &Path, limit: usize) -> bool {
+pub(super) fn subtree_fits_budget(root_dir: &Path, st: &WatchState, limit: usize) -> bool {
     let mut subq = VecDeque::from([root_dir.to_path_buf()]);
     let mut seen = 0usize;
     while let Some(d) = subq.pop_front() {
@@ -1026,7 +1026,9 @@ pub(super) fn subtree_fits_budget(root_dir: &Path, limit: usize) -> bool {
         }
         let mut hit_ignored = false;
         read_real_subdirs_nofollow(&d, |ep, name_bytes| {
-            if is_watch_skipped_dir_name(name_bytes) {
+            if is_watch_skipped_dir_name(name_bytes)
+                || st.is_user_watch_skipped(ep.as_os_str().as_bytes())
+            {
                 hit_ignored = true;
                 return false;
             }

@@ -549,7 +549,7 @@ pub fn plan_zfd(raw_args: &[OsString]) -> Result<FdPlan, &'static str> {
         .search_paths
         .iter()
         .chain(args)
-        .any(|s| s.starts_with('/'));
+        .any(|s| Path::new(s).is_absolute() || zenfind_core::paths::is_abs_bytes(s.as_bytes()));
     let strip_prefix =
         (!flags.absolute_path && !any_cli_abs && dirs.iter().all(|d| d.starts_with(&cwd)))
             .then(|| dir_slash_prefix(&cwd));
@@ -598,22 +598,35 @@ fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
             _ => Vec::new(),
         };
         terms.push(if flags.full_path && eff_kind == FdPatKind::Glob {
-            let full_path_term = |raw_a: &String| {
-                let a = raw_a.strip_prefix("./").unwrap_or(raw_a);
-                let full_re = if a == "**" {
-                    format!("^{root_px}/.*$")
-                } else if let Some(rest) = a.strip_prefix("**/") {
-                    format!("^{root_px}/(?:.+/)?{}$", fd_glob_to_regex(rest))
-                } else if a.starts_with('/') {
-                    format!("^{}$", fd_glob_to_regex(a))
-                } else if a.starts_with('*') {
-                    format!("^(?:{root_px}/)?{}$", fd_glob_to_regex(a))
-                } else {
-                    format!("^{root_px}/{}$", fd_glob_to_regex(a))
-                };
-                quoted("pathregex", &full_re)
+            let full_re_parts: Vec<String> = alts
+                .iter()
+                .map(|raw_a| {
+                    let norm_a: std::borrow::Cow<'_, str> = if cfg!(windows) && raw_a.contains('\\')
+                    {
+                        std::borrow::Cow::Owned(raw_a.replace('\\', "/"))
+                    } else {
+                        std::borrow::Cow::Borrowed(raw_a.as_str())
+                    };
+                    let a = norm_a.strip_prefix("./").unwrap_or(&norm_a);
+                    if a == "**" {
+                        format!("^{root_px}/.*$")
+                    } else if let Some(rest) = a.strip_prefix("**/") {
+                        format!("^{root_px}/(?:.+/)?{}$", fd_glob_to_regex(rest))
+                    } else if zenfind_core::paths::is_abs_bytes(a.as_bytes()) {
+                        format!("^{}$", fd_glob_to_regex(a))
+                    } else if a.starts_with('*') {
+                        format!("^(?:{root_px}/)?{}$", fd_glob_to_regex(a))
+                    } else {
+                        format!("^{root_px}/{}$", fd_glob_to_regex(a))
+                    }
+                })
+                .collect();
+            let combined = if full_re_parts.len() == 1 {
+                full_re_parts.into_iter().next().unwrap()
+            } else {
+                format!("(?:{})", full_re_parts.join("|"))
             };
-            one_of(&alts.iter().map(full_path_term).collect::<Vec<_>>())
+            quoted("pathregex", &combined)
         } else if alts.len() > 1 {
             one_of(&alts.iter().map(|a| quoted("glob", a)).collect::<Vec<_>>())
         } else {
@@ -659,8 +672,14 @@ fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
     }
 
     for ex in &flags.excludes {
-        let dir_only = ex.ends_with('/');
-        let raw_trimmed = ex.trim_end_matches('/').trim_start_matches("./");
+        let ex_norm: std::borrow::Cow<'_, str> = if cfg!(windows) && ex.contains('\\') {
+            std::borrow::Cow::Owned(ex.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(ex.as_str())
+        };
+        let dir_only = ex_norm.ends_with('/');
+        let raw_trimmed = ex_norm.trim_end_matches('/').trim_start_matches("./");
+        let mut base_res: Vec<String> = Vec::new();
         for trimmed in expand_brace_globs(raw_trimmed, 64) {
             let (up, rest) = if let Some(rest) = trimmed.strip_prefix("**/") {
                 ("(?:.+/)?", rest)
@@ -686,8 +705,15 @@ fn build_branch_query(plan: &FdPlan, search_dir: &Path) -> String {
                 }
                 continue;
             }
+            base_res.push(format!("{root_px}/{up}{}", fd_glob_to_regex(rest)));
+        }
+        if !base_res.is_empty() {
             // Real `fd` evaluates `-E` / `--exclude` globs case-sensitively regardless of `-i`!
-            let base_re = format!("(?-i)^{root_px}/{up}{}", fd_glob_to_regex(rest));
+            let base_re = if base_res.len() == 1 {
+                format!("(?-i)^{}", base_res[0])
+            } else {
+                format!("(?-i)^(?:{})", base_res.join("|"))
+            };
             if dir_only {
                 terms.push(format!(
                     "!{}",

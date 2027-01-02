@@ -516,13 +516,17 @@ pub(super) fn ensure_locale_init() {
 }
 
 pub(super) fn is_utf8_locale() -> bool {
-    ["LC_ALL", "LC_CTYPE", "LANG"]
+    match ["LC_ALL", "LC_CTYPE", "LANG"]
         .iter()
         .find_map(|k| env::var(k).ok().filter(|v| !v.is_empty()))
-        .is_some_and(|v| {
+    {
+        Some(v) => {
             let v = v.to_ascii_lowercase();
             v.contains("utf-8") || v.contains("utf8")
-        })
+        }
+        // musl `setlocale(LC_CTYPE, "")` installs `C.UTF-8` when locale env vars are unset.
+        None => cfg!(target_env = "musl"),
+    }
 }
 
 fn skip_posix_glob_bracket(rest: &[u8]) -> Option<usize> {
