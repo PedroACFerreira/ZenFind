@@ -394,23 +394,19 @@ fn resolve_safe_user_file(home: &Path, raw: &Path) -> Option<PathBuf> {
         (path_starts_with_dir(p, home) || path_starts_with_dir(p, &canon_home))
             && !is_protected_path_str(&p.to_string_lossy())
     };
-    let parent = raw.parent()?;
-    let mut resolved_parent: Option<PathBuf> = None;
-    if let Ok(pm) = fs::symlink_metadata(parent) {
-        let cp = if pm.file_type().is_symlink() {
-            fs::canonicalize(parent).ok()?
-        } else {
-            parent.to_path_buf()
-        };
-        if !cp.is_dir() || !in_home(&cp) || !is_user_owned(&cp) {
-            return None;
+    let _ = raw.parent()?;
+    let mut effective = raw.to_path_buf();
+    for anc in raw.ancestors().skip(1) {
+        if fs::symlink_metadata(anc).is_ok() {
+            let cp = fs::canonicalize(anc).ok()?;
+            if !cp.is_dir() || !in_home(&cp) || !is_user_owned(&cp) {
+                return None;
+            }
+            let rel = raw.strip_prefix(anc).ok()?;
+            effective = cp.join(rel);
+            break;
         }
-        resolved_parent = Some(cp);
     }
-    let effective = match &resolved_parent {
-        Some(cp) => cp.join(raw.file_name()?),
-        None => raw.to_path_buf(),
-    };
     match fs::symlink_metadata(&effective) {
         Ok(m) if m.file_type().is_symlink() => {
             let target = fs::canonicalize(&effective).ok()?;

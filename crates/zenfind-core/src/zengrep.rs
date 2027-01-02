@@ -548,8 +548,8 @@ pub fn search_indexed_contents(
 /// True when `scope` is a broad umbrella root that should never trigger an unbounded direct crawl.
 #[inline]
 fn is_umbrella_scope(scope: &str) -> bool {
-    let trimmed = scope.trim_end_matches('/');
-    trimmed.is_empty() || crate::paths::is_umbrella_root(Path::new(trimmed))
+    let trimmed = crate::paths::trim_trailing_slash(scope);
+    trimmed.is_empty() || trimmed == "/" || crate::paths::is_umbrella_root(Path::new(trimmed))
 }
 
 /// Returns `Some(scope_dir)` when `query` is a pure single-directory scope with no ZenFind-only

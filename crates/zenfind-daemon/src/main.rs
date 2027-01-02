@@ -1617,11 +1617,25 @@ impl ServerCtx {
                     }
                 } else if base_root_paths.iter().any(|p| p.parent().is_none()) {
                     let before_len = job.target_roots.len();
-                    job.target_roots.retain(|r| {
-                        let s = r.to_string_lossy();
-                        !zenfind_core::scanner::is_transient_mount_path(&s)
-                            && (r.parent().is_none() || !is_excluded_path(&s))
-                    });
+                    let kept: Vec<PathBuf> = job
+                        .target_roots
+                        .iter()
+                        .filter(|r| {
+                            let s = r.to_string_lossy();
+                            !zenfind_core::scanner::is_transient_mount_path(&s)
+                                && (s == "/" || !is_excluded_path(&s))
+                        })
+                        .cloned()
+                        .collect();
+                    if !kept.is_empty()
+                        || discover_local_mounts().iter().any(|dm| {
+                            let s = dm.path.to_string_lossy();
+                            !is_excluded_path(&s)
+                                && !zenfind_core::scanner::is_transient_mount_path(&s)
+                        })
+                    {
+                        job.target_roots = kept;
+                    }
                     dropped_transient_roots = job.target_roots.len() < before_len;
                     for dm in discover_local_mounts() {
                         if !is_excluded_path(&dm.path.to_string_lossy())

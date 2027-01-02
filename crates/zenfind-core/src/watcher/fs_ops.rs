@@ -840,7 +840,8 @@ pub(super) fn drain_ignored_queue(
         if listed_ok {
             st.queue_watch_at(&d, listed_sec, &root);
         } else if stat_dir_nofollow(&d).is_some() || out_of_fds() {
-            // Still there but not readable right now: nothing else would ever come back to it.
+            // Unlike the inline walk, the parent's watch is only queued (not yet armed), so a
+            // closed folder (`chmod 000`) could reopen before the parent watch is active; flag it.
             st.mark_dirty_subtree(&d);
             st.request_reconcile();
         }

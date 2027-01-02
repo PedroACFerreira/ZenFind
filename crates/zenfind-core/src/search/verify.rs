@@ -1038,7 +1038,13 @@ fn base_dir_child_counts_live(
     let has_live_kids = delta.alive_count > 0 && delta.live_nonempty(base).contains(&id);
     if !has_live_kids {
         let end = base.subtree_end_of(id);
-        if !delta.has_deletions_in_range(id.saturating_add(1), end) {
+        if !delta.has_deletions_in_range(id.saturating_add(1), end)
+            && !(delta.has_deletions()
+                && base
+                    .nested_roots()
+                    .iter()
+                    .any(|&(pid, r)| pid == id && delta.is_base_deleted(r)))
+        {
             return base.direct_child_counts(id);
         }
         return merged_dir_child_counts(base, delta, Some(id), "");

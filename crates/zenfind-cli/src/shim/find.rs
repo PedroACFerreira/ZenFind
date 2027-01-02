@@ -2801,7 +2801,12 @@ pub(super) fn real_find_is_bsd() -> bool {
         target_os = "android",
     )) && resolve_real_bin(ProgKind::Find)
         .and_then(|(p, _)| fs::canonicalize(p).ok())
-        .is_some_and(|p| p == Path::new("/usr/bin/find") || p == Path::new("/bin/find"))
+        .is_some_and(|p| {
+            matches!(
+                p.to_str(),
+                Some("/usr/bin/find" | "/bin/find" | "/system/bin/find" | "/system/bin/toybox")
+            )
+        })
 }
 
 /// Whether BSD and GNU `find` print the same for `args`. They differ in rounding sizes and ages, in
