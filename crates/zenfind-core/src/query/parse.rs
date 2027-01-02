@@ -293,11 +293,25 @@ fn expand_macro(tok: &str) -> Option<&'static [&'static str]> {
 }
 
 #[inline]
-fn is_word_or_at(bytes: &[u8], i: usize) -> bool {
+fn is_word_or_at_str(s: &str, i: usize) -> bool {
+    let bytes = s.as_bytes();
     i + 2 <= bytes.len()
         && &bytes[i..i + 2] == b"OR"
-        && (i == 0 || bytes[i - 1].is_ascii_whitespace())
-        && (i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace())
+        && (i == 0 || s[..i].chars().next_back().is_some_and(char::is_whitespace))
+        && (i + 2 == bytes.len() || s[i + 2..].chars().next().is_some_and(char::is_whitespace))
+}
+
+#[inline]
+fn is_word_or_at(bytes: &[u8], i: usize) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => is_word_or_at_str(s, i),
+        Err(_) => {
+            i + 2 <= bytes.len()
+                && &bytes[i..i + 2] == b"OR"
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+                && (i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace())
+        }
+    }
 }
 
 /// Returns `(negated, prefix_end)` when `bytes[pos]` (`b'<'`) opens a genuine `<...>` group.
@@ -422,6 +436,62 @@ fn split_top_level_or_clauses(q: &str) -> Vec<&str> {
     out
 }
 
+/// Split an already group-expanded query on every top-level `|` or standalone `OR` using the
+/// exact same quote and whitespace rules as `tokenize`, so `compose_filtered_query` cannot leave
+/// any branch without `filter_clauses`.
+fn split_expanded_or_clauses(q: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut cur_word_start = 0usize;
+    let mut cur_word_had_quote = false;
+    let mut in_quotes = false;
+    let bytes = q.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let ch = q[i..].chars().next().unwrap();
+        let clen = ch.len_utf8();
+        if ch == '"' {
+            cur_word_had_quote = true;
+            if in_quotes && bytes.get(i + 1) == Some(&b'"') {
+                i += 2;
+                continue;
+            }
+            in_quotes = !in_quotes;
+            i += 1;
+            continue;
+        }
+        if !in_quotes {
+            if ch == '|' {
+                if !cur_word_had_quote && token_keeps_inline_pipe(&q[cur_word_start..i]) {
+                    i += 1;
+                    continue;
+                }
+                out.push(q[start..i].trim());
+                start = i + 1;
+                cur_word_start = i + 1;
+                cur_word_had_quote = false;
+                i += 1;
+                continue;
+            }
+            if ch == 'O' && is_word_or_at_str(q, i) {
+                out.push(q[start..i].trim());
+                start = i + 2;
+                cur_word_start = i + 2;
+                cur_word_had_quote = false;
+                i += 2;
+                continue;
+            }
+            if ch.is_whitespace() {
+                cur_word_start = i + clen;
+                cur_word_had_quote = false;
+            }
+        }
+        i += clen;
+    }
+    out.push(q[start..].trim());
+    out
+}
+
 /// Compose a user query with optional UI/CLI filter clauses so every top-level `|` / `OR` branch
 /// inherits `filter_clauses` without risking unbalanced `<`/`>` group escape.
 pub fn compose_filtered_query(user_query: &str, filter_clauses: &[&str]) -> String {
@@ -433,8 +503,11 @@ pub fn compose_filtered_query(user_query: &str, filter_clauses: &[&str]) -> Stri
     if uq.is_empty() {
         return filters;
     }
-    let clauses = split_top_level_or_clauses(uq);
-    if clauses.len() <= 1 {
+    let Ok(expanded) = expand_groups(uq) else {
+        return format!("{filters} {uq}");
+    };
+    let clauses = split_expanded_or_clauses(&expanded);
+    if clauses.len() <= 1 && expanded == uq {
         format!("{filters} {uq}")
     } else {
         let mut parts = Vec::with_capacity(clauses.len());
@@ -1967,15 +2040,16 @@ fn split_group_alternatives(inner: &str) -> Vec<String> {
     while idx < ib.len() {
         let b = ib[idx];
         if b == b'"' {
+            if q && ib.get(idx + 1) == Some(&b'"') {
+                cur_word_had_quote = true;
+                seg.push_str("\"\"");
+                idx += 2;
+                continue;
+            }
             q = !q;
             cur_word_had_quote = true;
             seg.push('"');
             idx += 1;
-        } else if !q && b == b'\\' && idx + 1 < ib.len() {
-            seg.push('\\');
-            let next_ch = inner[idx + 1..].chars().next().unwrap();
-            seg.push(next_ch);
-            idx += 1 + next_ch.len_utf8();
         } else if !q && matches!(b, b'<' | b'>') {
             match b {
                 b'<' if !(idx > 0 && ib[idx - 1] == b':') => d += 1,

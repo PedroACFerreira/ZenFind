@@ -2331,24 +2331,46 @@ mod tests {
 
     #[test]
     fn find_patterns_keep_their_meaning_as_globs() {
-        for (pat, glob) in [
+        #[cfg(not(windows))]
+        let pat_cases = [
             ("*.rs", "*.rs"),
             ("{a,b}", r"\{a,b\}"),
             (r"\{a\*", r"\{a\*"),
             ("a**b", "a*b"),
             (r"\**", r"\**"),
             ("[ab]?", "[ab]?"),
-        ] {
+        ];
+        #[cfg(windows)]
+        let pat_cases = [
+            ("*.rs", "*.rs"),
+            ("{a,b}", "[{]a,b[}]"),
+            (r"\{a\*", r"\[{]a\[*]"),
+            ("a**b", "a*b"),
+            (r"\**", r"\[*]*"),
+            ("[ab]?", "[ab]?"),
+        ];
+        for (pat, glob) in pat_cases {
             assert_eq!(find_glob(pat), glob, "{pat}");
         }
-        for (dir, pat, glob) in [
+        #[cfg(not(windows))]
+        let path_cases = [
             ("/w/[slug]", "./*", r"/w/\[slug\]/*"),
             ("/w/{a,b}", "x", r"/w/\{a,b\}/x"),
             ("/w", "./foo", "/w/foo"),
             ("/", "./foo", "/foo"),
             ("/w", "*/foo", "*/foo"),
             ("/w", "/w/[ab]", "/w/[ab]"),
-        ] {
+        ];
+        #[cfg(windows)]
+        let path_cases = [
+            ("/w/[slug]", "./*", "/w/[[]slug[]]/*"),
+            ("/w/{a,b}", "x", "/w/[{]a,b[}]/x"),
+            ("/w", "./foo", "/w/foo"),
+            ("/", "./foo", "/foo"),
+            ("/w", "*/foo", "*/foo"),
+            ("/w", "/w/[ab]", "/w/[ab]"),
+        ];
+        for (dir, pat, glob) in path_cases {
             assert_eq!(find_path_glob(dir, pat), glob, "{dir} {pat}");
         }
     }

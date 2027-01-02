@@ -1394,8 +1394,11 @@ impl Inotify {
     /// Folders created live keep their watch across rescans, so the reserve would fill for good.
     /// Give back half of it, oldest first, from folders this pass did not ask for, and trim any
     /// excess if the user dynamically lowered the watch limit.
-    fn refill_reserve(&mut self, base: &MmapIndex, wanted: &[u64]) {
-        let keep = self.cap.saturating_sub(self.reserve() / 2);
+    fn refill_reserve(&mut self, base: &MmapIndex, wanted: &[u64], extra_room: usize) {
+        let keep = self
+            .cap
+            .saturating_sub(self.reserve() / 2)
+            .saturating_sub(extra_room);
         let mut sweep = |rev: bool, pred: &dyn Fn(u32) -> bool| {
             let len = self.wd_to_slot.len();
             for step in 0..len {
@@ -1528,6 +1531,7 @@ impl Inotify {
         let mut visited = 0usize;
         let mut skipped_dirs = 0usize;
         let mut capped_early = false;
+        let mut deferred_ids: Vec<u32> = Vec::new();
         while !self.stopping() {
             let Some(dir_id) = id_queue.pop_front() else {
                 let Some(next_tier) = seed_tiers.pop_front() else {
@@ -1547,10 +1551,6 @@ impl Inotify {
                 break;
             }
             if !already_watched {
-                if !self.has_room(self.watched) {
-                    capped_early = true;
-                    break;
-                }
                 base.reconstruct_path_bytes(dir_id, &mut path_buf);
                 let excluded = match std::str::from_utf8(&path_buf) {
                     Ok(s) => is_excluded_path(s),
@@ -1568,12 +1568,17 @@ impl Inotify {
                     skipped_dirs += subtree_dir_count(&base, dir_id);
                     continue;
                 }
-                let path = Path::new(std::ffi::OsStr::from_bytes(&path_buf));
-                let Some((is_new, _)) = self.add_watch(path, Some(dir_id), false) else {
-                    continue;
-                };
-                if rearming && is_new {
-                    self.catch_up(path, &base, dir_id);
+                if self.watched < self.cap {
+                    let path = Path::new(std::ffi::OsStr::from_bytes(&path_buf));
+                    let Some((is_new, _)) = self.add_watch(path, Some(dir_id), false) else {
+                        clear_bit(&mut wanted, dir_rank(&base, dir_id));
+                        continue;
+                    };
+                    if rearming && is_new {
+                        self.catch_up(path, &base, dir_id);
+                    }
+                } else {
+                    deferred_ids.push(dir_id);
                 }
             }
             visited += 1;
@@ -1640,7 +1645,32 @@ impl Inotify {
             });
         }
 
-        self.refill_reserve(&base, &wanted);
+        self.refill_reserve(&base, &wanted, deferred_ids.len());
+        for (i, dir_id) in deferred_ids.into_iter().enumerate() {
+            if self.stopping() {
+                break;
+            }
+            if !self.has_room(self.watched) {
+                clear_bit(&mut wanted, dir_rank(&base, dir_id));
+                continue;
+            }
+            base.reconstruct_path_bytes(dir_id, &mut path_buf);
+            let path = Path::new(std::ffi::OsStr::from_bytes(&path_buf));
+            match self.add_watch(path, Some(dir_id), false) {
+                Some((is_new, _)) => {
+                    if rearming && is_new {
+                        self.catch_up(path, &base, dir_id);
+                    }
+                }
+                None => {
+                    clear_bit(&mut wanted, dir_rank(&base, dir_id));
+                }
+            }
+            if i.is_multiple_of(256) {
+                self.drain_events(0);
+            }
+        }
+        self.refill_reserve(&base, &wanted, 0);
 
         if capped_early || !self.user_watch_skips.is_empty() {
             skipped_dirs = count_total_skipped_dirs(&base, &self.user_watch_skips);
