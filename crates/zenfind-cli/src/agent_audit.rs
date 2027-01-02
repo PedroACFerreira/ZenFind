@@ -395,6 +395,7 @@ fn resolve_safe_user_file(home: &Path, raw: &Path) -> Option<PathBuf> {
             && !is_protected_path_str(&p.to_string_lossy())
     };
     let parent = raw.parent()?;
+    let mut resolved_parent: Option<PathBuf> = None;
     if let Ok(pm) = fs::symlink_metadata(parent) {
         let cp = if pm.file_type().is_symlink() {
             fs::canonicalize(parent).ok()?
@@ -404,15 +405,22 @@ fn resolve_safe_user_file(home: &Path, raw: &Path) -> Option<PathBuf> {
         if !cp.is_dir() || !in_home(&cp) || !is_user_owned(&cp) {
             return None;
         }
+        resolved_parent = Some(cp);
     }
-    match fs::symlink_metadata(raw) {
+    let effective = match &resolved_parent {
+        Some(cp) => cp.join(raw.file_name()?),
+        None => raw.to_path_buf(),
+    };
+    match fs::symlink_metadata(&effective) {
         Ok(m) if m.file_type().is_symlink() => {
-            let target = fs::canonicalize(raw).ok()?;
+            let target = fs::canonicalize(&effective).ok()?;
             (target.is_file() && in_home(&target) && is_user_owned(&target)).then_some(target)
         }
-        Ok(m) => (m.is_file() && in_home(raw) && is_user_owned(raw)).then(|| raw.to_path_buf()),
+        Ok(m) => {
+            (m.is_file() && in_home(&effective) && is_user_owned(&effective)).then_some(effective)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            in_home(raw).then(|| raw.to_path_buf())
+            in_home(&effective).then_some(effective)
         }
         Err(_) => None,
     }

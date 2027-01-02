@@ -170,7 +170,11 @@ fn posix_to_rust_regex_with_locale(pat: &str, is_bre: bool) -> Option<(String, b
                     out.push('\\');
                     out.push(next);
                 }
-                other => out.push(other),
+                c if c.is_ascii_punctuation() || c == ' ' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                _ => return None,
             }
             i += next.len_utf8();
             continue;
@@ -306,14 +310,16 @@ pub(super) fn parse_plocate_args(raw_args: &[OsString]) -> Result<PlocatePlan, &
     if plan.ignore_case && plan.patterns.iter().any(|p| !p.is_ascii()) {
         return Err("unicode_fold");
     }
+    let utf8_loc = super::is_utf8_locale();
     for pat in &plan.patterns {
         let m = if let Some(is_bre) = plan.regex_mode {
             let (rust_re, saw_loc) =
                 posix_to_rust_regex_with_locale(pat, is_bre).ok_or("posix_regex")?;
-            plan.has_locale_regex |= super::is_utf8_locale() && saw_loc;
+            plan.has_locale_regex |= utf8_loc && saw_loc;
             PlocateMatcher::Regex(compile_bytes_regex(
                 &rust_re,
                 plan.ignore_case,
+                utf8_loc,
                 Some(4 * 1024 * 1024),
             )?)
         } else if has_glob_meta(pat) || (plan.ignore_case && !pat.is_ascii()) {
@@ -425,4 +431,18 @@ pub(super) fn run_plocate(plan: &PlocatePlan, sink: &mut Sink) -> Result<i32, St
         sink.lines = matched;
     }
     Ok(i32::from(matched == 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::posix_to_rust_regex_with_locale;
+
+    #[test]
+    fn posix_regex_rejects_non_posix_alpha_escapes_and_escapes_punctuation() {
+        assert!(posix_to_rust_regex_with_locale(r"lib\d", true).is_none());
+        assert!(posix_to_rust_regex_with_locale(r"foo\x41bar", false).is_none());
+        assert!(posix_to_rust_regex_with_locale(r"foo\nbar", false).is_none());
+        let (re, _) = posix_to_rust_regex_with_locale(r"foo\-bar\/baz", false).unwrap();
+        assert_eq!(re, r"foo\-bar\/baz");
+    }
 }

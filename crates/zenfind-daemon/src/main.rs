@@ -1618,7 +1618,9 @@ impl ServerCtx {
                 } else if base_root_paths.iter().any(|p| p.parent().is_none()) {
                     let before_len = job.target_roots.len();
                     job.target_roots.retain(|r| {
-                        !zenfind_core::scanner::is_transient_mount_path(&r.to_string_lossy())
+                        let s = r.to_string_lossy();
+                        !zenfind_core::scanner::is_transient_mount_path(&s)
+                            && (r.parent().is_none() || !is_excluded_path(&s))
                     });
                     dropped_transient_roots = job.target_roots.len() < before_len;
                     for dm in discover_local_mounts() {

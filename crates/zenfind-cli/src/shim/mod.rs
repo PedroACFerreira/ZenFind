@@ -676,10 +676,13 @@ pub(super) fn has_glob_meta(s: &str) -> bool {
 pub(super) fn compile_bytes_regex(
     rx: &str,
     ignore_case: bool,
+    unicode: bool,
     size_limit: Option<usize>,
 ) -> Result<regex::bytes::Regex, &'static str> {
     let mut b = regex::bytes::RegexBuilder::new(rx);
-    b.case_insensitive(ignore_case).dot_matches_new_line(true);
+    b.case_insensitive(ignore_case)
+        .unicode(unicode)
+        .dot_matches_new_line(true);
     if let Some(lim) = size_limit {
         b.size_limit(lim);
     }

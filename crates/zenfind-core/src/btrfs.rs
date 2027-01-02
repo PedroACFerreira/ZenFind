@@ -662,25 +662,20 @@ mod imp {
         token & BTRFS_RAW_GEN_MASK
     }
 
-    fn read_btrfs_commits(uuid_dir: &Path) -> u64 {
-        let Ok(mut f) = std::fs::File::open(uuid_dir.join("commit_stats")) else {
-            return 0;
-        };
+    fn read_btrfs_commits(uuid_dir: &Path) -> Option<u64> {
+        let mut f = std::fs::File::open(uuid_dir.join("commit_stats")).ok()?;
         let mut buf = [0u8; 128];
-        let Ok(n) = f.read(&mut buf) else {
-            return 0;
-        };
+        let n = f.read(&mut buf).ok()?;
         std::str::from_utf8(&buf[..n])
             .ok()
             .and_then(|s| s.lines().next())
             .and_then(|l| l.strip_prefix("commits "))
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
     }
 
     fn read_btrfs_state_token(uuid_dir: &Path) -> Option<u64> {
         let g = read_sysfs_u64(&uuid_dir.join("generation")).filter(|&g| g > 0)?;
-        let commits = read_btrfs_commits(uuid_dir);
+        let commits = read_btrfs_commits(uuid_dir)?;
         Some((g & BTRFS_RAW_GEN_MASK) | ((commits & 0xFFFF) << 48))
     }
 

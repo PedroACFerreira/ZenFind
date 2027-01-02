@@ -513,7 +513,7 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
             .unwrap_or_else(|| pat.chars().any(char::is_uppercase));
         let (rx, query) =
             fd_regex(pat, flags.pat_kind, match_case, flags.full_path).ok_or("complex_pattern")?;
-        matcher = Some(compile_bytes_regex(&rx, !match_case, None)?);
+        matcher = Some(compile_bytes_regex(&rx, !match_case, true, None)?);
         narrow = query;
     }
     let mut and_matchers = Vec::with_capacity(flags.and_patterns.len());
@@ -523,7 +523,7 @@ pub(super) fn parse_fd_args(raw_args: &[OsString], start_ns: i128) -> Result<FdP
             .unwrap_or_else(|| ap.chars().any(char::is_uppercase));
         let (rx, q) =
             fd_regex(ap, flags.pat_kind, match_case, flags.full_path).ok_or("complex_pattern")?;
-        and_matchers.push(compile_bytes_regex(&rx, !match_case, None)?);
+        and_matchers.push(compile_bytes_regex(&rx, !match_case, true, None)?);
         if !q.trim().is_empty() {
             narrow = format!("{narrow} {q}");
         }

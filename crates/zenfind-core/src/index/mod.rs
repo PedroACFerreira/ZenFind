@@ -595,7 +595,9 @@ impl MmapIndex {
     #[inline]
     pub(crate) fn full_root_or_name_bytes(&self, entry_id: u32) -> &[u8] {
         let nb = self.name_bytes(entry_id);
-        if nb.len() >= 255
+        // `clamp_name_255` backs up to a UTF-8 char boundary when a multibyte char straddles
+        // byte 255, producing 252..=255 bytes; consult `RootMeta.path` across that full range.
+        if nb.len() >= 252
             && self
                 .entries()
                 .get(entry_id as usize)

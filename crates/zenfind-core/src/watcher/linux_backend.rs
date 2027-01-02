@@ -314,6 +314,7 @@ pub(super) fn run_fanotify_loop(fan_fd: i32, live: Arc<LiveIndex>, st: &Arc<Watc
                 eprintln!(
                     "[zenfindd] warning: fanotify event queue overflowed — scheduling rescan"
                 );
+                handle_cache.clear();
                 st.lose_track();
                 off = ev_end;
                 continue;
@@ -357,8 +358,14 @@ pub(super) fn run_fanotify_loop(fan_fd: i32, live: Arc<LiveIndex>, st: &Arc<Watc
                                     &mount_fds,
                                     &mut handle_cache,
                                 ) {
-                                    HandleResolve::Stale => {}
+                                    HandleResolve::Stale => {
+                                        let cls = classify_watch_mask(meta.mask);
+                                        if cls.is_dir && cls.has_del {
+                                            handle_cache.clear();
+                                        }
+                                    }
                                     HandleResolve::Error => {
+                                        handle_cache.clear();
                                         st.lose_track();
                                     }
                                     HandleResolve::Resolved(dir_path) => {
@@ -374,6 +381,8 @@ pub(super) fn run_fanotify_loop(fan_fd: i32, live: Arc<LiveIndex>, st: &Arc<Watc
                                         // Invalidate handle cache BEFORE exclusion check so stale handles never linger!
                                         if cls.is_dir && cls.has_del {
                                             invalidate_handle_prefix(&mut handle_cache, &child);
+                                        } else if cls.is_dir && (meta.mask & FAN_MOVED_TO) != 0 {
+                                            handle_cache.clear();
                                         }
                                         let child_str = child.to_string_lossy();
                                         let real_user_can_traverse = unsafe {
