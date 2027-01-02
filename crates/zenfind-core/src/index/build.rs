@@ -785,9 +785,9 @@ pub fn build_index_selective_with_delta_and_manifest(
                     snap.base_built_unix_sec,
                     snap.base_entry_count,
                     snap.base_header_checksum,
-                    old.header.built_unix_sec,
-                    old.header.entry_count,
-                    old.header.checksum,
+                    old.header().built_unix_sec,
+                    old.header().entry_count,
+                    old.header().checksum,
                 );
                 None
             }
@@ -826,9 +826,14 @@ pub fn build_index_selective_with_delta_and_manifest(
     let mut seen_paths: FxHashSet<String> = FxHashSet::default();
 
     if roots.is_empty() {
+        let whole_disk = discovered.iter().any(|dm| dm.path.parent().is_none());
+        let mut online_devs: FxHashSet<u64> = FxHashSet::default();
         for dm in discovered {
             let pstr = dm.path.to_string_lossy().to_string();
             if seen_paths.insert(pstr.clone()) {
+                if dm.dev_id != 0 {
+                    online_devs.insert(dm.dev_id);
+                }
                 let old_idx = old_root_by_path.get(&pstr).copied();
                 planned.push(PlannedRoot {
                     path_str: pstr,
@@ -846,7 +851,13 @@ pub fn build_index_selective_with_delta_and_manifest(
                 .iter()
                 .map(|(i, p)| (i, *p))
             {
-                if !crate::scanner::is_excluded_path(r_path) && seen_paths.insert(r_path.clone()) {
+                let old_dev = old.roots[idx].dev_id;
+                let same_dev_online = old_dev != 0 && online_devs.contains(&old_dev);
+                if !crate::scanner::is_excluded_path(r_path)
+                    && (!whole_disk || !crate::scanner::is_transient_mount_path(r_path))
+                    && !same_dev_online
+                    && seen_paths.insert(r_path.clone())
+                {
                     planned.push(PlannedRoot {
                         path_str: r_path.clone(),
                         online_mount: None,
@@ -1111,7 +1122,7 @@ pub fn build_index_selective_with_delta_and_manifest(
         eprintln!(
             "[zenfindd] index ready: {} entries, {} dirs, {:.1} MiB (scan {} ms, build {} ms)",
             idx.entry_count(),
-            idx.header.dir_count,
+            idx.header().dir_count,
             file_size_bytes as f64 / (1024.0 * 1024.0),
             scan_ms,
             build_ms
@@ -1121,14 +1132,14 @@ pub fn build_index_selective_with_delta_and_manifest(
     Ok(SelectiveBuildReport {
         stats: BuildStats {
             entry_count: idx.entry_count(),
-            dir_count: idx.header.dir_count,
+            dir_count: idx.header().dir_count,
             root_count: idx.roots.len(),
             reused_roots,
             scanned_roots: scanned_roots_cnt,
             file_size_bytes,
             scan_ms,
             build_ms,
-            built_unix_sec: idx.header.built_unix_sec,
+            built_unix_sec: idx.header().built_unix_sec,
         },
         preserved_roots,
         failed_roots,

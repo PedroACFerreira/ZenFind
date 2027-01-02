@@ -321,9 +321,9 @@ fn child_is_gone(dir_fd: i32, name: &[u8], cstr_buf: &mut Vec<u8>) -> bool {
     cstr_buf.clear();
     cstr_buf.extend_from_slice(name);
     cstr_buf.push(0);
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut st: crate::UnixStat = unsafe { std::mem::zeroed() };
     let rc = unsafe {
-        libc::fstatat(
+        crate::unix_fstatat(
             dir_fd,
             cstr_buf.as_ptr().cast(),
             &mut st,
@@ -417,9 +417,9 @@ pub(super) fn nested_root_at<'a>(
 fn stat_dir_nofollow(path: &Path) -> Option<(u64, u64)> {
     let fd = open_dir_nofollow(path, libc::O_PATH)?;
     let _guard = FdGuard(fd);
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let ok =
-        unsafe { libc::fstat(fd, &mut st) == 0 } && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+    let mut st: crate::UnixStat = unsafe { std::mem::zeroed() };
+    let ok = unsafe { crate::unix_fstat(fd, &mut st) == 0 }
+        && (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
     ok.then_some((st.st_dev, crate::stat_ino(&st)))
 }
 
@@ -580,8 +580,8 @@ fn upsert_children_with_budget(
         return false;
     };
     let fd_guard = FdGuard(dir_fd);
-    let mut open_st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(dir_fd, &mut open_st) } != 0
+    let mut open_st: crate::UnixStat = unsafe { std::mem::zeroed() };
+    if unsafe { crate::unix_fstat(dir_fd, &mut open_st) } != 0
         || (open_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
     {
         return false;
@@ -609,9 +609,9 @@ fn upsert_children_with_budget(
             cstr_buf.clear();
             cstr_buf.extend_from_slice(name_bytes);
             cstr_buf.push(0);
-            let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+            let mut child_st: crate::UnixStat = unsafe { std::mem::zeroed() };
             if unsafe {
-                libc::fstatat(
+                crate::unix_fstatat(
                     dir_fd,
                     cstr_buf.as_ptr().cast(),
                     &mut child_st,

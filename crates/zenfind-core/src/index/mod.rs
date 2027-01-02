@@ -236,7 +236,7 @@ fn parse_and_verify_header(raw: &[u8]) -> io::Result<IndexHeader> {
 pub struct MmapIndex {
     pub(crate) mmap: RawMmap,
     pub path: PathBuf,
-    pub header: IndexHeader,
+    header: IndexHeader,
     pub roots: Vec<RootMeta>,
     pub ext_names: Vec<String>,
     ext_lookup: std::sync::OnceLock<FxHashMap<String, u16>>,
@@ -476,6 +476,11 @@ impl MmapIndex {
     }
 
     #[inline(always)]
+    pub fn header(&self) -> &IndexHeader {
+        &self.header
+    }
+
+    #[inline(always)]
     pub fn file_size_bytes(&self) -> u64 {
         self.mmap.len as u64
     }
@@ -492,16 +497,33 @@ impl MmapIndex {
 
     #[inline(always)]
     fn typed_sec<T>(&self, sec: SectionSpan, len: usize) -> &[T] {
+        if len == 0 {
+            return &[];
+        }
         let s = section_slice(self.mmap.bytes(), sec);
+        let Some(byte_len) = len.checked_mul(std::mem::size_of::<T>()) else {
+            return &[];
+        };
+        if s.len() < byte_len || !(s.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>()) {
+            return &[];
+        }
+        // SAFETY: `s` has at least `byte_len` valid bytes inside the immutable `MAP_PRIVATE` mapping
+        // and `s.as_ptr()` satisfies `T`'s alignment; all `T` used here (`EntryRec`, `DirRec`,
+        // `ColBlock`, `u64`, `u32`, `TrigramBucket`, `ExtBucket`) are plain-old-data integer structs.
         unsafe { std::slice::from_raw_parts(s.as_ptr() as *const T, len) }
     }
 
     #[inline(always)]
     fn typed_sec_all<T>(&self, sec: SectionSpan) -> &[T] {
         let s = section_slice(self.mmap.bytes(), sec);
-        unsafe {
-            std::slice::from_raw_parts(s.as_ptr() as *const T, s.len() / std::mem::size_of::<T>())
+        let elem = std::mem::size_of::<T>();
+        if elem == 0
+            || s.len() < elem
+            || !(s.as_ptr() as usize).is_multiple_of(std::mem::align_of::<T>())
+        {
+            return &[];
         }
+        unsafe { std::slice::from_raw_parts(s.as_ptr() as *const T, s.len() / elem) }
     }
 
     #[inline(always)]
@@ -1723,8 +1745,15 @@ pub fn expand_tilde(path: &str) -> std::borrow::Cow<'_, str> {
 
 #[inline(always)]
 fn section_slice(bytes: &[u8], sec: SectionSpan) -> &[u8] {
-    let start = sec.offset as usize;
-    let end = start.saturating_add(sec.len as usize);
+    let Ok(start) = usize::try_from(sec.offset) else {
+        return &[];
+    };
+    let Ok(len) = usize::try_from(sec.len) else {
+        return &[];
+    };
+    let Some(end) = start.checked_add(len) else {
+        return &[];
+    };
     bytes.get(start..end).unwrap_or(&[])
 }
 

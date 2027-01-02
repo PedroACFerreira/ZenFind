@@ -223,7 +223,7 @@ pub fn starts_with_ascii_casefold(haystack: &[u8], prefix_lower: &[u8]) -> bool 
 /// Precompiled ASCII case-insensitive substring matcher with rare-pair SIMD anchors.
 #[derive(Clone, Debug)]
 pub struct CaseFoldNeedle {
-    pub lower: Vec<u8>,
+    lower: Box<[u8]>,
     anchor_a: usize,
     anchor_b: usize,
     mask_a: u8,
@@ -234,8 +234,13 @@ pub struct CaseFoldNeedle {
 }
 
 impl CaseFoldNeedle {
+    #[inline]
+    pub fn lower(&self) -> &[u8] {
+        &self.lower
+    }
+
     pub fn new(raw: &str) -> Self {
-        let lower: Vec<u8> = raw
+        let lower: Box<[u8]> = raw
             .as_bytes()
             .iter()
             .map(|b| b.to_ascii_lowercase())

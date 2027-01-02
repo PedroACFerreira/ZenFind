@@ -14,6 +14,9 @@ use rayon::prelude::*;
 
 const MAX_ZRG_STDOUT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ZRG_STDERR_BYTES: u64 = 256 * 1024;
+#[cfg(windows)]
+const MAX_ZRG_ARGV_BYTES: usize = 14 * 1024;
+#[cfg(not(windows))]
 const MAX_ZRG_ARGV_BYTES: usize = 96 * 1024;
 const ZRG_BATCH_TIMEOUT: Duration = Duration::from_secs(15);
 /// How often a running content search looks at its cancel callback.
@@ -427,7 +430,8 @@ fn search_file_contents_with_deadline<P: AsRef<Path> + Sync>(
             ));
         }
         let mut cmd = Command::new(&bin_path);
-        cmd.arg("--no-heading")
+        cmd.arg("--no-config")
+            .arg("--no-heading")
             .arg("--line-number")
             .arg("--with-filename")
             .arg("--null")
@@ -745,7 +749,8 @@ fn search_dir_contents_direct_cancellable(
     let probe_per_file = eff_per_file.saturating_add(1);
 
     let mut cmd = Command::new(bin_path);
-    cmd.arg("--no-heading")
+    cmd.arg("--no-config")
+        .arg("--no-heading")
         .arg("--line-number")
         .arg("--with-filename")
         .arg("--null")

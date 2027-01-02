@@ -503,7 +503,13 @@ fn regex_required_literals(
     else {
         return Vec::new();
     };
-    fn collect_hir(hir: &Hir, min_len: usize, ignore_sk: bool, out: &mut Vec<String>) {
+    fn collect_hir(
+        hir: &Hir,
+        match_case: bool,
+        min_len: usize,
+        ignore_sk: bool,
+        out: &mut Vec<String>,
+    ) {
         match hir.kind() {
             HirKind::Literal(lit) => {
                 if lit.0.len() >= min_len
@@ -534,12 +540,14 @@ fn regex_required_literals(
                                     uc.ranges()
                                         .iter()
                                         .map(|r| (r.start() as u32, r.end() as u32)),
+                                    match_case,
                                     ignore_sk,
                                 ),
                                 regex_syntax::hir::Class::Bytes(bc) => fold_single_ascii_class(
                                     bc.ranges()
                                         .iter()
                                         .map(|r| (r.start() as u32, r.end() as u32)),
+                                    match_case,
                                     ignore_sk,
                                 ),
                             };
@@ -551,21 +559,21 @@ fn regex_required_literals(
                         }
                         _ => {
                             flush(&mut cur, out);
-                            collect_hir(sub, min_len, ignore_sk, out);
+                            collect_hir(sub, match_case, min_len, ignore_sk, out);
                         }
                     }
                 }
                 flush(&mut cur, out);
             }
-            HirKind::Capture(cap) => collect_hir(&cap.sub, min_len, ignore_sk, out),
+            HirKind::Capture(cap) => collect_hir(&cap.sub, match_case, min_len, ignore_sk, out),
             HirKind::Repetition(rep) if rep.min >= 1 => {
-                collect_hir(&rep.sub, min_len, ignore_sk, out)
+                collect_hir(&rep.sub, match_case, min_len, ignore_sk, out)
             }
             _ => {}
         }
     }
     let mut out = Vec::new();
-    collect_hir(&hir, min_len, ignore_unicode_sk, &mut out);
+    collect_hir(&hir, match_case, min_len, ignore_unicode_sk, &mut out);
     out
 }
 
@@ -577,24 +585,29 @@ pub(crate) fn has_unicode_sk(name: &[u8]) -> bool {
 
 fn fold_single_ascii_class(
     ranges: impl Iterator<Item = (u32, u32)>,
+    match_case: bool,
     ignore_unicode_sk: bool,
 ) -> Option<u8> {
     let mut ascii_ch: Option<u8> = None;
     for (start, end) in ranges {
         // Unicode folds `s` to U+017F and `k` to U+212A; substring search folds ASCII only.
-        if ignore_unicode_sk && start == end && (start == 0x17F || start == 0x212A) {
+        if !match_case && ignore_unicode_sk && start == end && (start == 0x17F || start == 0x212A) {
             continue;
         }
         if start != end || start > 0x7F {
             return None;
         }
-        let lo = (start as u8).to_ascii_lowercase();
+        let ch = if match_case {
+            start as u8
+        } else {
+            (start as u8).to_ascii_lowercase()
+        };
         if let Some(prev) = ascii_ch
-            && prev != lo
+            && prev != ch
         {
             return None;
         }
-        ascii_ch = Some(lo);
+        ascii_ch = Some(ch);
     }
     ascii_ch
 }

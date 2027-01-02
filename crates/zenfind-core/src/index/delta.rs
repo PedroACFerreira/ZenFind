@@ -85,7 +85,7 @@ impl MmapIndex {
         let ts = if meta.scanned_unix_sec > 0 {
             meta.scanned_unix_sec
         } else {
-            self.header.built_unix_sec
+            self.header().built_unix_sec
         };
         meta.scanned_unix_sec = ts;
         let root_id = meta.entry_id;
@@ -177,7 +177,7 @@ impl MmapIndex {
         let ts = if meta.scanned_unix_sec > 0 {
             meta.scanned_unix_sec
         } else {
-            self.header.built_unix_sec
+            self.header().built_unix_sec
         };
         meta.scanned_unix_sec = ts;
         let root_id = meta.entry_id;
@@ -720,9 +720,9 @@ fn write_delta_live_record(
 impl DeltaSnapshot {
     #[inline]
     pub fn matches_base(&self, base: &MmapIndex) -> bool {
-        base.header.built_unix_sec == self.base_built_unix_sec
-            && base.header.entry_count == self.base_entry_count
-            && base.header.checksum == self.base_header_checksum
+        base.header().built_unix_sec == self.base_built_unix_sec
+            && base.header().entry_count == self.base_entry_count
+            && base.header().checksum == self.base_header_checksum
     }
 
     pub fn read_from_file(path: &Path) -> io::Result<Self> {
@@ -1141,9 +1141,9 @@ impl DeltaOverlay {
             .count() as u64;
         write_delta_snap_header(
             &mut w,
-            base.header.built_unix_sec,
-            base.header.entry_count,
-            base.header.checksum,
+            base.header().built_unix_sec,
+            base.header().entry_count,
+            base.header().checksum,
             self.deleted_ranges.len() as u64,
             n_singles,
             n_live,

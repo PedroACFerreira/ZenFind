@@ -838,7 +838,7 @@ fn cli_flags_wedged_socket_snapshots_and_query_regressions() {
             .success()
     );
     let zf_events = fs::read_to_string(h.telem_dir.join("events.tsv")).unwrap_or_default();
-    for expected_mode in ["content", "daemon_tree", "offline_recent", "offline_find"] {
+    for expected_mode in ["content", "offline_tree", "offline_recent", "offline_find"] {
         assert!(
             zf_events.contains(expected_mode),
             "missing telemetry mode {expected_mode} in events.tsv:\n{zf_events}"

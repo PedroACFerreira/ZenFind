@@ -248,9 +248,10 @@ fn casefold_hash32(bytes: &[u8]) -> u32 {
 }
 
 pub(crate) fn alias_bloom_bits(unique_names: usize) -> usize {
-    (unique_names * 10)
+    (unique_names as u64)
+        .saturating_mul(10)
         .next_power_of_two()
-        .clamp(1 << 16, 1 << 28)
+        .clamp(1 << 16, 1 << 28) as usize
 }
 
 fn build_case_fold_aliases(idx: &MmapIndex) -> CaseFoldAliases {
@@ -984,21 +985,21 @@ impl MmapIndex {
             let Some(slice) = rest.get(offset..) else {
                 return false;
             };
-            return verify_name_tables_bytes(slice, &self.header, |off, len| {
+            return verify_name_tables_bytes(slice, self.header(), |off, len| {
                 self.mmap.advise_span(offset + off, len, Advice::Drop);
             });
         }
         if let Some(names) = self.stored_names()
             && let Some(ref map) = names.sidecar
         {
-            return verify_name_tables_bytes(map.bytes(), &self.header, |off, len| {
+            return verify_name_tables_bytes(map.bytes(), self.header(), |off, len| {
                 map.advise_span(off, len, Advice::Drop);
             });
         }
         if self.unique_name_count() >= SIDECAR_MIN_NAMES
             && let Ok(map) = RawMmap::open(&sidecar_path(&self.path))
         {
-            return verify_name_tables_bytes(map.bytes(), &self.header, |off, len| {
+            return verify_name_tables_bytes(map.bytes(), self.header(), |off, len| {
                 map.advise_span(off, len, Advice::Drop);
             });
         }
@@ -1025,7 +1026,7 @@ impl MmapIndex {
         let (rest, offset) = rest.split_last_chunk::<8>()?;
         let offset = usize::try_from(u64::from_le_bytes(*offset)).ok()?;
         let slice = rest.get(offset..)?;
-        unsafe { StoredNames::parse(slice, &self.header) }
+        unsafe { StoredNames::parse(slice, self.header()) }
     }
 
     fn open_sidecar(&self) -> Option<StoredNames> {
@@ -1033,7 +1034,7 @@ impl MmapIndex {
             return None;
         }
         let map = RawMmap::open(&sidecar_path(&self.path)).ok()?;
-        let mut names = unsafe { StoredNames::parse(map.bytes(), &self.header) }?;
+        let mut names = unsafe { StoredNames::parse(map.bytes(), self.header()) }?;
         names.sidecar = Some(map);
         Some(names)
     }
@@ -1080,7 +1081,7 @@ impl MmapIndex {
         if let Ok(mut file) = private_file_options().create_new(true).open(&tmp) {
             let mut guard = TempFileGuard::new(tmp.clone());
             let written = tables
-                .write_to(&mut file, &self.header)
+                .write_to(&mut file, self.header())
                 .and_then(|_| file.sync_data());
             drop(file);
             if written
@@ -1211,7 +1212,10 @@ mod tests {
     fn case_fold_aliases_pair_exactly_the_names_that_differ_only_in_case() {
         assert_eq!(alias_bloom_bits(2), 1 << 16);
         assert_eq!(alias_bloom_bits(1_000_000), 1 << 24);
-        assert_eq!(alias_bloom_bits(500_000_000), 1 << 28);
+        assert_eq!(
+            alias_bloom_bits(usize::try_from(500_000_000u64).unwrap_or(usize::MAX)),
+            1 << 28
+        );
 
         let d = crate::TestScratchDir::new("zfr3", "aliases");
         let root = d.join("root");

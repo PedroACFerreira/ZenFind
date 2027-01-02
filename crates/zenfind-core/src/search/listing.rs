@@ -245,6 +245,41 @@ impl Encoding {
     }
 }
 
+enum BaseRef<'a> {
+    Borrowed(&'a MmapIndex),
+    Owned(std::sync::Arc<MmapIndex>),
+}
+
+impl BaseRef<'_> {
+    #[inline]
+    fn get(&self) -> &MmapIndex {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Owned(b) => b,
+        }
+    }
+
+    #[inline]
+    fn is_owned(&self) -> bool {
+        matches!(self, Self::Owned(_))
+    }
+}
+
+enum QueryRef<'a> {
+    Borrowed(&'a ParsedQuery),
+    Owned(Box<ParsedQuery>),
+}
+
+impl QueryRef<'_> {
+    #[inline]
+    fn get(&self) -> &ParsedQuery {
+        match self {
+            Self::Borrowed(q) => q,
+            Self::Owned(q) => q,
+        }
+    }
+}
+
 /// The page of results `opts` asks for, encoded a wave at a time while it is read. That keeps memory
 /// flat however long the page is.
 pub struct Listing<'a> {
@@ -253,14 +288,15 @@ pub struct Listing<'a> {
     pub indexed_total: u64,
     /// Entries in this page.
     pub count: usize,
-    base: &'a MmapIndex,
+    base: BaseRef<'a>,
     delta: &'a DeltaOverlay,
-    query: &'a ParsedQuery,
+    query: QueryRef<'a>,
     encoding: Encoding,
     cands: Vec<u32>,
     /// Entries `next..end` of `cands` are still to be encoded.
     next: usize,
     end: usize,
+    waves_emitted: usize,
     ready: std::vec::IntoIter<Vec<u8>>,
 }
 
@@ -280,13 +316,14 @@ impl<'a> Listing<'a> {
             elapsed_us: t0.elapsed().as_micros() as u64,
             indexed_total: sel.total_indexed,
             count: sel.take_end - next,
-            base,
+            base: BaseRef::Borrowed(base),
             delta,
-            query,
+            query: QueryRef::Borrowed(query),
             encoding,
             cands: sel.cands,
             next,
             end: sel.take_end,
+            waves_emitted: 0,
             ready: Vec::new().into_iter(),
         }
     }
@@ -306,12 +343,12 @@ impl<'a> Listing<'a> {
     }
 
     fn encode(&self, refs: &[u32]) -> Vec<u8> {
-        let (base, live) = (self.base, &self.delta.added);
+        let (base, live, query) = (self.base.get(), &self.delta.added, self.query.get());
         let mut paths = PathCache::new();
         let mut buf = Vec::with_capacity(refs.len() * 96);
         for &c in refs {
             match self.encoding {
-                Encoding::Hits => push_hit(&mut buf, &paths.hit(base, live, self.query, c)),
+                Encoding::Hits => push_hit(&mut buf, &paths.hit(base, live, query, c)),
                 Encoding::Paths { dir_slash } => {
                     let start = buf.len();
                     for part in paths.cand_parts(base, live, c) {
@@ -328,6 +365,37 @@ impl<'a> Listing<'a> {
     }
 }
 
+impl Listing<'static> {
+    /// Streaming `'static` listing owning `Arc<MmapIndex>` and `ParsedQuery` so offline callers
+    /// stream wave-by-wave with flat ~18 MiB memory instead of collecting gigabytes of paths!
+    pub fn of_owned_index(
+        base: std::sync::Arc<MmapIndex>,
+        query: ParsedQuery,
+        opts: &SearchOptions,
+        encoding: Encoding,
+    ) -> Self {
+        let t0 = Instant::now();
+        let delta = empty_delta();
+        let sel = super::select_candidates(&base, delta, &query, opts);
+        let next = opts.offset.min(sel.take_end);
+        Self {
+            total_matches: sel.exact_total,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            indexed_total: sel.total_indexed,
+            count: sel.take_end - next,
+            base: BaseRef::Owned(base),
+            delta,
+            query: QueryRef::Owned(Box::new(query)),
+            encoding,
+            cands: sel.cands,
+            next,
+            end: sel.take_end,
+            waves_emitted: 0,
+            ready: Vec::new().into_iter(),
+        }
+    }
+}
+
 impl Iterator for Listing<'_> {
     type Item = Vec<u8>;
 
@@ -337,6 +405,10 @@ impl Iterator for Listing<'_> {
         }
         let wave = &self.cands[self.next..self.end.min(self.next + STREAM_WAVE)];
         if wave.is_empty() {
+            if self.base.is_owned() {
+                self.cands = Vec::new();
+                self.base.get().release_cold_pages();
+            }
             return None;
         }
         let parts: Vec<Vec<u8>> = if wave.len() < 2 * STREAM_TASK {
@@ -347,6 +419,10 @@ impl Iterator for Listing<'_> {
                 .collect()
         };
         self.next += wave.len();
+        self.waves_emitted += 1;
+        if self.base.is_owned() && self.waves_emitted.is_multiple_of(8) {
+            self.base.get().release_cold_pages();
+        }
         self.ready = parts.into_iter();
         self.ready.next()
     }

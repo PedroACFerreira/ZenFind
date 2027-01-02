@@ -442,7 +442,7 @@ pub(crate) fn evaluate_periodic_upkeep(
         let eff_ts = if r.scanned_unix_sec > 0 {
             r.scanned_unix_sec
         } else {
-            base.header.built_unix_sec
+            base.header().built_unix_sec
         };
         let expired_age = eff_ts > 0 && now_unix.saturating_sub(eff_ts) >= MAX_REUSED_ROOT_AGE_SEC;
         let cap_age = if r.scanned_unix_sec > 0 {
@@ -537,7 +537,7 @@ pub(crate) fn write_restart_lease_at(
         magic: RESTART_LEASE_MAGIC,
         boot_id,
         shutdown_unix_ms,
-        index_checksum: base.header.checksum,
+        index_checksum: base.header().checksum,
         roots_dev_digest: hash_live_root_mounts(&base.roots),
         root_count: base.roots.len() as u32,
         flags: if has_delta { RESTART_FLAG_HAS_DELTA } else { 0 },
@@ -596,7 +596,7 @@ pub(crate) fn consume_restart_lease_with(
         return None;
     }
     let base = live.snapshot_base();
-    if meta.index_checksum != base.header.checksum
+    if meta.index_checksum != base.header().checksum
         || meta.root_count as usize != base.roots.len()
         || base.roots.iter().any(|r| r.dev_id == 0)
         || meta.roots_dev_digest != hash_live_root_mounts(&base.roots)

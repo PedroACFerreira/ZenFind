@@ -514,8 +514,8 @@ fn try_open_handle_on_mount(mfd: i32, raw_fh: &[u8]) -> HandleResolve {
             _ => HandleResolve::Error,
         };
     }
-    let mut fd_st: libc::stat = unsafe { std::mem::zeroed() };
-    let fd_ok = unsafe { libc::fstat(dir_fd, &mut fd_st) == 0 };
+    let mut fd_st: crate::UnixStat = unsafe { std::mem::zeroed() };
+    let fd_ok = unsafe { crate::unix_fstat(dir_fd, &mut fd_st) == 0 };
     let link_res = std::fs::read_link(format!("/proc/self/fd/{dir_fd}"));
     unsafe { libc::close(dir_fd) };
 
@@ -530,14 +530,14 @@ fn try_open_handle_on_mount(mfd: i32, raw_fh: &[u8]) -> HandleResolve {
     // On multi-subvolume Btrfs, verify `(st_dev, st_ino)` of the resolved path matches `dir_fd`
     // so a handle from `/home` opened via `/` (`subvol=root`) never caches a wrong `/user/...` path!
     if fd_ok && let Ok(cpath) = CString::new(p.as_os_str().as_bytes()) {
-        let mut p_st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::lstat(cpath.as_ptr(), &mut p_st) } != 0 {
+        let mut p_st: crate::UnixStat = unsafe { std::mem::zeroed() };
+        if unsafe { crate::unix_lstat(cpath.as_ptr(), &mut p_st) } != 0 {
             return match io::Error::last_os_error().raw_os_error() {
                 Some(libc::ENOENT) => HandleResolve::Stale,
                 _ => HandleResolve::Error,
             };
         }
-        if p_st.st_dev != fd_st.st_dev || p_st.st_ino != fd_st.st_ino {
+        if p_st.st_dev != fd_st.st_dev || crate::stat_ino(&p_st) != crate::stat_ino(&fd_st) {
             return HandleResolve::Error;
         }
     }

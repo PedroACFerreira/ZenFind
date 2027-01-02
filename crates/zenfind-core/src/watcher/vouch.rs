@@ -389,7 +389,7 @@ impl LiveWatcher {
             root.scanned_unix_sec
         } else {
             self.st
-                .scanned_sec_for_root(&root.path, base.header.built_unix_sec)
+                .scanned_sec_for_root(&root.path, base.header().built_unix_sec)
         };
         let started = Instant::now();
         let skip = canon.trim_end_matches('/').len();

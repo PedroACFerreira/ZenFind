@@ -509,6 +509,10 @@ fn list_dir(
             Ok(libc::DT_DIR) => more = on_entry(name, TYPE_DIR),
             Ok(libc::DT_LNK) => more = on_entry(name, TYPE_SYMLINK),
             Ok(libc::DT_REG) => more = on_entry(name, TYPE_FILE),
+            Ok(libc::DT_FIFO) => more = on_entry(name, TYPE_FIFO),
+            Ok(libc::DT_SOCK) => more = on_entry(name, TYPE_SOCK),
+            Ok(libc::DT_BLK) => more = on_entry(name, TYPE_BLK),
+            Ok(libc::DT_CHR) => more = on_entry(name, TYPE_CHR),
             Ok(_) => more = on_entry(name, TYPE_OTHER),
             Err(e) => untyped = Err(e),
         }
@@ -1931,6 +1935,7 @@ pub(super) fn offset_gnu_calendar_ns(
     tm.tm_year = i32::try_from(y2 - 1900).ok()?;
     tm.tm_mon = (m2 - 1) as i32;
     tm.tm_mday = d2 as i32;
+    // Keep `tm.tm_isdst` from `localtime_r(&raw)` to match GNU gnulib `parse-datetime` across DST shifts.
     tm.tm_wday = -1;
     #[allow(deprecated)]
     let t = unsafe { libc::mktime(&mut tm) };

@@ -1813,6 +1813,7 @@ fn compile_find_regex(
     let n = bytes.len();
     let mut out = String::with_capacity(n + 16);
     out.push_str("\\A(?:");
+    let mut paren_depth = 0usize;
     let mut i = 0usize;
     while i < n {
         let b = bytes[i];
@@ -1825,8 +1826,16 @@ fn compile_find_regex(
                 let esc = bytes[i];
                 match (kind, esc) {
                     (_, b'1'..=b'9') => return None,
-                    (FindRegexKind::Emacs | FindRegexKind::PosixBasic, b'(' | b')' | b'|') => {
-                        out.push(esc as char);
+                    (FindRegexKind::Emacs | FindRegexKind::PosixBasic, b'(') => {
+                        paren_depth += 1;
+                        out.push('(');
+                    }
+                    (FindRegexKind::Emacs | FindRegexKind::PosixBasic, b')') => {
+                        paren_depth = paren_depth.checked_sub(1)?;
+                        out.push(')');
+                    }
+                    (FindRegexKind::Emacs | FindRegexKind::PosixBasic, b'|') => {
+                        out.push('|');
                     }
                     (FindRegexKind::PosixBasic, b'+' | b'?') => out.push(esc as char),
                     (FindRegexKind::PosixBasic, b'{') => {
@@ -1893,6 +1902,11 @@ fn compile_find_regex(
             }
             b'(' | b')' | b'|' => {
                 if kind == FindRegexKind::PosixExtended {
+                    if b == b'(' {
+                        paren_depth += 1;
+                    } else if b == b')' {
+                        paren_depth = paren_depth.checked_sub(1)?;
+                    }
                     out.push(b as char);
                 } else {
                     out.push('\\');
@@ -1929,14 +1943,17 @@ fn compile_find_regex(
             }
         }
     }
+    if paren_depth != 0 {
+        return None;
+    }
     out.push(')');
     out.push_str("\\z");
     let body = &out[5..out.len() - 3];
     let narrow_lits = extract_regex_required_literals_min(body, !case_fold, 2);
     let re = regex::bytes::RegexBuilder::new(&out)
-        .unicode(!pat.is_ascii() && case_fold)
+        .unicode(super::is_utf8_locale())
         .case_insensitive(case_fold)
-        .dot_matches_new_line(true)
+        .dot_matches_new_line(kind != FindRegexKind::Emacs)
         .build()
         .ok()?;
     Some((re, narrow_lits))
@@ -2682,12 +2699,21 @@ pub(super) fn value_inside(e: &FindExpr, folder: &[u8], anywhere: bool) -> Optio
     })
 }
 
-/// The `find` that comes with macOS is not the GNU one the rest of this file speaks for.
+/// The `find` that comes with macOS, the BSDs, Solaris/illumos, and Android is not the GNU one
+/// the rest of this file speaks for.
 pub(super) fn real_find_is_bsd() -> bool {
-    cfg!(target_os = "macos")
-        && resolve_real_bin(ProgKind::Find)
-            .and_then(|(p, _)| fs::canonicalize(p).ok())
-            .is_some_and(|p| p == Path::new("/usr/bin/find") || p == Path::new("/bin/find"))
+    cfg!(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+        target_os = "illumos",
+        target_os = "solaris",
+        target_os = "android",
+    )) && resolve_real_bin(ProgKind::Find)
+        .and_then(|(p, _)| fs::canonicalize(p).ok())
+        .is_some_and(|p| p == Path::new("/usr/bin/find") || p == Path::new("/bin/find"))
 }
 
 /// Whether BSD and GNU `find` print the same for `args`. They differ in rounding sizes and ages, in
@@ -2974,7 +3000,7 @@ pub(super) fn run_find(plan: &FindPlan, argv0: &OsStr, sink: &mut Sink) -> Resul
             value_inside(&plan.expr, &[b"/", **n, b"/"].concat(), true) == Some(false)
                 || plan.prune.as_ref().is_some_and(|pr| {
                     let by_name = |x: &FindExpr| match x {
-                        FindExpr::Path { .. } => None,
+                        FindExpr::Path { .. } | FindExpr::PathRegex { .. } => None,
                         _ => x.listed(b"", n, TYPE_DIR),
                     };
                     !pr.prints_self && min_d <= 1 && pr.expr.decide(by_name) == Some(true)

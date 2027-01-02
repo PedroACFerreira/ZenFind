@@ -775,9 +775,20 @@ fn main() -> io::Result<()> {
             initial_watcher.mark_unverified_root(sr);
         }
     }
+    let init_snap = live.snapshot_base();
+    let init_whole_disk = init_snap
+        .roots
+        .iter()
+        .any(|r| Path::new(&r.path).parent().is_none());
+    let has_stale_transient_roots = cfg.roots.is_empty()
+        && init_whole_disk
+        && init_snap
+            .roots
+            .iter()
+            .any(|r| zenfind_core::scanner::is_transient_mount_path(&r.path));
     let startup_excludes_raced =
         zenfind_core::scanner::active_excludes_fingerprint() != init_excludes_fp;
-    if startup_excludes_raced {
+    if startup_excludes_raced || has_stale_transient_roots {
         initial_watcher.request_reconcile();
     }
     initial_watcher.set_daemon_wake_fd(wake_fd);
@@ -793,8 +804,10 @@ fn main() -> io::Result<()> {
     listener.set_nonblocking(true)?;
 
     let started = Instant::now();
-    let seeded_ok = rebuilt_on_startup || restart_lease_roots.is_some();
+    let seeded_ok =
+        (rebuilt_on_startup || restart_lease_roots.is_some()) && !has_stale_transient_roots;
     let startup_followup = startup_excludes_raced
+        || has_stale_transient_roots
         || restart_lease_roots
             .as_ref()
             .is_some_and(|(dirty_fast, _)| !dirty_fast.is_empty());
@@ -805,6 +818,33 @@ fn main() -> io::Result<()> {
         startup_followup,
         init_excludes_fp,
     );
+    {
+        let base_snap = live.snapshot_base();
+        let whole_disk = base_snap
+            .roots
+            .iter()
+            .any(|r| Path::new(&r.path).parent().is_none());
+        let (_, init_off) = partition_roots_mount_state(&base_snap);
+        let mut init_off_paths: Vec<String> = init_off
+            .into_iter()
+            .filter_map(|(idx, _)| {
+                let p = &base_snap.roots[idx].path;
+                (!cfg.roots.is_empty()
+                    || !whole_disk
+                    || !zenfind_core::scanner::is_transient_mount_path(p))
+                .then(|| p.clone())
+            })
+            .collect();
+        for r in &cfg.roots {
+            if stat_dev(r).is_none() {
+                let s = r.to_string_lossy().into_owned();
+                if !init_off_paths.contains(&s) {
+                    init_off_paths.push(s);
+                }
+            }
+        }
+        track.set_offline(init_off_paths);
+    }
     let ctx = Arc::new(ServerCtx {
         #[cfg(unix)]
         my_uid: unsafe { libc::geteuid() },
@@ -1566,6 +1606,7 @@ impl ServerCtx {
                 let base_snap = c.live.snapshot_base();
                 let base_root_paths = root_paths(&base_snap);
 
+                let mut dropped_transient_roots = false;
                 // Include any newly configured `--root` or newly mounted whole-FS local drive.
                 if !c.default_roots.is_empty() {
                     for r in &c.default_roots {
@@ -1575,8 +1616,16 @@ impl ServerCtx {
                         }
                     }
                 } else if base_root_paths.iter().any(|p| p.parent().is_none()) {
+                    let before_len = job.target_roots.len();
+                    job.target_roots.retain(|r| {
+                        !zenfind_core::scanner::is_transient_mount_path(&r.to_string_lossy())
+                    });
+                    dropped_transient_roots = job.target_roots.len() < before_len;
                     for dm in discover_local_mounts() {
                         if !is_excluded_path(&dm.path.to_string_lossy())
+                            && !zenfind_core::scanner::is_transient_mount_path(
+                                &dm.path.to_string_lossy(),
+                            )
                             && !job.target_roots.contains(&dm.path)
                         {
                             job.target_roots.push(dm.path);
@@ -1584,9 +1633,18 @@ impl ServerCtx {
                     }
                 }
 
+                let whole_disk = base_root_paths.iter().any(|p| p.parent().is_none());
                 let (online_idxs, offline) = partition_roots_mount_state(&base_snap);
+                let keep_offline_idx = |idx: usize| {
+                    !c.default_roots.is_empty()
+                        || !whole_disk
+                        || !zenfind_core::scanner::is_transient_mount_path(
+                            &base_snap.roots[idx].path,
+                        )
+                };
                 let mut off_vec: Vec<PathBuf> = offline
                     .iter()
+                    .filter(|&&(idx, _)| keep_offline_idx(idx))
                     .map(|&(idx, _)| PathBuf::from(&base_snap.roots[idx].path))
                     .collect();
                 for r in &c.default_roots {
@@ -1601,7 +1659,11 @@ impl ServerCtx {
                         .map(|p| p.to_string_lossy().to_string())
                         .collect(),
                 );
-                let reasons: Vec<&str> = offline.iter().map(|(_, s)| s.as_str()).collect();
+                let reasons: Vec<&str> = offline
+                    .iter()
+                    .filter(|&&(idx, _)| keep_offline_idx(idx))
+                    .map(|(_, s)| s.as_str())
+                    .collect();
                 let online_roots: Vec<PathBuf> = job
                     .target_roots
                     .iter()
@@ -1694,7 +1756,7 @@ impl ServerCtx {
                         }
                         let plan = plan_non_explicit_crawl(
                             &base_snap.roots,
-                            base_snap.header.built_unix_sec,
+                            base_snap.header().built_unix_sec,
                             zenfind_core::now_unix_sec(),
                             roots_changed,
                             full_crawl,
@@ -1728,7 +1790,7 @@ impl ServerCtx {
                 } else {
                     let plan = plan_non_explicit_crawl(
                         &base_snap.roots,
-                        base_snap.header.built_unix_sec,
+                        base_snap.header().built_unix_sec,
                         zenfind_core::now_unix_sec(),
                         roots_changed,
                         full_crawl,
@@ -1746,7 +1808,10 @@ impl ServerCtx {
                     btrfs_clean_roots_out = plan.btrfs_clean_roots;
 
                     if plan.must_crawl.is_empty() {
-                        if job.compact_reason && !online_dirty.is_empty() && !has_lossy {
+                        if ((job.compact_reason && !online_dirty.is_empty())
+                            || dropped_transient_roots)
+                            && !has_lossy
+                        {
                             in_memory_compact = true;
                             use_delta_compaction = true;
                             scanned_roots = Vec::new();
@@ -1823,9 +1888,20 @@ impl ServerCtx {
                 }
             } else {
                 let base_snap = c.live.snapshot_base();
+                if c.default_roots.is_empty() && base_snap.roots.iter().any(|r| r.path == "/") {
+                    job.target_roots.retain(|r| {
+                        !zenfind_core::scanner::is_transient_mount_path(&r.to_string_lossy())
+                    });
+                }
                 let (_, offline) = partition_roots_mount_state(&base_snap);
                 offline_roots = offline
                     .iter()
+                    .filter(|&&(idx, _)| {
+                        !c.default_roots.is_empty()
+                            || !zenfind_core::scanner::is_transient_mount_path(
+                                &base_snap.roots[idx].path,
+                            )
+                    })
                     .map(|&(idx, _)| PathBuf::from(&base_snap.roots[idx].path))
                     .filter(|p| job.target_roots.is_empty() || job.target_roots.contains(p))
                     .collect();
@@ -2055,12 +2131,14 @@ impl ServerCtx {
                         // Drop old watcher (`watcher = None`) BEFORE starting new watcher (`B12`)
                         // so old kernel watches close before new watches allocate, and never hold
                         // the write lock across `stop()` or `start_with_saved()`!
-                        let (old_watcher, prev_unverified) =
+                        let (old_watcher, prev_unverified, prev_dirty, prev_needs_reconcile) =
                             c.watcher.write().ok().and_then(|mut wg| wg.take()).map_or(
-                                (None, Vec::new()),
+                                (None, Vec::new(), Vec::new(), false),
                                 |w| {
                                     let unv = w.unverified_roots_snapshot();
-                                    (Some(w), unv)
+                                    let drt = w.dirty_subtrees_snapshot();
+                                    let nr = w.needs_reconcile();
+                                    (Some(w), unv, drt, nr)
                                 },
                             );
                         drop(old_watcher);
@@ -2075,10 +2153,17 @@ impl ServerCtx {
                                 new_watcher.mark_unverified_root(unv);
                             }
                         }
+                        for drt in &prev_dirty {
+                            if !crawled_roots.iter().any(|cr| drt.starts_with(cr)) {
+                                new_watcher.mark_dirty_root(drt);
+                            }
+                        }
                         for sr in &deferred_slow_roots {
                             new_watcher.mark_dirty_root(sr);
                         }
-                        if !deferred_slow_roots.is_empty() {
+                        if !deferred_slow_roots.is_empty()
+                            || (prev_needs_reconcile && (!crawled_any || !all_preserved.is_empty()))
+                        {
                             new_watcher.request_reconcile();
                         }
                         new_watcher.set_daemon_wake_fd(WAKE_FD.load(Ordering::Relaxed));
@@ -2486,12 +2571,12 @@ fn handle_client(mut stream: IpcStream, ctx: &Arc<ServerCtx>) -> TouchKind {
                     index_path: base.path.to_string_lossy().to_string(),
                     index_bytes: base.file_size_bytes(),
                     entry_count: base.entry_count() as u64,
-                    dir_count: base.header.dir_count as u64,
+                    dir_count: base.header().dir_count as u64,
                     live_delta_entries: (delta.alive_count + delta.deleted_approx_count())
                         .saturating_sub((delta.shadowed_base + delta.parent_mtime_only_dirs) as u64)
                         as usize,
                     live_events_total: delta.live_events_total,
-                    built_unix_sec: base.header.built_unix_sec,
+                    built_unix_sec: base.header().built_unix_sec,
                     simd_tier: detect_simd_tier().name().to_string(),
                     watcher: winfo,
                     roots: base.roots.clone(),

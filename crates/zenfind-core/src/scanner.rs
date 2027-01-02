@@ -11,9 +11,11 @@
 #[cfg(target_os = "linux")]
 use std::collections::VecDeque;
 #[cfg(target_os = "linux")]
-use std::ffi::{CString, OsString};
+use std::ffi::CString;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+use std::ffi::OsString;
 use std::io;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -28,7 +30,7 @@ use crate::btrfs;
 use crate::format::RootMeta;
 use crate::paths::OsStrExt;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const ALLOWED_FSTYPES: &[&str] = &[
     "btrfs",
     "ext4",
@@ -427,16 +429,20 @@ pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
 }
 
 /// Discover real local mounted filesystems suitable for whole-disk indexing.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
     refresh_configured_excludes();
     const LOCAL: &[&str] = &[
-        "apfs", "hfs", "ufs", "zfs", "msdosfs", "msdos", "exfat", "ntfs", "ext2fs", "fusefs",
+        "apfs", "hfs", "ufs", "ffs", "lfs", "udf", "zfs", "msdosfs", "msdos", "exfat", "ntfs",
+        "ext2fs", "fusefs", "pcfs", "hsfs", "udfs",
     ];
     let mut mounts: Vec<DiscoveredMount> = mounted_filesystems()
         .into_iter()
         .filter(|(path, fstype)| {
-            LOCAL.contains(&fstype.as_str()) && !is_excluded_path(&path.to_string_lossy())
+            let lossy = path.to_string_lossy();
+            LOCAL.contains(&fstype.as_str())
+                && !is_excluded_path(&lossy)
+                && !is_transient_mount_path(&lossy)
         })
         .map(|(path, fstype)| DiscoveredMount {
             dev_id: stat_dev(&path).unwrap_or(0),
@@ -444,7 +450,7 @@ pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
             fstype,
         })
         .collect();
-    if mounts.is_empty() {
+    if !mounts.iter().any(|m| m.path == Path::new("/")) {
         let path = PathBuf::from("/");
         mounts.push(DiscoveredMount {
             dev_id: stat_dev(&path).unwrap_or(0),
@@ -496,15 +502,34 @@ fn mounted_filesystems() -> Vec<(PathBuf, String)> {
         .collect()
 }
 
+#[cfg(any(target_os = "illumos", target_os = "solaris"))]
+fn mounted_filesystems() -> Vec<(PathBuf, String)> {
+    let Ok(raw) = std::fs::read_to_string("/etc/mnttab") else {
+        return Vec::new();
+    };
+    raw.lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let _special = cols.next()?;
+            let mountp = cols.next()?;
+            let fstype = cols.next()?;
+            Some((PathBuf::from(mountp), fstype.to_owned()))
+        })
+        .collect()
+}
+
 #[cfg(all(
     unix,
     not(any(
         target_os = "linux",
+        target_os = "android",
         target_os = "macos",
         target_os = "freebsd",
         target_os = "openbsd",
         target_os = "dragonfly",
         target_os = "netbsd",
+        target_os = "illumos",
+        target_os = "solaris",
     ))
 ))]
 fn mounted_filesystems() -> Vec<(PathBuf, String)> {
@@ -524,15 +549,25 @@ fn c_chars(field: &[libc::c_char]) -> &[u8] {
     &bytes[..memchr::memchr(0, bytes).unwrap_or(bytes.len())]
 }
 
+/// True for temporary scratch/cache mount paths (`~/.cache/...`, `/var/tmp/...`) that must never
+/// be auto-discovered as whole-disk roots or preserved forever as offline drives.
+#[inline]
+pub fn is_transient_mount_path(path: &str) -> bool {
+    path == "/var/tmp"
+        || path.starts_with("/var/tmp/")
+        || path.ends_with("/.cache")
+        || path.contains("/.cache/")
+}
+
 /// Discover real local mounted filesystems suitable for whole-disk indexing.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
     refresh_excludes_if_stale();
     let Ok(raw_bytes) = std::fs::read("/proc/self/mountinfo") else {
         return vec![DiscoveredMount {
             path: PathBuf::from("/"),
             fstype: "unknown".into(),
-            dev_id: 0,
+            dev_id: stat_dev(Path::new("/")).unwrap_or(0),
         }];
     };
     let content = String::from_utf8_lossy(&raw_bytes);
@@ -553,12 +588,19 @@ pub fn discover_local_mounts() -> Vec<DiscoveredMount> {
         let fs_root = lfields[3].to_string();
         let pb = unescape_mount_path(lfields[4].as_bytes());
         let fstype = rfields[0];
+        let mnt_src = rfields.get(1).copied().unwrap_or("");
 
         if !ALLOWED_FSTYPES.contains(&fstype) {
             continue;
         }
         let mount_lossy = pb.to_string_lossy();
-        if is_excluded_path(&mount_lossy) {
+        if is_excluded_path(&mount_lossy) || is_transient_mount_path(&mount_lossy) {
+            continue;
+        }
+        if mnt_src.starts_with("/dev/loop")
+            && !mount_lossy.starts_with("/run/media/")
+            && !mount_lossy.starts_with("/media/")
+        {
             continue;
         }
         // Ignore single-file bind mounts (such as `/etc/hosts` or `/etc/resolv.conf` in containers).
@@ -717,7 +759,7 @@ pub fn has_unindexed_below(dir: &str) -> bool {
 }
 
 /// Whether another drive is mounted strictly below `trimmed` (`""` for `/`).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn has_mount_below(trimmed: &str) -> bool {
     // Drives mounted in a folder are links there on Windows.
     #[cfg(windows)]
@@ -731,13 +773,13 @@ fn has_mount_below(trimmed: &str) -> bool {
 }
 
 /// Whether another drive is mounted strictly below `trimmed` (`""` for `/`).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn has_mount_below(trimmed: &str) -> bool {
     std::fs::read("/proc/self/mountinfo").map_or(true, |m| lists_mount_below(&m, trimmed))
 }
 
 /// Mount points are bytes: one that is not UTF-8 says nothing about the others.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn lists_mount_below(mountinfo: &[u8], trimmed: &str) -> bool {
     let pfx = trimmed.as_bytes();
     mountinfo.split(|&b| b == b'\n').any(|line| {
@@ -757,7 +799,7 @@ fn lists_mount_below(mountinfo: &[u8], trimmed: &str) -> bool {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn unescape_mount_path(bytes: &[u8]) -> PathBuf {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1423,7 +1465,7 @@ pub fn read_dirents64(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[inline(always)]
 fn set_cstr(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.clear();
@@ -1711,8 +1753,8 @@ fn stat_entry(dir_fd: i32, name: *const libc::c_char) -> io::Result<EntryStat> {
 /// [`stat_entry`] through the call every kernel has.
 #[cfg(target_os = "linux")]
 fn fstatat_entry(dir_fd: i32, name: *const libc::c_char) -> io::Result<EntryStat> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(dir_fd, name, &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+    let mut st: crate::UnixStat = unsafe { std::mem::zeroed() };
+    if unsafe { crate::unix_fstatat(dir_fd, name, &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let kind = st.st_mode & libc::S_IFMT;
@@ -1732,7 +1774,7 @@ fn visited_shard_idx(dev: u64, ino: u64) -> usize {
 }
 
 /// Resolve `DT_UNKNOWN` via `fstatat(dir_fd, name, AT_SYMLINK_NOFOLLOW)` only when needed.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[inline]
 pub fn resolve_dirent_type(
     dir_fd: i32,
@@ -1744,9 +1786,9 @@ pub fn resolve_dirent_type(
         return Ok(d_type);
     }
     set_cstr(cstr_buf, name);
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut st: crate::UnixStat = unsafe { std::mem::zeroed() };
     let rc = unsafe {
-        libc::fstatat(
+        crate::unix_fstatat(
             dir_fd,
             cstr_buf.as_ptr() as *const libc::c_char,
             &mut st,

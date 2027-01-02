@@ -898,6 +898,15 @@ pub fn shim_main() {
     let outcome = match kind {
         ProgKind::Plocate | ProgKind::Locate => {
             plocate::parse_plocate_args(&raw_args).and_then(|p| {
+                if kind == ProgKind::Locate
+                    && p.patterns.len() > 1
+                    && !resolve_real_bin(ProgKind::Locate)
+                        .and_then(|(b, _)| fs::canonicalize(b).ok())
+                        .and_then(|c| c.file_name().map(|n| n == "plocate"))
+                        .unwrap_or(false)
+                {
+                    return Err("locate_multi_pattern");
+                }
                 run_with_sink(kind, t0, p.print0, false, |s| plocate::run_plocate(&p, s))
             })
         }

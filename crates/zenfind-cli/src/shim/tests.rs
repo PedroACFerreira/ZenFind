@@ -536,4 +536,17 @@ fn plocate_parser_covers_common_agent_flags() {
     fs::write(&active_rule, "# Header\n*.bak\n").unwrap();
     assert!(ignore_file_has_active_rules(&active_rule));
     let _ = fs::remove_dir_all(&tmp);
+
+    // Unbalanced `)(` in `find -regex` must NOT accidentally pair with `\A(?:...)\z`.
+    assert!(parse_find_args(&os_words(". -regextype posix-extended -regex .*/)(foo"), 0,).is_err());
+    assert!(
+        parse_find_args(&os_words(". -regextype posix-basic -regex .*/\\)\\(foo"), 0,).is_err()
+    );
+    assert!(
+        parse_find_args(
+            &os_words(". -regextype posix-extended -regex .*/(foo|bar)\\.rs"),
+            0,
+        )
+        .is_ok()
+    );
 }

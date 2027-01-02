@@ -216,8 +216,8 @@ mod imp {
 
         // Critical safety check: BTRFS_IOC_TREE_SEARCH_V2 with tree_id=0 always walks the ENTIRE
         // containing subvolume from inode 256. Only use it when `mount_path` IS a subvolume root!
-        let mut fstat_buf: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut fstat_buf) } != 0
+        let mut fstat_buf: crate::UnixStat = unsafe { std::mem::zeroed() };
+        if unsafe { crate::unix_fstat(fd, &mut fstat_buf) } != 0
             || crate::stat_ino(&fstat_buf) != BTRFS_FIRST_FREE_OBJECTID
         {
             return Ok(None);

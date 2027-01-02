@@ -492,10 +492,7 @@ pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{fname}.tmp.{}.{n}", std::process::id()));
-    let mut f = private_file_options()
-        .create(true)
-        .truncate(true)
-        .open(&tmp)?;
+    let mut f = private_file_options().create_new(true).open(&tmp)?;
     let written = f.write_all(content).and_then(|()| f.sync_all());
     drop(f);
     let done = written.and_then(|()| fs::rename(&tmp, path));

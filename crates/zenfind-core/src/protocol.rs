@@ -728,15 +728,6 @@ impl RawStream<'_> {
         if self.offline { offline } else { live }
     }
 
-    /// Finish all the work, so that nothing is borrowed any more.
-    fn detach(self) -> RawStream<'static> {
-        let chunks: Vec<_> = self.chunks.collect();
-        RawStream {
-            chunks: Box::new(chunks.into_iter()),
-            ..self
-        }
-    }
-
     /// All [`Encoding::Hits`] at once.
     pub fn into_response(self) -> io::Result<SearchResponse> {
         let mut hits = Vec::with_capacity(self.count.min(100_000));
@@ -1155,7 +1146,7 @@ fn rpc_daemon_or_local<T>(
     err_kind: io::ErrorKind,
     extract: impl FnOnce(Response) -> Result<T, &'static str>,
     local_fallback: impl FnOnce(&MmapIndex) -> io::Result<T>,
-) -> io::Result<T> {
+) -> io::Result<(T, bool)> {
     let answer = ask_daemon_or_none(timeout, |stream, left| {
         match send_request_connected(stream, &req, left)? {
             Response::Error(e) => Err(io::Error::other(e)),
@@ -1163,11 +1154,15 @@ fn rpc_daemon_or_local<T>(
         }
     });
     if let Some(resp) = answer.map_err(|e| io::Error::new(err_kind, e))? {
-        return extract(resp).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg));
+        return extract(resp)
+            .map(|v| (v, true))
+            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg));
     }
     crate::ensure_cli_search_pool();
     let idx = MmapIndex::open(&crate::paths::preferred_index_path())?;
-    local_fallback(&idx)
+    let val = local_fallback(&idx)?;
+    idx.release_cold_pages();
+    Ok((val, false))
 }
 
 #[inline]
@@ -1234,8 +1229,8 @@ fn list_from_index_file(
 ) -> io::Result<RawStream<'static>> {
     let parsed = parse_query_checked(query, modes)?;
     crate::ensure_cli_search_pool();
-    let idx = MmapIndex::open(&crate::paths::preferred_index_path())?;
-    let mut results = RawStream::from(Listing::of_index(&idx, &parsed, opts, encoding)).detach();
+    let idx = std::sync::Arc::new(MmapIndex::open(&crate::paths::preferred_index_path())?);
+    let mut results = RawStream::from(Listing::of_owned_index(idx, parsed, opts, encoding));
     results.offline = true;
     Ok(results)
 }
@@ -1360,6 +1355,30 @@ pub fn tree_daemon_or_local(
     show_sizes: bool,
     max_entries: usize,
 ) -> io::Result<(String, usize, usize, bool, u64)> {
+    tree_daemon_or_local_with_source(
+        root_dir,
+        max_depth,
+        include_hidden,
+        skip_ignored,
+        dirs_only,
+        show_sizes,
+        max_entries,
+    )
+    .map(|(v, _)| v)
+}
+
+pub type TreeSummary = (String, usize, usize, bool, u64);
+
+#[allow(clippy::too_many_arguments)]
+pub fn tree_daemon_or_local_with_source(
+    root_dir: &str,
+    max_depth: usize,
+    include_hidden: bool,
+    skip_ignored: bool,
+    dirs_only: bool,
+    show_sizes: bool,
+    max_entries: usize,
+) -> io::Result<(TreeSummary, bool)> {
     rpc_daemon_or_local(
         Request::Tree {
             root_dir: root_dir.to_string(),
@@ -1406,6 +1425,15 @@ pub fn stats_daemon_or_local(
     skip_ignored: bool,
     top_n: usize,
 ) -> io::Result<DirStats> {
+    stats_daemon_or_local_with_source(root_dir, include_hidden, skip_ignored, top_n).map(|(v, _)| v)
+}
+
+pub fn stats_daemon_or_local_with_source(
+    root_dir: &str,
+    include_hidden: bool,
+    skip_ignored: bool,
+    top_n: usize,
+) -> io::Result<(DirStats, bool)> {
     rpc_daemon_or_local(
         Request::Stats {
             root_dir: root_dir.to_string(),

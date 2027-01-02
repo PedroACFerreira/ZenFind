@@ -381,7 +381,7 @@ pub(super) fn extract_root_scan_times(base: &MmapIndex) -> Vec<(String, i64)> {
             let ts = if r.scanned_unix_sec > 0 {
                 r.scanned_unix_sec
             } else {
-                base.header.built_unix_sec
+                base.header().built_unix_sec
             };
             (r.path.clone(), ts)
         })
@@ -463,9 +463,9 @@ impl WatchState {
             if r.scanned_unix_sec > 0 {
                 return r.scanned_unix_sec;
             }
-            return self.scanned_sec_for_root(&r.path, base.header.built_unix_sec);
+            return self.scanned_sec_for_root(&r.path, base.header().built_unix_sec);
         }
-        base.header.built_unix_sec
+        base.header().built_unix_sec
     }
 
     pub(super) fn notify_daemon(&self) {

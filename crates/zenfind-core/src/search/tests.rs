@@ -454,7 +454,7 @@ fn negated_folder_term_excludes_only_matching_folders() {
 fn corrupt_entry_ids_never_panic() {
     let (_, dir) = sample_live_index("corrupt");
     let good = std::fs::read(dir.join("test.zfn")).unwrap();
-    let header = MmapIndex::open(&dir.join("test.zfn")).unwrap().header;
+    let header = *MmapIndex::open(&dir.join("test.zfn")).unwrap().header();
     let mut opened = 0;
     for (sec, step) in [(header.entries_sec, 8), (header.dirs_sec, 4)] {
         for at in (sec.offset..sec.offset + sec.len).step_by(step) {

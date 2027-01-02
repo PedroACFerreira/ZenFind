@@ -737,7 +737,7 @@ fn default_flags_zone_map_pure_range_ext_and_child_deletion_parity() {
     // Verify `read_header_meta` matches `MmapIndex::open` without mmapping.
     let (hdr, fsize) = MmapIndex::read_header_meta(&idx_path).unwrap();
     let mmap = MmapIndex::open(&idx_path).unwrap();
-    assert_eq!(hdr.entry_count, mmap.header.entry_count);
+    assert_eq!(hdr.entry_count, mmap.header().entry_count);
     assert_eq!(fsize, mmap.file_size_bytes());
 
     let live = LiveIndex::new(mmap);
@@ -1351,7 +1351,7 @@ fn zero_crawl_delta_compaction_matches_fresh_scan_and_tracks_exact_dirty_count()
     build_index_with_logging(&roots, Some(&fresh_path), false).unwrap();
     let fresh = MmapIndex::open(&fresh_path).unwrap();
     assert_eq!(compacted.entry_count(), fresh.entry_count());
-    assert_eq!(compacted.header.dir_count, fresh.header.dir_count);
+    assert_eq!(compacted.header().dir_count, fresh.header().dir_count);
 
     for q in [
         "",

@@ -810,7 +810,7 @@ fn reply_or_mmap<T>(
     }
     match cache.with_index(&preferred_index_path(), |idx| {
         let source = ResultSource::OfflineIndex {
-            built_unix_sec: idx.header.built_unix_sec,
+            built_unix_sec: idx.header().built_unix_sec,
         };
         let entries = idx.entry_count() as u64;
         RpcOutcome::Mmap {

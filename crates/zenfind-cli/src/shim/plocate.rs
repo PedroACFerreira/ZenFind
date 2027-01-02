@@ -198,6 +198,9 @@ fn apply_plocate_flag(plan: &mut PlocatePlan, ch: u8) -> Result<(), &'static str
 }
 
 pub(super) fn parse_plocate_args(raw_args: &[OsString]) -> Result<PlocatePlan, &'static str> {
+    if std::env::var_os("LOCATE_PATH").is_some_and(|v| !v.is_empty()) {
+        return Err("custom_db");
+    }
     let args = os_args_to_str(raw_args)?;
     let parse_lim = |v: &str| match v.parse::<usize>() {
         Ok(0) => Err("zero_limit"),

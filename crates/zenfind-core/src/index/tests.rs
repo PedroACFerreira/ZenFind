@@ -69,7 +69,7 @@ fn damaged_index_files_never_hang_or_panic() {
     assert!(good.resolve_dir_id(&wanted[1]).is_some());
 
     let bytes = fs::read(&good_path).unwrap();
-    let h = good.header;
+    let h = *good.header();
     let bad_path = d.join("bad.zfn");
     let mut opened = 0usize;
     let mut check = |buf: &[u8]| {
@@ -666,8 +666,8 @@ fn zfnidx04_header_version_rejection_and_bitset_trigrams() {
     let idx_path = d.join("index.zfn");
     let scanned = crate::scanner::scan_roots(std::slice::from_ref(&root), &[], None).unwrap();
     let idx = build_and_write_index(scanned, &idx_path).unwrap();
-    assert_eq!(idx.header.magic, INDEX_MAGIC);
-    assert_eq!(idx.header.version, INDEX_VERSION);
+    assert_eq!(idx.header().magic, INDEX_MAGIC);
+    assert_eq!(idx.header().version, INDEX_VERSION);
     assert_eq!(
         INDEX_MAGIC,
         if cfg!(target_endian = "big") {
@@ -891,7 +891,7 @@ fn iterative_linearize_and_drop_handle_10000_deep_tree_on_512k_stack() {
             };
             let built = build_and_write_index(vec![sr], &idx_path_bg).unwrap();
             assert_eq!(built.entry_count(), 10_002);
-            assert_eq!(built.header.dir_count, 10_001);
+            assert_eq!(built.header().dir_count, 10_001);
         })
         .unwrap();
     handle.join().unwrap();
@@ -959,5 +959,65 @@ fn live_cow_outside_read_lock_prestatted_journal_and_abort_lock_order() {
     drop(held2);
     assert_eq!(live.snapshot_state().1.added.len(), 0);
 
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn regex_required_literals_case_sensitivity_posix_glob_classes_and_transient_mounts() {
+    use crate::query::{extract_regex_required_literals_min, glob_match_fnmatch};
+    use crate::scanner::is_transient_mount_path;
+    use crate::search::{Encoding, Listing};
+
+    // Case-sensitive `[fF]oo` must NOT collapse `[fF]` to `'f'`, while `[F]oo` keeps `'F'`.
+    assert_eq!(
+        extract_regex_required_literals_min("[fF]oo", true, 2),
+        vec!["oo"]
+    );
+    assert_eq!(
+        extract_regex_required_literals_min("[F]oo", true, 2),
+        vec!["Foo"]
+    );
+    assert_eq!(
+        extract_regex_required_literals_min("[fF]oo", false, 2),
+        vec!["foo"]
+    );
+
+    // POSIX character classes inside `glob_match_fnmatch` (`[:digit:]`, `[:alpha:]`, `[:upper:]`).
+    assert!(glob_match_fnmatch(b"[[:digit:]]*.rs", b"7_mod.rs", true));
+    assert!(!glob_match_fnmatch(b"[[:digit:]]*.rs", b"a_mod.rs", true));
+    assert!(glob_match_fnmatch(b"[![:digit:]]*.rs", b"a_mod.rs", true));
+    assert!(!glob_match_fnmatch(b"[[:upper:]]*", b"abc", true));
+    assert!(glob_match_fnmatch(b"[[:upper:]]*", b"abc", false));
+    assert!(glob_match_fnmatch(b"[[:xdigit:]][[:punct:]]", b"f-", true));
+
+    // Transient loop/scratch mounts vs legitimate external drives.
+    assert!(is_transient_mount_path(
+        "/home/user/.cache/scratch/fastdup/drives/wd_black"
+    ));
+    assert!(is_transient_mount_path("/var/tmp/loop_mnt"));
+    assert!(!is_transient_mount_path("/run/media/user/WD_BLACK"));
+
+    // Owned-index streaming `Listing::of_owned_index` yields identical paths lazily.
+    let d = scratch_dir("owned_index_listing");
+    let root = d.join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("alpha.rs"), b"a").unwrap();
+    fs::write(root.join("beta.rs"), b"b").unwrap();
+    let idx_path = d.join("idx.zfn");
+    build_index_with_logging(std::slice::from_ref(&root), Some(&idx_path), false).unwrap();
+    let arc_idx = Arc::new(MmapIndex::open(&idx_path).unwrap());
+    let mut listing = Listing::of_owned_index(
+        Arc::clone(&arc_idx),
+        ParsedQuery::parse("ext:rs"),
+        &SearchOptions::default(),
+        Encoding::Paths { dir_slash: false },
+    );
+    let mut bytes = Vec::new();
+    for chunk in listing.by_ref() {
+        bytes.extend_from_slice(&chunk);
+    }
+    assert_eq!(listing.total_matches, 2);
+    assert!(bytes.windows(8).any(|w| w == b"alpha.rs"));
+    assert!(bytes.windows(7).any(|w| w == b"beta.rs"));
     let _ = fs::remove_dir_all(&d);
 }

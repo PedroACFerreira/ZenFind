@@ -27,7 +27,7 @@ use zenfind_core::paths::{
 };
 use zenfind_core::protocol::{
     RawStream, Request, Response, current_hwm_kib, current_rss_kib, query_raw_hits_or_local,
-    query_raw_paths_or_local, send_request, stats_daemon_or_local, tree_daemon_or_local,
+    query_raw_paths_or_local, send_request,
 };
 use zenfind_core::query::{ParsedQuery, QueryModes, SortBy, compose_filtered_query};
 use zenfind_core::scanner::scan_roots_logged;
@@ -648,7 +648,7 @@ fn run_reindex(roots: &[PathBuf]) -> io::Result<()> {
     let mut msg = format!(
         "Indexed {} entries ({} folders) across {} root(s) in {:.2}s scan + {:.2}s build\nIndex file: {} ({})\n",
         format_count(idx.entry_count() as u64),
-        format_count(idx.header.dir_count as u64),
+        format_count(idx.header().dir_count as u64),
         idx.roots.len(),
         scan_secs,
         build_secs,
@@ -784,9 +784,9 @@ fn run_status(json: bool) -> io::Result<()> {
             "index_path": idx.path.to_string_lossy(),
             "index_bytes": idx.file_size_bytes(),
             "entry_count": idx.entry_count(),
-            "dir_count": idx.header.dir_count,
+            "dir_count": idx.header().dir_count,
             "simd_tier": detect_simd_tier().name(),
-            "built_unix_sec": idx.header.built_unix_sec,
+            "built_unix_sec": idx.header().built_unix_sec,
             "roots": idx.roots,
         }));
     }
@@ -795,9 +795,9 @@ fn run_status(json: bool) -> io::Result<()> {
         idx.path.display(),
         format_bytes(idx.file_size_bytes()),
         format_count(idx.entry_count() as u64),
-        format_count(idx.header.dir_count as u64),
+        format_count(idx.header().dir_count as u64),
         detect_simd_tier().name(),
-        format_timestamp(idx.header.built_unix_sec),
+        format_timestamp(idx.header().built_unix_sec),
     );
     append_roots(&mut s, "    - ", "", &idx.roots);
     write_line_safe(s.trim_end_matches('\n'))
@@ -1554,19 +1554,25 @@ fn run_tree_subcommand(args: &[String]) -> io::Result<()> {
         );
     }
 
-    let (rendered, dirs, files, truncated, elapsed_us) = tree_daemon_or_local(
-        &target.to_string_lossy(),
-        max_depth,
-        include_hidden,
-        skip_ignored,
-        dirs_only,
-        show_sizes,
-        max_entries,
-    )?;
+    let wall_t0 = Instant::now();
+    let ((rendered, dirs, files, truncated, elapsed_us), is_daemon) =
+        zenfind_core::protocol::tree_daemon_or_local_with_source(
+            &target.to_string_lossy(),
+            max_depth,
+            include_hidden,
+            skip_ignored,
+            dirs_only,
+            show_sizes,
+            max_entries,
+        )?;
     record_event(
         "zf",
-        "daemon_tree",
-        elapsed_us,
+        if is_daemon {
+            "daemon_tree"
+        } else {
+            "offline_tree"
+        },
+        wall_t0.elapsed().as_micros() as u64,
         (dirs as u64).saturating_add(files as u64),
     );
 
@@ -1607,13 +1613,23 @@ fn run_stats_subcommand(args: &[String]) -> io::Result<()> {
         i += 1;
     }
 
-    let st = stats_daemon_or_local(
+    let wall_t0 = Instant::now();
+    let (st, is_daemon) = zenfind_core::protocol::stats_daemon_or_local_with_source(
         &target.to_string_lossy(),
         include_hidden,
         skip_ignored,
         top_n,
     )?;
-    record_event("zf", "daemon_stats", st.elapsed_us, st.total_files);
+    record_event(
+        "zf",
+        if is_daemon {
+            "daemon_stats"
+        } else {
+            "offline_stats"
+        },
+        wall_t0.elapsed().as_micros() as u64,
+        st.total_files,
+    );
     if json {
         return write_json_pretty!(&st);
     }
@@ -2132,6 +2148,9 @@ fn main() {
             if first_pos.is_empty() {
                 die2::<()>("`zf grep` requires a non-empty <PATTERN> argument");
             }
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let starts_word = first_pos.chars().next().is_some_and(is_word);
+            let ends_word = first_pos.chars().next_back().is_some_and(is_word);
             let mut pat = if fixed_strings {
                 regex::escape(&first_pos)
             } else {
@@ -2139,7 +2158,13 @@ fn main() {
             };
             // As in `grep`, `-w` is about the text searched for, not the filename terms.
             if std::mem::take(&mut opts.modes.whole_word) {
-                pat = format!(r"\b(?:{pat})\b");
+                if fixed_strings {
+                    let lb = if starts_word { r"\b" } else { r"(?m:^|[^\w])" };
+                    let rb = if ends_word { r"\b" } else { r"(?m:$|[^\w])" };
+                    pat = format!("{lb}(?:{pat}){rb}");
+                } else {
+                    pat = format!(r"\b(?:{pat})\b");
+                }
             }
             opts.query_parts[0] = quoted("content", &pat);
             opts.modes.regex_mode = false;

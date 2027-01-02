@@ -103,17 +103,74 @@ pub fn csv_escape(s: &str) -> String {
     }
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    target_env = "gnu",
+    target_pointer_width = "32"
+))]
+pub(crate) type UnixStat = libc::stat64;
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(all(target_env = "gnu", target_pointer_width = "32"))
+))]
+pub(crate) type UnixStat = libc::stat;
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) unsafe fn unix_fstat(fd: libc::c_int, st: *mut UnixStat) -> libc::c_int {
+    #[cfg(all(target_env = "gnu", target_pointer_width = "32"))]
+    unsafe {
+        libc::fstat64(fd, st)
+    }
+    #[cfg(not(all(target_env = "gnu", target_pointer_width = "32")))]
+    unsafe {
+        libc::fstat(fd, st)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) unsafe fn unix_lstat(path: *const libc::c_char, st: *mut UnixStat) -> libc::c_int {
+    #[cfg(all(target_env = "gnu", target_pointer_width = "32"))]
+    unsafe {
+        libc::lstat64(path, st)
+    }
+    #[cfg(not(all(target_env = "gnu", target_pointer_width = "32")))]
+    unsafe {
+        libc::lstat(path, st)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[inline]
+pub(crate) unsafe fn unix_fstatat(
+    dirfd: libc::c_int,
+    path: *const libc::c_char,
+    st: *mut UnixStat,
+    flags: libc::c_int,
+) -> libc::c_int {
+    #[cfg(all(target_env = "gnu", target_pointer_width = "32"))]
+    unsafe {
+        libc::fstatat64(dirfd, path, st, flags)
+    }
+    #[cfg(not(all(target_env = "gnu", target_pointer_width = "32")))]
+    unsafe {
+        libc::fstatat(dirfd, path, st, flags)
+    }
+}
+
 /// Inode number of `st`, narrower than this on 32-bit systems.
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
-pub(crate) fn stat_ino(st: &libc::stat) -> u64 {
+pub(crate) fn stat_ino(st: &UnixStat) -> u64 {
     st.st_ino as u64
 }
 
 /// Modification time of `st` in seconds, narrower than this on 32-bit systems.
 #[cfg(target_os = "linux")]
 #[allow(clippy::unnecessary_cast)]
-pub(crate) fn stat_mtime(st: &libc::stat) -> i64 {
+pub(crate) fn stat_mtime(st: &UnixStat) -> i64 {
     st.st_mtime as i64
 }
 

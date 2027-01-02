@@ -86,9 +86,9 @@ fn max_branch_boost(name: &[u8], branches: &[QueryBranch]) -> i32 {
             continue;
         }
         if let Some(NameMatcher::Substring { needle, .. }) = b.name_must.first() {
-            if eq_ascii_casefold(name, &needle.lower) {
+            if eq_ascii_casefold(name, needle.lower()) {
                 return 1000;
-            } else if best < 500 && starts_with_ascii_casefold(name, &needle.lower) {
+            } else if best < 500 && starts_with_ascii_casefold(name, needle.lower()) {
                 best = 500;
             }
         }

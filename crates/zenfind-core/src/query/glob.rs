@@ -613,6 +613,57 @@ pub fn match_glob_bracket(pat: &[u8], ch: u32, case_sensitive: bool) -> Option<(
             return Some((if negate { !matched } else { matched }, idx + 1));
         }
         first = false;
+        if pat[idx..].starts_with(b"[:")
+            && let Some(close) = pat[idx + 2..].windows(2).position(|w| w == b":]")
+        {
+            let cls = &pat[idx + 2..idx + 2 + close];
+            let cls_hit = u8::try_from(ch).ok().and_then(|b| match cls {
+                b"alnum" => Some(b.is_ascii_alphanumeric()),
+                b"alpha" => Some(b.is_ascii_alphabetic()),
+                b"ascii" => Some(b.is_ascii()),
+                b"blank" => Some(matches!(b, b' ' | b'\t')),
+                b"cntrl" => Some(b.is_ascii_control()),
+                b"digit" => Some(b.is_ascii_digit()),
+                b"graph" => Some(b.is_ascii_graphic()),
+                b"lower" => Some(if case_sensitive {
+                    b.is_ascii_lowercase()
+                } else {
+                    b.is_ascii_alphabetic()
+                }),
+                b"print" => Some(matches!(b, 0x20..=0x7E)),
+                b"punct" => Some(b.is_ascii_punctuation()),
+                b"space" => Some(b.is_ascii_whitespace()),
+                b"upper" => Some(if case_sensitive {
+                    b.is_ascii_uppercase()
+                } else {
+                    b.is_ascii_alphabetic()
+                }),
+                b"xdigit" => Some(b.is_ascii_hexdigit()),
+                _ => None,
+            });
+            if matches!(
+                cls,
+                b"alnum"
+                    | b"alpha"
+                    | b"ascii"
+                    | b"blank"
+                    | b"cntrl"
+                    | b"digit"
+                    | b"graph"
+                    | b"lower"
+                    | b"print"
+                    | b"punct"
+                    | b"space"
+                    | b"upper"
+                    | b"xdigit"
+            ) {
+                if cls_hit == Some(true) {
+                    matched = true;
+                }
+                idx += close + 4;
+                continue;
+            }
+        }
         if pat[idx] == b'\\' && idx + 1 < pat.len() {
             idx += 1;
         }

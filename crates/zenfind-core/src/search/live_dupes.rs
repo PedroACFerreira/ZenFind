@@ -139,7 +139,7 @@ pub(crate) struct LiveNameDupes {
 
 impl LiveNameDupes {
     fn key_of(base: &MmapIndex) -> (usize, u64) {
-        (std::ptr::from_ref(base) as usize, base.header.checksum)
+        (std::ptr::from_ref(base) as usize, base.header().checksum)
     }
 
     fn new(base: &MmapIndex) -> Self {
@@ -587,7 +587,7 @@ pub(super) struct LiveColDupes {
 
 impl LiveColDupes {
     fn key_of(base: &MmapIndex) -> (usize, u64) {
-        (base as *const _ as usize, base.header.checksum)
+        (base as *const _ as usize, base.header().checksum)
     }
 
     fn new(base: &MmapIndex) -> Self {

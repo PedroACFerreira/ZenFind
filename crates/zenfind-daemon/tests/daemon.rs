@@ -709,7 +709,7 @@ fn graceful_restart_lease_replays_delta_and_skips_slow_root_recrawl() {
         meta[0..8].copy_from_slice(b"ZFRST001");
         meta[8..24].copy_from_slice(&boot_id);
         meta[24..32].copy_from_slice(&now_ms.to_le_bytes());
-        meta[32..40].copy_from_slice(&built_mmap.header.checksum.to_le_bytes());
+        meta[32..40].copy_from_slice(&built_mmap.header().checksum.to_le_bytes());
         meta[40..48].copy_from_slice(&zenfind_core::format::fx_checksum(&rbuf).to_le_bytes());
         meta[48..52].copy_from_slice(&(built_mmap.roots.len() as u32).to_le_bytes());
         let csum = zenfind_core::format::fx_checksum(&meta[..56]);
