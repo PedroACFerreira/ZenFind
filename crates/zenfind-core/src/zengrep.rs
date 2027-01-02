@@ -669,6 +669,12 @@ fn read_null_framed_stream<R: Read>(
         path_buf.pop();
         let mut path_bytes = path_buf.as_slice();
         while let Some(at) = memchr::memmem::find(path_bytes, b": binary file matches (found ")
+            .or_else(|| {
+                memchr::memmem::find(
+                    path_bytes,
+                    b": WARNING: stopped searching binary file after match (found ",
+                )
+            })
             && let Some(nl) = memchr::memchr(b'\n', &path_bytes[at..])
         {
             path_bytes = &path_bytes[at + nl + 1..];
@@ -1041,9 +1047,6 @@ fn search_file_contents_builtin(
                 continue;
             }
         }
-        if meta.len() > MAX_ZRG_STDOUT_BYTES {
-            hit_cap_reached = true;
-        }
         searched += 1;
         let mut reader = io::BufReader::new(file.take(MAX_ZRG_STDOUT_BYTES));
         let Ok(peek) = reader.fill_buf() else {
@@ -1051,6 +1054,9 @@ fn search_file_contents_builtin(
         };
         if peek.iter().take(8192).any(|&b| b == 0) {
             continue;
+        }
+        if meta.len() > MAX_ZRG_STDOUT_BYTES {
+            hit_cap_reached = true;
         }
 
         let mut line_buf = Vec::new();
@@ -1305,7 +1311,7 @@ mod tests {
             .map(|i| format!("/workspace/project/crates/core/src/mod_{i:04}.rs"))
             .collect();
         let refs: Vec<&String> = paths.iter().collect();
-        let b0 = next_argv_batch(&refs, 0, MAX_ZRG_ARGV_BYTES);
+        let b0 = next_argv_batch(&refs, 0, 96 * 1024);
         assert!(
             b0.len() >= 1_200,
             "expected >=1200 in 96 KiB batch, got {}",

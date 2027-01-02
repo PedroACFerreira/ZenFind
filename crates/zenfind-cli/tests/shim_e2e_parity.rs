@@ -1770,12 +1770,12 @@ fn round7_nondir_symlink_roots_find_predicates_printf_and_fd_filters_parity() {
         let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         let ts = [
             libc::timespec {
-                tv_sec: asec,
-                tv_nsec: 250_000_000,
+                tv_sec: asec as libc::time_t,
+                tv_nsec: 250_000_000 as libc::c_long,
             },
             libc::timespec {
-                tv_sec: msec,
-                tv_nsec: 250_000_000,
+                tv_sec: msec as libc::time_t,
+                tv_nsec: 250_000_000 as libc::c_long,
             },
         ];
         assert_eq!(

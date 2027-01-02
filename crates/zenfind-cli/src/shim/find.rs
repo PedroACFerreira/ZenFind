@@ -1699,9 +1699,7 @@ fn parse_find_regex_kind(raw: &str) -> Option<FindRegexKind> {
     match raw {
         "emacs" | "findutils-default" => Some(FindRegexKind::Emacs),
         "posix-basic" | "grep" | "sed" => Some(FindRegexKind::PosixBasic),
-        "posix-extended" | "posix-egrep" | "egrep" | "posix-awk" | "awk" => {
-            Some(FindRegexKind::PosixExtended)
-        }
+        "posix-extended" | "posix-egrep" | "egrep" => Some(FindRegexKind::PosixExtended),
         _ => None,
     }
 }
@@ -1860,7 +1858,9 @@ fn compile_find_regex(
                     }
                     (_, b'`') => out.push_str("\\A"),
                     (_, b'\'') => out.push_str("\\z"),
-                    (_, b'<' | b'>' | b'b') => out.push_str("(?-u:\\b)"),
+                    (_, b'<') => out.push_str("(?-u:\\b{start})"),
+                    (_, b'>') => out.push_str("(?-u:\\b{end})"),
+                    (_, b'b') => out.push_str("(?-u:\\b)"),
                     (_, b'B') => out.push_str("(?-u:\\B)"),
                     (_, b'w') => out.push_str("(?-u:[[:alnum:]_])"),
                     (_, b'W') => out.push_str("(?-u:[^[:alnum:]_])"),
@@ -1883,9 +1883,24 @@ fn compile_find_regex(
             }
             b'.' | b'*' | b'^' | b'$' => {
                 if b == b'^' {
-                    out.push_str("\\A");
+                    if kind == FindRegexKind::PosixExtended
+                        || out.len() == 5
+                        || out.ends_with(['(', '|'])
+                    {
+                        out.push_str("\\A");
+                    } else {
+                        out.push_str("\\^");
+                    }
                 } else if b == b'$' {
-                    out.push_str("\\z");
+                    if kind == FindRegexKind::PosixExtended
+                        || i + 1 == n
+                        || bytes.get(i + 1..i + 3) == Some(b"\\)")
+                        || bytes.get(i + 1..i + 3) == Some(b"\\|")
+                    {
+                        out.push_str("\\z");
+                    } else {
+                        out.push_str("\\$");
+                    }
                 } else {
                     out.push(b as char);
                 }
@@ -3581,4 +3596,29 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod round1_find_regex_tests {
+    use super::*;
+
+    #[test]
+    fn find_regex_handles_contextual_anchors_word_boundaries_and_awk_fallback() {
+        assert!(parse_find_regex_kind("awk").is_none());
+        assert!(parse_find_regex_kind("posix-awk").is_none());
+
+        let (re_emacs, _) = compile_find_regex(".*a$b", FindRegexKind::Emacs, false).unwrap();
+        assert!(re_emacs.is_match(b"./a$b"));
+
+        let (re_bre, _) = compile_find_regex(".*a$b", FindRegexKind::PosixBasic, false).unwrap();
+        assert!(re_bre.is_match(b"./a$b"));
+
+        let (re_ere, _) = compile_find_regex(".*a$b", FindRegexKind::PosixExtended, false).unwrap();
+        assert!(!re_ere.is_match(b"./a$b"));
+
+        let (re_word, _) = compile_find_regex(r".*\<foo\>.*", FindRegexKind::Emacs, false).unwrap();
+        assert!(re_word.is_match(b"./foo-bar"));
+        assert!(!re_word.is_match(b"./foobar"));
+        assert!(!re_word.is_match(b"./xfoo"));
+    }
 }

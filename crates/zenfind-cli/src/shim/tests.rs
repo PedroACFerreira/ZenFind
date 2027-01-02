@@ -549,4 +549,5 @@ fn plocate_parser_covers_common_agent_flags() {
         )
         .is_ok()
     );
+    assert!(parse_find_args(&os_words(". -regextype awk -regex .*/a{2}"), 0).is_err());
 }

@@ -2062,12 +2062,12 @@ mod sha256_and_dup_tests {
             let c_alt = CString::new(alt.as_os_str().as_bytes()).unwrap();
             let ts = [
                 libc::timespec {
-                    tv_sec: orig_ino_snap.mtime_sec,
-                    tv_nsec: orig_ino_snap.mtime_nsec,
+                    tv_sec: orig_ino_snap.mtime_sec as libc::time_t,
+                    tv_nsec: orig_ino_snap.mtime_nsec as libc::c_long,
                 },
                 libc::timespec {
-                    tv_sec: orig_ino_snap.mtime_sec,
-                    tv_nsec: orig_ino_snap.mtime_nsec,
+                    tv_sec: orig_ino_snap.mtime_sec as libc::time_t,
+                    tv_nsec: orig_ino_snap.mtime_nsec as libc::c_long,
                 },
             ];
             libc::utimensat(libc::AT_FDCWD, c_alt.as_ptr(), ts.as_ptr(), 0);

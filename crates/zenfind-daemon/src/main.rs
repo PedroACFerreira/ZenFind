@@ -2148,21 +2148,32 @@ impl ServerCtx {
                             true,
                             c.track.use_saved_watch_limit,
                         );
+                        let mut carried_dirty = false;
                         for unv in &prev_unverified {
-                            if !crawled_roots.contains(unv) {
+                            let covered = before
+                                .iter()
+                                .filter(|r| unv.starts_with(*r))
+                                .max_by_key(|r| r.as_os_str().len())
+                                .is_some_and(|owner| crawled_roots.contains(owner));
+                            if !covered && after.iter().any(|r| unv.starts_with(r)) {
                                 new_watcher.mark_unverified_root(unv);
                             }
                         }
                         for drt in &prev_dirty {
-                            if !crawled_roots.iter().any(|cr| drt.starts_with(cr)) {
+                            let covered = before
+                                .iter()
+                                .filter(|r| drt.starts_with(*r))
+                                .max_by_key(|r| r.as_os_str().len())
+                                .is_some_and(|owner| crawled_roots.contains(owner));
+                            if !covered && after.iter().any(|r| drt.starts_with(r)) {
                                 new_watcher.mark_dirty_root(drt);
+                                carried_dirty = true;
                             }
                         }
                         for sr in &deferred_slow_roots {
                             new_watcher.mark_dirty_root(sr);
                         }
-                        if !deferred_slow_roots.is_empty()
-                            || (prev_needs_reconcile && (!crawled_any || !all_preserved.is_empty()))
+                        if !deferred_slow_roots.is_empty() || prev_needs_reconcile || carried_dirty
                         {
                             new_watcher.request_reconcile();
                         }

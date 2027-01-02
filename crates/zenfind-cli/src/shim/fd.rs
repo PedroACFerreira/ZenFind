@@ -262,12 +262,13 @@ fn has_unusual_fd_config(ignore_vcs: bool) -> bool {
         None => {
             home.as_ref()
                 .is_some_and(|h| gitconfig_has_custom_excludes(&h.join(".gitconfig")))
-                || config.as_ref().is_some_and(|c| {
-                    ignore_file_has_active_rules(&c.join("git/ignore"))
-                        || gitconfig_has_custom_excludes(&c.join("git/config"))
-                })
+                || config
+                    .as_ref()
+                    .is_some_and(|c| gitconfig_has_custom_excludes(&c.join("git/config")))
         }
-    };
+    } || config
+        .as_ref()
+        .is_some_and(|c| ignore_file_has_active_rules(&c.join("git/ignore")));
     let no_sys = env::var_os("GIT_CONFIG_NOSYSTEM")
         .is_some_and(|v| matches!(v.to_str(), Some("1" | "true" | "yes")));
     let sys_git_unusual = !no_sys

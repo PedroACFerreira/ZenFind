@@ -538,11 +538,13 @@ mod imp {
                             let link = edge.link;
                             let lname = link.name(name_arena);
                             if crate::scanner::is_skipped_entry_name(lname) {
-                                crate::scanner::push_skipped_bounded(
-                                    skipped_paths,
-                                    join_full(lname),
-                                    &full_path,
-                                );
+                                if !crate::scanner::is_zenfind_temp_name(lname) {
+                                    crate::scanner::push_skipped_bounded(
+                                        skipped_paths,
+                                        join_full(lname),
+                                        &full_path,
+                                    );
+                                }
                                 continue;
                             }
                             if !link.is_dir()

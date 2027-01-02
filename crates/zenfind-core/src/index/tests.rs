@@ -990,6 +990,15 @@ fn regex_required_literals_case_sensitivity_posix_glob_classes_and_transient_mou
     assert!(glob_match_fnmatch(b"[[:upper:]]*", b"abc", false));
     assert!(glob_match_fnmatch(b"[[:xdigit:]][[:punct:]]", b"f-", true));
 
+    // `split_glob_literals` / `GlobMatcher` must NOT treat `:]` inside `[:class:]` as closing `]`.
+    let q_cls = ParsedQuery::parse("glob:[[:alpha:][:digit:]]*");
+    assert_eq!(q_cls.branches.len(), 1);
+    let q_grp = ParsedQuery::parse("<case: content:Foo>");
+    assert_eq!(q_grp.content_pattern.as_deref(), Some("Foo"));
+    assert!(q_grp.modes.match_case);
+    let q_dupe = ParsedQuery::parse("<case: dupe:>");
+    assert!(q_dupe.modes.match_case);
+
     // Transient loop/scratch mounts vs legitimate external drives.
     assert!(is_transient_mount_path(
         "/home/user/.cache/scratch/fastdup/drives/wd_black"

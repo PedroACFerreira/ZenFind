@@ -61,12 +61,12 @@ pub fn set_file_mtime_ns(path: &Path, sec: i64, nsec: i64) {
     let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
     let times = [
         libc::timespec {
-            tv_sec: sec,
-            tv_nsec: nsec,
+            tv_sec: sec as libc::time_t,
+            tv_nsec: nsec as libc::c_long,
         },
         libc::timespec {
-            tv_sec: sec,
-            tv_nsec: nsec,
+            tv_sec: sec as libc::time_t,
+            tv_nsec: nsec as libc::c_long,
         },
     ];
     assert_eq!(

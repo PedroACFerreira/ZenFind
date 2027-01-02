@@ -44,11 +44,15 @@ impl Daemon {
         max_watches: Option<&str>,
         stderr: Stdio,
     ) -> Self {
+        let hermetic_cfg = idx.parent().unwrap_or(Path::new(".")).join("xdg_cfg");
+        let _ = fs::create_dir_all(&hermetic_cfg);
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zenfindd"));
         cmd.arg("--socket")
             .arg(&sock)
             .arg("--index")
             .arg(idx)
+            .env("XDG_CONFIG_HOME", &hermetic_cfg)
+            .env("ZF_TELEMETRY", "0")
             .stderr(stderr);
         for r in roots {
             cmd.arg("--root").arg(r);
@@ -778,6 +782,8 @@ fn zero_query_hibernation_ignores_status_wakes_on_first_query_and_honors_exclude
 
     // Pre-build initial `.zfn` via `--build-worker` with `--exclude` and `ZENFIND_EXCLUDE` so the
     // daemon loads an existing index (`last_rebuild_ms == 0`, `gap_ok == true`) with 0 queries!
+    let hermetic_cfg = dir.join("xdg_cfg");
+    fs::create_dir_all(&hermetic_cfg).unwrap();
     let st = Command::new(env!("CARGO_BIN_EXE_zenfindd"))
         .arg("--build-worker")
         .arg("--index")
@@ -786,6 +792,8 @@ fn zero_query_hibernation_ignores_status_wakes_on_first_query_and_honors_exclude
         .arg(&canon_root)
         .arg("--exclude")
         .arg(&canon_cli_excl)
+        .env("XDG_CONFIG_HOME", &hermetic_cfg)
+        .env("ZF_TELEMETRY", "0")
         .env("ZENFIND_EXCLUDE", &canon_env_excl)
         .status()
         .unwrap();
@@ -802,6 +810,8 @@ fn zero_query_hibernation_ignores_status_wakes_on_first_query_and_honors_exclude
         .arg(&canon_root)
         .arg("--exclude")
         .arg(&canon_cli_excl)
+        .env("XDG_CONFIG_HOME", &hermetic_cfg)
+        .env("ZF_TELEMETRY", "0")
         .env("ZENFIND_EXCLUDE", &canon_env_excl)
         .env("ZENFIND_TEST_RESCAN_GAP_MS", "50")
         .env("ZENFIND_TEST_COMPACT_DIRTY", "300")

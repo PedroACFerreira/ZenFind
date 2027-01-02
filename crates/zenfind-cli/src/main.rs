@@ -347,7 +347,7 @@ fn apply_val_flag(opts: &mut CliOpts, exts: &mut Vec<String>, vf: ZfValFlag, fla
     }
 }
 
-fn parse_cli(args: &[String]) -> CliOpts {
+fn parse_cli(args: &[String], allow_subcommands: bool) -> CliOpts {
     let mut opts = CliOpts {
         limit: 50,
         include_hidden: true,
@@ -503,9 +503,9 @@ fn parse_cli(args: &[String]) -> CliOpts {
             i += 1;
             continue;
         }
-        if i == 0 && a == "gain" {
+        if allow_subcommands && i == 0 && a == "gain" {
             opts.mode = Mode::Gain;
-        } else if i == 0 && (a == "update" || a == "self-update") {
+        } else if allow_subcommands && i == 0 && (a == "update" || a == "self-update") {
             opts.mode = Mode::Update(self_update::UpdateOpts {
                 check_only: saw_upd_check,
                 force: saw_upd_force,
@@ -2098,77 +2098,7 @@ fn main() {
                        zf grep -F -l \"fn main(\" --in .\n",
                 );
             }
-            let mut filtered: Vec<String> = Vec::with_capacity(grep_args.len());
-            let (mut fixed_strings, mut files_only_out, mut after_dd) = (false, false, false);
-            let mut rest = grep_args.iter().peekable();
-            while let Some(arg) = rest.next() {
-                if after_dd {
-                    filtered.push(arg.clone());
-                    continue;
-                }
-                match arg.as_str() {
-                    "--" => after_dd = true,
-                    "-F" | "--fixed-strings" => {
-                        fixed_strings = true;
-                        continue;
-                    }
-                    "--files-with-matches" => {
-                        files_only_out = true;
-                        continue;
-                    }
-                    a if a.strip_prefix("-C").is_some_and(|n| {
-                        is_digits(n) || n.is_empty() && rest.peek().is_some_and(|nx| is_digits(nx))
-                    }) =>
-                    {
-                        die2::<()>(
-                            "`-C` in `zf` enables case-sensitive matching (`--case`), not context lines",
-                        );
-                    }
-                    _ => {}
-                }
-                filtered.push(arg.clone());
-                if zf_flag_takes_next(arg) {
-                    filtered.extend(rest.next().cloned());
-                }
-            }
-            let mut opts = parse_cli(&filtered);
-            if let Some(ref w) = opts.gain_since {
-                opts.filter_parts
-                    .push(format!("dm:{}", normalize_changed_within(w)));
-                opts.mode = Mode::Search;
-            }
-            if !matches!(opts.mode, Mode::Search) {
-                die2::<()>("non-search mode flag is not valid with `zf grep`");
-            }
-            let first_pos = opts
-                .query_parts
-                .first()
-                .cloned()
-                .unwrap_or_else(|| die2("`zf grep` requires a <PATTERN> argument"));
-            if first_pos.is_empty() {
-                die2::<()>("`zf grep` requires a non-empty <PATTERN> argument");
-            }
-            let is_word = |c: char| c.is_alphanumeric() || c == '_';
-            let starts_word = first_pos.chars().next().is_some_and(is_word);
-            let ends_word = first_pos.chars().next_back().is_some_and(is_word);
-            let mut pat = if fixed_strings {
-                regex::escape(&first_pos)
-            } else {
-                first_pos
-            };
-            // As in `grep`, `-w` is about the text searched for, not the filename terms.
-            if std::mem::take(&mut opts.modes.whole_word) {
-                if fixed_strings {
-                    let lb = if starts_word { r"\b" } else { r"(?m:^|[^\w])" };
-                    let rb = if ends_word { r"\b" } else { r"(?m:$|[^\w])" };
-                    pat = format!("{lb}(?:{pat}){rb}");
-                } else {
-                    pat = format!(r"\b(?:{pat})\b");
-                }
-            }
-            opts.query_parts[0] = quoted("content", &pat);
-            opts.modes.regex_mode = false;
-            opts.files_with_matches = files_only_out || opts.long_fmt;
+            let opts = prepare_grep_opts(grep_args);
             let code = run_search(&opts).unwrap_or_else(|e| {
                 eprintln!("zf grep error: {e}");
                 2
@@ -2215,7 +2145,7 @@ fn main() {
         }
     }
 
-    let opts = parse_cli(&raw_args);
+    let opts = parse_cli(&raw_args, true);
     let res = match opts.mode {
         Mode::Search => {
             let code = run_search(&opts).unwrap_or_else(|e| {
@@ -2262,6 +2192,104 @@ fn main() {
     }
 }
 
+fn prepare_grep_opts(grep_args: &[String]) -> CliOpts {
+    let mut filtered: Vec<String> = Vec::with_capacity(grep_args.len());
+    let (mut fixed_strings, mut files_only_out, mut after_dd) = (false, false, false);
+    let mut rest = grep_args.iter().peekable();
+    while let Some(arg) = rest.next() {
+        if after_dd {
+            filtered.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "--" => after_dd = true,
+            "-F" | "--fixed-strings" => {
+                fixed_strings = true;
+                continue;
+            }
+            "--files-with-matches" => {
+                files_only_out = true;
+                continue;
+            }
+            a if a.strip_prefix("-C").is_some_and(|n| {
+                is_digits(n) || n.is_empty() && rest.peek().is_some_and(|nx| is_digits(nx))
+            }) =>
+            {
+                die2::<()>(
+                    "`-C` in `zf` enables case-sensitive matching (`--case`), not context lines",
+                );
+            }
+            a if a.starts_with('-') && !a.starts_with("--") && a.len() > 2 => {
+                let bytes = a.as_bytes();
+                let mut stripped = String::with_capacity(a.len());
+                stripped.push('-');
+                let mut j = 1usize;
+                let mut needs_next = false;
+                while j < bytes.len() {
+                    let b = bytes[j];
+                    if b == b'F' {
+                        fixed_strings = true;
+                        j += 1;
+                        continue;
+                    }
+                    stripped.push(b as char);
+                    if ZfValFlag::from_short(b).is_some() {
+                        if j + 1 < bytes.len() {
+                            stripped.push_str(&a[j + 1..]);
+                        } else {
+                            needs_next = true;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                if stripped.len() > 1 {
+                    filtered.push(stripped);
+                    if needs_next {
+                        filtered.extend(rest.next().cloned());
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        filtered.push(arg.clone());
+        if zf_flag_takes_next(arg) {
+            filtered.extend(rest.next().cloned());
+        }
+    }
+    let mut opts = parse_cli(&filtered, false);
+    if let Some(ref w) = opts.gain_since {
+        opts.filter_parts
+            .push(format!("dm:{}", normalize_changed_within(w)));
+        opts.mode = Mode::Search;
+    }
+    if !matches!(opts.mode, Mode::Search) {
+        die2::<()>("non-search mode flag is not valid with `zf grep`");
+    }
+    let first_pos = opts
+        .query_parts
+        .first()
+        .cloned()
+        .unwrap_or_else(|| die2("`zf grep` requires a <PATTERN> argument"));
+    if first_pos.is_empty() {
+        die2::<()>("`zf grep` requires a non-empty <PATTERN> argument");
+    }
+    let mut pat = if fixed_strings {
+        regex::escape(&first_pos)
+    } else {
+        first_pos
+    };
+    // As in `grep`, `-w` is about the text searched for, not the filename terms.
+    if std::mem::take(&mut opts.modes.whole_word) {
+        pat = format!(r"\b{{start-half}}(?:{pat})\b{{end-half}}");
+    }
+    opts.query_parts[0] = quoted("content", &pat);
+    opts.modes.regex_mode = false;
+    opts.files_with_matches = files_only_out || opts.long_fmt;
+    opts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2288,5 +2316,27 @@ mod tests {
         ] {
             assert_eq!(find_path_glob(dir, pat), glob, "{dir} {pat}");
         }
+    }
+
+    #[test]
+    fn zf_grep_accepts_subcommand_names_and_bundled_fixed_string_flags() {
+        let opts = prepare_grep_opts(&["update".into()]);
+        assert!(matches!(opts.mode, Mode::Search));
+        let (q, _) = compose_cli_query(&opts);
+        assert!(q.contains(r#"content:"update""#), "unexpected query: {q}");
+
+        let opts_if = prepare_grep_opts(&["-iF".into(), "foo.bar".into()]);
+        let (q_if, _) = compose_cli_query(&opts_if);
+        assert!(
+            q_if.contains(r#"content:"foo\.bar""#),
+            "bundled -iF must escape fixed string: {q_if}"
+        );
+
+        let opts_w = prepare_grep_opts(&["-Fw".into(), ".env".into()]);
+        let (q_w, _) = compose_cli_query(&opts_w);
+        assert!(
+            q_w.contains(r#"content:"\b{start-half}(?:\.env)\b{end-half}""#),
+            "expected half-boundary regex: {q_w}"
+        );
     }
 }

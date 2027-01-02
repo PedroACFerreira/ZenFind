@@ -148,8 +148,19 @@ pub(crate) fn parse_with_modes_impl(raw: &str, mut modes: QueryModes) -> ParsedQ
             }
         }
         if !tok.quoted {
-            let term = tok.text.trim_start_matches('!');
+            let mut term = tok.text.trim_start_matches('!');
             let negated = (tok.text.len() - term.len()) % 2 == 1;
+            let mut inline_modes = modes;
+            while let Some((m, rest)) = strip_inline_modifier(term) {
+                match m {
+                    InlineModifier::Case(v) => inline_modes.match_case = v,
+                    InlineModifier::Diacritics(v) => inline_modes.match_diacritics = v,
+                    InlineModifier::MatchPath(v) => inline_modes.match_path = v,
+                    InlineModifier::WholeWord(v) => inline_modes.whole_word = v,
+                    InlineModifier::Files | InlineModifier::Folders => break,
+                }
+                term = rest;
+            }
             let mode = match term.to_ascii_lowercase().as_str() {
                 "dupe:" | "dup:" => DupeMode::Name,
                 "sizedupe:" => DupeMode::Size,
@@ -157,6 +168,7 @@ pub(crate) fn parse_with_modes_impl(raw: &str, mut modes: QueryModes) -> ParsedQ
                 _ => DupeMode::None,
             };
             if mode != DupeMode::None {
+                modes = inline_modes;
                 (dupe_mode, dupe_negated) = (mode, negated);
                 continue;
             }
@@ -164,6 +176,7 @@ pub(crate) fn parse_with_modes_impl(raw: &str, mut modes: QueryModes) -> ParsedQ
                 if rest.is_empty() {
                     continue;
                 }
+                modes = inline_modes;
                 let rest = rest.to_string();
                 if negated {
                     content_not.push(rest);
@@ -710,9 +723,25 @@ fn build_term_matcher(
         });
     }
     let eff = fold_term(tok, modes);
-    let tok = eff.as_ref();
+    let norm_eff: Cow<'_, str> = {
+        #[cfg(windows)]
+        {
+            if eff.contains('\\') || eff.as_bytes().get(1) == Some(&b':') {
+                Cow::Owned(crate::paths::index_spelling(&eff))
+            } else {
+                Cow::Borrowed(eff.as_ref())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Cow::Borrowed(eff.as_ref())
+        }
+    };
+    let tok = norm_eff.as_ref();
     if !quoted && (tok.contains('*') || tok.contains('?') || has_brace_alternation(tok)) {
-        if (modes.match_path || tok.contains('/')) && !tok.starts_with('/') && !tok.starts_with('*')
+        if (modes.match_path || tok.contains('/'))
+            && !crate::paths::is_abs_bytes(tok.as_bytes())
+            && !tok.starts_with('*')
         {
             Ok(build_glob_matcher(&format!("*/{tok}"), modes.match_case))
         } else {
@@ -1113,9 +1142,23 @@ fn push_anchored_term(
         } else {
             Cow::Borrowed(rest)
         };
-        let term = fold_term(&expanded, modes);
+        let norm_exp: Cow<'_, str> = {
+            #[cfg(windows)]
+            {
+                if expanded.contains('\\') || expanded.as_bytes().get(1) == Some(&b':') {
+                    Cow::Owned(crate::paths::index_spelling(&expanded))
+                } else {
+                    expanded
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                expanded
+            }
+        };
+        let term = fold_term(&norm_exp, modes);
         let is_path = term.contains('/');
-        let m = if is_path && !term.starts_with('/') {
+        let m = if is_path && !crate::paths::is_abs_bytes(term.as_bytes()) {
             let raw = format!("/{term}");
             NameMatcher::Substring {
                 needle: CaseFoldNeedle::new(&raw),
@@ -1459,9 +1502,27 @@ pub(crate) fn apply_token(
     }
 
     if let Some(rest) = strip_any_prefix_ci(tok, &["indir:", "under:"]) {
-        let trimmed = rest.trim_matches('/');
-        if rest.starts_with('/') || rest.starts_with("~/") || rest == "~" {
-            apply_in_dir_scope(b, rest, negated);
+        let norm_rest: Cow<'_, str> = {
+            #[cfg(windows)]
+            {
+                if rest.contains('\\') || rest.as_bytes().get(1) == Some(&b':') {
+                    Cow::Owned(crate::paths::index_spelling(rest))
+                } else {
+                    Cow::Borrowed(rest)
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                Cow::Borrowed(rest)
+            }
+        };
+        let rest_s = norm_rest.as_ref();
+        let trimmed = rest_s.trim_matches('/');
+        if crate::paths::is_abs_bytes(rest_s.as_bytes())
+            || rest_s.starts_with("~/")
+            || rest_s == "~"
+        {
+            apply_in_dir_scope(b, rest_s, negated);
         } else if !trimmed.is_empty() {
             let pat = if trimmed.contains('*') || trimmed.contains('?') {
                 format!("*/{trimmed}/*")
@@ -1653,15 +1714,31 @@ pub(crate) fn apply_token(
 
     if let Some(rest) = strip_prefix_ci(tok, "glob:") {
         if !rest.is_empty() {
-            let eff_rest = fold_term(rest, modes);
+            let norm_rest: Cow<'_, str> = {
+                #[cfg(windows)]
+                {
+                    if rest.contains('\\') || rest.as_bytes().get(1) == Some(&b':') {
+                        Cow::Owned(crate::paths::index_spelling(rest))
+                    } else {
+                        Cow::Borrowed(rest)
+                    }
+                }
+                #[cfg(not(windows))]
+                {
+                    Cow::Borrowed(rest)
+                }
+            };
+            let eff_rest = fold_term(&norm_rest, modes);
             let is_path = modes.match_path || eff_rest.contains('/');
             // Relative path globs (`src/*.rs`, `tests/*`) must match against absolute `/`-prefixed paths!
-            let eff_glob: Cow<'_, str> =
-                if is_path && !eff_rest.starts_with('/') && !eff_rest.starts_with('*') {
-                    Cow::Owned(format!("*/{eff_rest}"))
-                } else {
-                    eff_rest
-                };
+            let eff_glob: Cow<'_, str> = if is_path
+                && !crate::paths::is_abs_bytes(eff_rest.as_bytes())
+                && !eff_rest.starts_with('*')
+            {
+                Cow::Owned(format!("*/{eff_rest}"))
+            } else {
+                eff_rest
+            };
             let g = eff_glob.as_ref();
             if negated && has_brace_alternation(g) {
                 for alt in expand_brace_globs(g, 64) {
@@ -2315,5 +2392,31 @@ impl<'a> RangeCtx<'a> {
             max: r.max.map(cast),
         });
         self.apply_parsed(parsed, get_slot, dec, inc, cast(1), wrap, err_msg);
+    }
+}
+
+#[cfg(test)]
+mod round1_parse_tests {
+    use crate::query::{DupeMode, ParsedQuery};
+
+    #[test]
+    fn windows_drive_paths_and_grouped_inline_modifiers_parse_cleanly() {
+        #[cfg(windows)]
+        {
+            let q1 = ParsedQuery::parse(r"under:C:\Users\pedro\src");
+            assert!(q1.error.is_none(), "{:?}", q1.error);
+            assert_eq!(q1.branches.len(), 1);
+            assert_eq!(q1.branches[0].in_dir.as_deref(), Some("C:/Users/pedro/src"));
+        }
+
+        let q2 = ParsedQuery::parse("<case: content:Foo>");
+        assert!(q2.error.is_none(), "{:?}", q2.error);
+        assert_eq!(q2.content_pattern.as_deref(), Some("Foo"));
+        assert!(q2.modes.match_case);
+
+        let q3 = ParsedQuery::parse("<case: dupe:>");
+        assert!(q3.error.is_none(), "{:?}", q3.error);
+        assert_eq!(q3.dupe_mode, DupeMode::Name);
+        assert!(q3.modes.match_case);
     }
 }

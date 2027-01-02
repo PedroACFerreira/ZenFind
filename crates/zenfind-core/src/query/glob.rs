@@ -322,57 +322,85 @@ struct BraceGroup {
     parts: Vec<(usize, usize)>,
 }
 
+#[inline]
+fn is_posix_bracket_class(cls: &[u8]) -> bool {
+    matches!(
+        cls,
+        b"alnum"
+            | b"alpha"
+            | b"ascii"
+            | b"blank"
+            | b"cntrl"
+            | b"digit"
+            | b"graph"
+            | b"lower"
+            | b"print"
+            | b"punct"
+            | b"space"
+            | b"upper"
+            | b"xdigit"
+    )
+}
+
+/// Length of a glob bracket expression starting right after `[` (including its closing `]`),
+/// skipping `[:class:]` POSIX character classes and `\x` escapes.
+fn glob_bracket_len(after_open: &[u8]) -> Option<usize> {
+    let mut idx = 0usize;
+    if idx >= after_open.len() {
+        return None;
+    }
+    if after_open[idx] == b'!' || after_open[idx] == b'^' {
+        idx += 1;
+    }
+    let mut first = true;
+    while idx < after_open.len() {
+        if after_open[idx] == b']' && !first {
+            return Some(idx + 1);
+        }
+        first = false;
+        if after_open[idx..].starts_with(b"[:")
+            && let Some(close) = after_open[idx + 2..].windows(2).position(|w| w == b":]")
+            && is_posix_bracket_class(&after_open[idx + 2..idx + 2 + close])
+        {
+            idx += close + 4;
+            continue;
+        }
+        if after_open[idx] == b'\\' && idx + 1 < after_open.len() {
+            idx += 2;
+            continue;
+        }
+        idx += first_char(&after_open[idx..]).1;
+    }
+    None
+}
+
 fn find_first_brace_group(pat: &str) -> Option<BraceGroup> {
     let bytes = pat.as_bytes();
     let mut i = 0usize;
-    let mut in_bracket: Option<usize> = None;
     while i < bytes.len() {
         let b = bytes[i];
-        if let Some(members) = in_bracket {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                in_bracket = Some(members + 1);
-                continue;
-            }
-            in_bracket = (b != b']' || members == 0).then_some(members + 1);
-            i += 1;
-            continue;
-        }
         if b == b'\\' && i + 1 < bytes.len() {
             i += 2;
             continue;
         }
         if b == b'[' {
-            in_bracket = Some(0);
-            i += 1;
+            i += 1 + glob_bracket_len(&bytes[i + 1..]).unwrap_or(0);
             continue;
         }
         if b == b'{' {
             let open = i;
             let mut j = i + 1;
             let mut depth = 1usize;
-            let mut inner_bkt: Option<usize> = None;
             let mut seg_start = j;
             let mut parts: Vec<(usize, usize)> = Vec::new();
             while j < bytes.len() {
                 let c = bytes[j];
-                if let Some(m) = inner_bkt {
-                    if c == b'\\' && j + 1 < bytes.len() {
-                        j += 2;
-                        inner_bkt = Some(m + 1);
-                        continue;
-                    }
-                    inner_bkt = (c != b']' || m == 0).then_some(m + 1);
-                    j += 1;
-                    continue;
-                }
                 if c == b'\\' && j + 1 < bytes.len() {
                     j += 2;
                     continue;
                 }
                 if c == b'[' {
-                    inner_bkt = Some(0);
-                    j += 1;
+                    j += 1 + glob_bracket_len(&bytes[j + 1..]).unwrap_or(0);
                     continue;
                 }
                 if c == b'{' {
@@ -523,47 +551,58 @@ pub(crate) fn split_glob_literals(mut pat: &str) -> Vec<String> {
     };
     let has_brace = has_brace_alternation(pat);
     let mut brace_depth = 0usize;
-    // Members seen in the open bracket expression: a `]` right at its start is one, not the end.
-    let mut in_bracket: Option<usize> = None;
-    let mut chars = pat.chars().peekable();
-    while let Some(c) = chars.next() {
-        if let Some(members) = in_bracket {
-            in_bracket = (c != ']' || members == 0).then_some(members + 1);
-            if c == '\\' {
-                let _ = chars.next();
-            }
-            continue;
-        }
+    let bytes = pat.as_bytes();
+    let mut bi = 0usize;
+    while bi < bytes.len() {
+        let ch = pat[bi..].chars().next().unwrap();
+        let clen = ch.len_utf8();
         if has_brace {
-            if c == '{' {
+            if ch == '{' {
                 flush(&mut cur, &mut runs);
                 brace_depth += 1;
+                bi += 1;
                 continue;
             }
-            if c == '}' && brace_depth > 0 {
+            if ch == '}' && brace_depth > 0 {
                 brace_depth -= 1;
+                bi += 1;
                 continue;
             }
             if brace_depth > 0 {
-                if c == '\\' {
-                    let _ = chars.next();
+                bi += clen;
+                if ch == '\\' && bi < bytes.len() {
+                    bi += pat[bi..].chars().next().map_or(0, char::len_utf8);
                 }
                 continue;
             }
         }
-        match c {
-            '*' | '?' => flush(&mut cur, &mut runs),
-            '[' => {
+        match ch {
+            '*' | '?' => {
                 flush(&mut cur, &mut runs);
-                in_bracket = Some(0);
-                chars.next_if(|&c| c == '!' || c == '^');
+                bi += 1;
             }
+            '[' => match glob_bracket_len(&bytes[bi + 1..]) {
+                Some(consumed) => {
+                    flush(&mut cur, &mut runs);
+                    bi += 1 + consumed;
+                }
+                None => {
+                    cur.push('[');
+                    bi += 1;
+                }
+            },
             '\\' => {
-                if let Some(esc) = chars.next() {
+                bi += 1;
+                if bi < bytes.len() {
+                    let esc = pat[bi..].chars().next().unwrap();
                     cur.push(esc);
+                    bi += esc.len_utf8();
                 }
             }
-            ch => cur.push(ch),
+            other => {
+                cur.push(other);
+                bi += clen;
+            }
         }
     }
     if cur.len() >= 3 {
@@ -885,4 +924,28 @@ pub fn glob_match_fnmatch(pattern: &[u8], text: &[u8], case_sensitive: bool) -> 
         pi += 1;
     }
     pi == pattern.len()
+}
+
+#[cfg(test)]
+mod posix_bracket_tests {
+    use super::*;
+
+    #[test]
+    fn posix_character_classes_do_not_corrupt_brace_expansion_or_literal_extraction() {
+        assert_eq!(
+            expand_brace_globs("[[:alpha:][:digit:]]*", 64),
+            vec!["[[:alpha:][:digit:]]*".to_string()]
+        );
+        assert_eq!(
+            expand_brace_globs("[[:alpha:]]{a,b}", 64),
+            vec!["[[:alpha:]]a".to_string(), "[[:alpha:]]b".to_string()]
+        );
+        assert_eq!(
+            split_glob_literals("[[:digit:]_-]*foo.rs"),
+            vec!["foo.rs".to_string()]
+        );
+        assert!(glob_match(b"[[:alpha:][:digit:]]*", b"a1_test", true));
+        assert!(glob_match(b"[[:digit:]_-]*", b"9-test", true));
+        assert!(!glob_match(b"[[:digit:]_-]*", b"a-test", true));
+    }
 }
