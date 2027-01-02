@@ -2362,7 +2362,10 @@ fn rank_neg_relevance(
     let mut seed_ranker = ChunkRanker::new(base, &everything, SortBy::Relevance, cap);
     for r in &base.roots {
         let lo = r.entry_id;
-        let hi = lo.saturating_add(16_384).min(ec as u32);
+        let hi = lo
+            .saturating_add(16_384)
+            .min(base.subtree_end_of(lo))
+            .min(ec as u32);
         let mut id = lo;
         while id < hi {
             let rec = &entries[id as usize];

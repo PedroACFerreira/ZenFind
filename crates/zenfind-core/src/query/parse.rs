@@ -2127,7 +2127,19 @@ fn expand_groups(raw: &str) -> Result<String, &'static str> {
     if raw.len() > MAX_EXPANDED_BYTES {
         return Err("Query exceeds maximum expanded byte budget (64 KiB)");
     }
-    let mut work: Vec<String> = vec![raw.to_string()];
+    let clauses = split_top_level_or_clauses(raw);
+    if clauses.len() > MAX_QUERY_BRANCHES {
+        return Err("Query exceeds maximum OR branch limit (64)");
+    }
+    let mut work: Vec<String> = clauses
+        .into_iter()
+        .filter(|c| !c.is_empty())
+        .rev()
+        .map(str::to_string)
+        .collect();
+    if work.is_empty() {
+        work.push(String::new());
+    }
     let mut done: Vec<String> = Vec::new();
     let mut total_bytes: usize = raw.len();
 
